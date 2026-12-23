@@ -40,7 +40,7 @@ Write tasks so that these cannot happen:
 - **Spinning on an atomic** until a sibling changes it never ends. Wait on a `WaitFlag` or a channel.
 - **`par_map` and `par_for`** run one item after another, because `width()` is 1. Items that wait for each other hang; `fork` them.
 - **Deep recursion:** a task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
-- **Pool work inside a green scope traps:** a `PoolTasks` or `OffPoolTasks` fork, and a join of their handles, finished ones too.
+- **Pool work inside a green scope traps:** a `PoolTasks` or `OffPoolTasks` fork, and a join of their handles, finished ones too. A `par_map` on `PoolTasks` in there traps as well, except where the pool has one worker (`BLOOD_THREADS=1` or one CPU): it then forks nothing.
 - **A losing arm of `race` or `with_timeout`** that waits in `Channel.recv` is not woken by the cancel, as under `PoolTasks`: use `recv_timeout` or close the channel. Nor does a cancel wake a `fork` that waits for a place in a full `max_concurrency` scope.
 
 **Not supported, and nothing stops you:**

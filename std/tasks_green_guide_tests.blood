@@ -22,9 +22,14 @@ test "guide: pool work inside a green scope traps, and beside it works" {
         std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
             provide { GreenTasks } { scope { let t = fork { guide_pool_scope() }; let _ = Task.join_ok(move t) } }
         })
-        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
-            provide { GreenTasks } { scope { let t = fork { guide_pool_par_map() }; let _ = Task.join_ok(move t) } }
-        })
+        // With one CPU a `par_map` on the pool forks nothing, so there is nothing to trap.
+        if (provide { PoolTasks } { Tasks.width() }) > 1u64 {
+            std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
+                provide { GreenTasks } { scope { let t = fork { guide_pool_par_map() }; let _ = Task.join_ok(move t) } }
+            })
+        } else {
+            provide { GreenTasks } { scope { let t = fork { guide_pool_par_map() }; assert Task.join_ok(move t) == 200u64 } }
+        }
     }
 }
 
