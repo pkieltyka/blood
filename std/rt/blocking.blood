@@ -577,6 +577,10 @@ priv fn blocking_node_new(live: u64, code: u64, env: u64, pay: u64) -> u64 {
 /// waiter's) to take off `live`.
 @overflow(trap)
 pub fn blocking_fork(live: u64, code: u64, env: u64, pay: u64) -> std.Result<(), BlockingForkError> {
+    if green_on_carrier() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+        return .Err(.Overloaded)
+    }
     let nc = JobEnv { cell: 0, w1: 0, w2: 0, w3: 0, w4: 0 };
     let nc_a: u64 = job_env_addr(nc);
     let pt: u8 = rt_try_run(rt_job_parts_fn(|| -> () {
@@ -771,6 +775,10 @@ priv fn blocking_done_trap(live: u64, trap_code: u8) {
 /// ([[blocking_help_own]]); its stack grows with the program's own nesting, never unrelated work.
 @overflow(trap)
 pub fn blocking_wait(live: u64, cell: u64, cap: u64) {
+    if green_on_carrier() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+        return ()
+    }
     if pool_waited(live, cell, cap) {
         pool_wait_check_trap(live, cell);
         return ()
