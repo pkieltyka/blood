@@ -3541,15 +3541,37 @@ priv const SPAWN_EACH_TRAP_POLL_NS: u64 = 10_000_000u64
 ///   finished. Under [[PoolTasks]] a cancel does not wake a `next` that is blocked in accept.
 /// - **Errors.** The closures cannot fail and handle their own errors. When `next` or `run` traps,
 ///   `finish` is not called.
-/// - **Layers.** Each task holds a thread under [[PoolTasks]], and the native
-///   [[Tasks.Deterministic]] runs one item at a time. [[GreenTasks]] suits many items that wait.
+/// - **Layers.** Each task holds a thread under [[PoolTasks]], whose thread cap
+///   ([[Tasks.carrier_limit]]) can be below `max_concurrency`. Under [[PoolTasks]], do not nest
+///   calls so deep or wide that every pool thread (`Tasks.carrier_limit()`) waits in one: queued
+///   tasks then have no thread and the program hangs ([[GreenTasks]] has no such limit where it
+///   runs on green threads). The native [[Tasks.Deterministic]] runs one item at a time.
+///   [[GreenTasks]] suits many items that wait.
 /// - **Inside a recoverable `@export`** the loop wakes 100 times a second while `next` waits, to
-///   notice a task that trapped. It then cancels the others and raises the trap.
+///   notice a task that trapped. It then cancels the others and raises the trap once `next`
+///   returns (unless `next` itself trapped or wakes on cancel).
 pub fn spawn_each<T: ?Discard + std.Portable>(max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
     let parent = Tasks.scope_context(.None)
     if Tasks.is_cancelled(parent) { return }
     // One slot, so a job that ran inline inside `Tasks.fork` never waits here.
     let more = std.sync.Channel.new<bool>(1u64)
+    let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
+    let chan_cell = ScopeCell { cell: std.rt.channel_addr<bool>(more) }
+    let chan_cell_at = cell_addr(chan_cell)
+    let cleanup_node = ParCleanupNode {
+        prev: ScopeCell { cell: 0u64 }, code: ScopeCell { cell: 0u64 },
+        env: ScopeCell { cell: 0u64 }, depth: ScopeCell { cell: 0u64 },
+        _pin: std.Pinned {},
+    }
+    let cleanup_at = par_cleanup_addr(cleanup_node)
+    if tracked {
+        let (ccode, cenv, cpay) = job_parts(|| -> () {
+            let a = std.rt.atomic_swap_at<u64>(chan_cell_at, 0u64, std.sync.Ordering.AcqRel)
+            if a == 0u64 { return }
+            std.rt.channel_release_at<bool>(a)
+        })
+        if ccode != 0u64 { std.rt.unwind_cleanup_push(cleanup_at, ccode, if cpay == 0u64 { 0u64 } else { cenv }) }
+    }
     let frame = Tasks.scope_enter(parent, .Some(max_concurrency))
     frame.on_exit = .Drain
     let live_addr = cell_addr(frame.live)
@@ -3575,6 +3597,12 @@ pub fn spawn_each<T: ?Discard + std.Portable>(max_concurrency: u64, next: || -> 
         if !spawn_each_more(more, live_addr, dispatch) { break }
     }
     par_scope_exit(frame)
+    if tracked {
+        cell_store(chan_cell, 0u64, std.sync.Ordering.Release)
+        std.rt.unwind_cleanup_pop(cleanup_at)
+    }
+    let _ = std.u64.black_box(par_cleanup_addr(cleanup_node))
+    let _ = std.u64.black_box(chan_cell_at)
     std.sync.Channel.release(move more)
 }
 

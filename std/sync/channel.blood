@@ -346,6 +346,11 @@ priv fn chan_handle_release<T: ?Discard + std.Portable>(ptr: u64, rx: bool) -> (
 }
 
 pub fn std.rt.sink_clone_at<T: ?Discard + std.Portable>(chan_a: u64) -> Sink<T> { sink_inc<T>(chan_a) }
+/// Raw block address of `ch` for `std.tasks` unwind cleanup thunks (sealed to `std`).
+pub fn std.rt.channel_addr<T: ?Discard + std.Portable>(ch: Channel<T>) -> u64 { ch.ptr }
+/// Closes, drains, drops queued items, and releases the channel's reference at raw block address
+/// `chan_a` (what [[Channel.release]] does, for post-quiescence `std.tasks` unwind cleanup thunks).
+pub fn std.rt.channel_release_at<T: std.Portable>(chan_a: u64) { let _ = chan_into_vec_at<T>(chan_a); }
 
 pub fn Channel.new<T: ?Discard + std.Portable>(cap: u64) -> Channel<T> {
     let q = ChanQueue<T> {
@@ -1895,10 +1900,7 @@ pub fn Receiver.recv_timeout<T: ?Discard + std.Portable>(r: Receiver<T>, timeout
 pub fn Receiver.len<T: ?Discard + std.Portable>(r: Receiver<T>) -> u64 { chan_len<T>(r.ptr) }
 pub fn Receiver.is_closed<T: ?Discard + std.Portable>(r: Receiver<T>) -> bool { chan_is_closed<T>(r.ptr) }
 
-/// Consumes the receiver: drains the queue under the lock, closes it (live sinks then get `Closed`) and
-/// drops the channel's reference; the block is freed by whichever of the channel and its sinks goes last.
-pub fn Channel.into_vec<T: ?Discard + std.Portable>(move ch: Channel<T>) -> std.Vec<T> {
-    let ptr = chan_unwrap_ptr<T>(move ch);
+priv fn chan_into_vec_at<T: ?Discard + std.Portable>(ptr: u64) -> std.Vec<T> {
     let a = chan_addrs<T>(ptr);
     let rp = chan_ring_ptr<T>(ptr);
     let closed_a = chan_closed_addr<T>(ptr);
@@ -1916,6 +1918,12 @@ pub fn Channel.into_vec<T: ?Discard + std.Portable>(move ch: Channel<T>) -> std.
     if newly_closed { let _ = chan_wake_closed(a, fire); }
     chan_unref<T>(ptr);
     out
+}
+
+/// Consumes the receiver: drains the queue under the lock, closes it (live sinks then get `Closed`) and
+/// drops the channel's reference; the block is freed by whichever of the channel and its sinks goes last.
+pub fn Channel.into_vec<T: ?Discard + std.Portable>(move ch: Channel<T>) -> std.Vec<T> {
+    chan_into_vec_at<T>(chan_unwrap_ptr<T>(move ch))
 }
 
 /// Closes `ch`, atomically drains every buffered item in FIFO order, and consumes each item with

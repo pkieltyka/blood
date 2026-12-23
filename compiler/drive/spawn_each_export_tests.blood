@@ -60,6 +60,16 @@ priv const SPAWN_EACH_HOST: str = """
 typedef uint64_t (*f1)(uint64_t);
 typedef const char *(*str_fn)(void);
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static long read_rss_kb(void) {
+  FILE *f = fopen("/proc/self/statm", "r");
+  if (!f) return -1;
+  long size = 0, rss = 0;
+  int ok = fscanf(f, "%ld %ld", &size, &rss);
+  fclose(f);
+  if (ok != 2) return -1;
+  long ps = sysconf(_SC_PAGESIZE);
+  return (ps > 0) ? (rss * (ps / 1024)) : -1;
+}
 int main(int argc, char **argv) {
   if (argc < 2) return 1;
   alarm(60);
@@ -81,7 +91,21 @@ int main(int argc, char **argv) {
     printf("case %d worst_ms=%.1f\\n", (int)at, worst); fflush(stdout);
     if (worst > 5000) return 20 + (int)at;
   }
-  printf("OK spawn-each traps=120 host=alive\\n");
+  long rss_before = read_rss_kb();
+  if (rss_before < 0) return 40;
+  for (int i = 0; i < 900; i++) {
+    if (trap(5) != 0 || !strstr(msg(), "assertion_failed")) return 41;
+  }
+  for (int i = 0; i < 100; i++) {
+    if (trap(3) != 0 || !strstr(msg(), "assertion_failed")) return 42;
+  }
+  if (ok(100) != 5050) return 43;
+  long rss_after = read_rss_kb();
+  if (rss_after < 0) return 44;
+  long delta_kb = rss_after - rss_before;
+  printf("rss_before_kb=%ld rss_after_kb=%ld rss_delta_kb=%ld\\n", rss_before, rss_after, delta_kb); fflush(stdout);
+  if (delta_kb > 512) return 45;
+  printf("OK spawn-each traps=1120 host=alive\\n");
   return 0;
 }
 """
@@ -116,6 +140,6 @@ test "cdylib: a task of spawn_each that traps ends the loop, raises the trap in 
             std.os.eprint("spawn_each host exit ${blood.drive_core.exit_code(out.status)}\n${out.stdout}${out.stderr}\n") ?? ()
         }
         assert out.status is std.sys.Exit.Code { code: 0 }
-        assert out.stdout.contains("OK spawn-each traps=120 host=alive")
+        assert out.stdout.contains("OK spawn-each traps=1120 host=alive")
     }
 }
