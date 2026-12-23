@@ -44,6 +44,70 @@ priv shareable extern service GreenTestThreadSym {
     @c_symbol("green_test_storm_waker_entry") fn storm_waker_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_recycle_hammer_entry") fn recycle_hammer_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_publish_race_entry") fn publish_race_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_prof_peer_carrier_entry") fn prof_peer_carrier_entry() -> std.ffi.CFn<u64>;
+}
+
+/// Scans a profiler site table (`PROF_SITE_SLOTS` slots) and returns the count recorded for
+/// `(site, elem_size)`, or `0` if absent.
+@overflow(wrap)
+priv fn green_test_prof_site_count(tbl: u64, site: u64, elem_size: u64) -> u64 {
+    if tbl == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i < PROF_SITE_SLOTS {
+        let off: u64 = i << 5u64
+        let cnt: u64 = rt_load_u64(tbl, off + 16u64)
+        if cnt != 0u64 && rt_load_u64(tbl, off) == site && rt_load_u64(tbl, off + 8u64) == elem_size {
+            return cnt
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+/// Peer OS thread that runs a green carrier through busy -> kernel-idle -> exit phases while the
+/// main thread inspects `rt_prof_snapshot_allocs()` and `ROOT_PROF_SITES`.
+/// `ctx` layout (48 bytes):
+/// - `+0`:  `phase` (`u32`: 0=init, 1=ready before prof arm, 2=go run carrier, 3=busy spinning, 4=park in kernel)
+/// - `+8`:  `sched` (`u64`: published before `phase = 1` so main observes `GSCHED_IDLE_WAITS`)
+/// - `+16`: `park_word` (`u32`: peer task parks here while `0`, woken when main stores `1`)
+/// - `+24`: `peer_ok` (`u64`: set to `1` on clean completion)
+@c_fn("green_test_prof_peer_carrier_entry")
+priv fn green_test_prof_peer_carrier_entry(ctx: u64) -> u64 {
+    if ctx == 0u64 || !std.os.linux() { return 0u64 }
+    let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_FULL_BYTES)
+    if site_tbl == 0u64 { return 0u64 }
+    zero_bytes(site_tbl, PROF_SITE_TBL_FULL_BYTES)
+    prof_table_insert(site_tbl, 0x5678u64, 16u64, 55u64, 880u64)
+    let prev_tbl: u64 = tls_get(TLS_PROF_SITES)
+    tls_set(TLS_PROF_SITES, site_tbl)
+    let sched: u64 = green_sched_new()
+    if sched == 0u64 {
+        tls_set(TLS_PROF_SITES, prev_tbl)
+        rt_free(site_tbl)
+        return 0u64
+    }
+    std.rt.atomic_store_at<u64>(ctx + 8u64, sched, std.sync.Ordering.Release)
+    let spawned: bool = green_sched_spawn(sched, || -> () {
+        std.rt.atomic_store_at<u32>(ctx, 3u32, std.sync.Ordering.Release)
+        while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) == 3u32 {
+            let _ = green_yield()
+        }
+        std.rt.park_point(ctx + 16u64, 0u32, .None)
+        // Record a second site row after waking, to be flushed on carrier exit.
+        prof_table_insert(site_tbl, 0x9ABCu64, 24u64, 33u64, 792u64)
+    })
+    std.rt.atomic_store_at<u32>(ctx, 1u32, std.sync.Ordering.Release)
+    while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) == 1u32 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    let (ok, _) = if spawned { green_sched_run_all(sched) } else { (false, 0u64) }
+    green_sched_destroy(sched)
+    tls_set(TLS_PROF_SITES, prev_tbl)
+    rt_free(site_tbl)
+    if ok {
+        std.rt.atomic_store_at<u64>(ctx + 24u64, 1u64, std.sync.Ordering.Release)
+    }
+    0u64
 }
 
 /// System thread that triggers first green publication right after signaling `go_a`.
@@ -3109,6 +3173,7 @@ test "green guards: MADV_GUARD_INSTALL failure on a slab falls back to mprotect 
         assert sched != 0u64
         let page: u64 = rt_load_u64(sched, GSCHED_PAGE)
         let used0: u64 = green_map_used()
+        let host_madv: bool = green_guard_uses_madv(page)
         // 1. With budget available: forcing MADV_GUARD_INSTALL to fail on the slab falls back to
         //    mprotect(PROT_NONE), charges 128 mappings, runs the task, and refunds all 128 on destroy.
         std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, 1u64, std.sync.Ordering.SeqCst)
@@ -3117,6 +3182,11 @@ test "green guards: MADV_GUARD_INSTALL failure on a slab falls back to mprotect 
         assert green_sched_spawn(sched, || -> () {
             std.rt.atomic_store_at<u64>(ran_a, 1u64, std.sync.Ordering.Release)
         })
+        if host_madv {
+            assert std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, std.sync.Ordering.Acquire) == 0u64
+        } else {
+            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, 0u64, std.sync.Ordering.SeqCst)
+        }
         assert green_map_used() == used0 + GREEN_SLAB_COST_MPROTECT
         let (ok, _) = green_sched_run_all(sched)
         assert ok && std.rt.atomic_load_at<u64>(ran_a, std.sync.Ordering.Acquire) == 1u64
@@ -3127,57 +3197,110 @@ test "green guards: MADV_GUARD_INSTALL failure on a slab falls back to mprotect 
         //    fallback refuses cleanly and refunds the initial 1-mapping reservation.
         let sched2: u64 = green_sched_new()
         assert sched2 != 0u64
-        if green_guard_uses_madv(page) {
+        if host_madv {
             std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, 10u64, std.sync.Ordering.SeqCst)
             std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, 1u64, std.sync.Ordering.SeqCst)
             assert !green_sched_spawn(sched2, || -> () { () })
+            assert std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, std.sync.Ordering.Acquire) == 0u64
             assert green_sched_slab_count(sched2) == 0u64
             assert green_map_used() == used0
             std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, 0u64, std.sync.Ordering.SeqCst)
-            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, 0u64, std.sync.Ordering.SeqCst)
         }
         green_sched_destroy(sched2)
     })
     assert st == 0i32
 }
 
-test "green clock: pure clock floor handles stopped, zero, backward, recovering, and saturating clocks" {
-    // Normal advancing clock tracks raw without jumping ahead on early wake or slack.
-    assert green_clock_advance(1000u64, 1200u64, 500u64) == 1200u64
-    assert green_clock_advance(1000u64, 1500u64, 0u64) == 1500u64
-    // Clock returning 0 advances by slept_ns so a timed wait still ends.
-    let c0: u64 = green_clock_advance(0u64, 0u64, 0u64)
-    assert c0 == 0u64
-    let dl0: u64 = green_deadline_from(c0, 25_000_000u64)
+test "green clock: pure clock floor handles busy backward step, catch-up during sleep, stopped, and failed clocks" {
+    // 1. Normal advancing clock tracks raw without adding slept_ns or ending early.
+    let (f0, r0) = green_clock_advance(1000u64, 1000u64, 1200u64, 500u64)
+    assert f0 == 1200u64 && r0 == 1200u64
+    let (f1, r1) = green_clock_advance(f0, r0, 1500u64, 0u64)
+    assert f1 == 1500u64 && r1 == 1500u64
+    assert green_idle_wait_floor(f1, r1) == 1500u64
+
+    // 2. Clock steps back one hour on a busy carrier (slept_ns == 0 throughout): subsequent forward
+    //    ticks from the lower raw reading still advance the carrier floor by each forward delta.
+    let t_base: u64 = 10_000_000_000_000u64
+    let dl_busy: u64 = green_deadline_from(t_base, 30_000_000u64)
+    let (fb0, rb0) = green_clock_advance(t_base, t_base, t_base - 3_600_000_000_000u64, 0u64)
+    assert fb0 == t_base && rb0 == t_base - 3_600_000_000_000u64
+    let (fb1, rb1) = green_clock_advance(fb0, rb0, rb0 + 10_000_000u64, 0u64)
+    assert fb1 == t_base + 10_000_000u64 && fb1 < dl_busy && rb1 == rb0 + 10_000_000u64
+    let (fb2, rb2) = green_clock_advance(fb1, rb1, rb1 + 20_000_000u64, 0u64)
+    assert fb2 == t_base + 30_000_000u64 && fb2 >= dl_busy && rb2 == rb1 + 20_000_000u64
+
+    // 3. Back one hour and then a catch-up jump forward during an idle sleep:
+    //    the idle wait floor stays at `fb0` so WaitBudget charges only real progress past `fb0`
+    //    (not the +1h catch-up jump), and `green_clock_advance` clamps catch-up to `raw`.
+    let wf_back: u64 = green_idle_wait_floor(fb0, rb0)
+    assert wf_back == fb0
+    let b0: WaitBudget = wait_budget_start(50_000_000u64, rb0, wf_back)
+    assert b0.last_now == fb0 && b0.rem == 50_000_000u64
+    let raw_catchup: u64 = fb0 + 5_000_000u64
+    let b1: WaitBudget = wait_budget_charge(b0, raw_catchup, 0u64)
+    assert b1.rem == 45_000_000u64 && b1.last_now == raw_catchup
+    let (fc0, rc0) = green_clock_advance(fb0, rb0, raw_catchup, 0u64)
+    assert fc0 == raw_catchup && rc0 == raw_catchup
+    let raw_done: u64 = fb0 + 50_000_000u64
+    let b2: WaitBudget = wait_budget_charge(b1, raw_done, 45_000_000u64)
+    assert b2.rem == 0u64
+    let (fc1, rc1) = green_clock_advance(fc0, rc0, raw_done, 45_000_000u64)
+    assert fc1 == raw_done && rc1 == raw_done
+
+    // 4. Stopped clock: advances by slept_ns during idle sleeps, stays flat on busy reads,
+    //    and catches up without double-charging once raw moves past floor.
+    let (fs0, rs0) = green_clock_advance(5000u64, 5000u64, 5000u64, 0u64)
+    assert fs0 == 5000u64 && rs0 == 5000u64
+    let (fs1, rs1) = green_clock_advance(fs0, rs0, 5000u64, 200u64)
+    assert fs1 == 5200u64 && rs1 == 5000u64
+    assert green_idle_wait_floor(fs1, rs1) == 5200u64
+    let (fs2, rs2) = green_clock_advance(fs1, rs1, 5205u64, 0u64)
+    assert fs2 == 5205u64 && rs2 == 5205u64
+
+    // 5. Failed clock (`raw == 0`): advances by slept_ns; idle wait uses `u64.MAX` (sleep-only)
+    //    so a `0 -> T` recovery cannot end a sleep early, then tracks deltas past `T`.
+    let (fz0, rz0) = green_clock_advance(0u64, 0u64, 0u64, 0u64)
+    assert fz0 == 0u64 && rz0 == 0u64
+    assert green_idle_wait_floor(fz0, rz0) == std.u64.MAX
+    let dl0: u64 = green_deadline_from(fz0, 25_000_000u64)
     assert dl0 == 25_000_000u64
-    let c1: u64 = green_clock_advance(c0, 0u64, 10_000_000u64)
-    assert c1 == 10_000_000u64 && c1 < dl0
-    let c2: u64 = green_clock_advance(c1, 0u64, 15_000_000u64)
-    assert c2 == 25_000_000u64 && c2 >= dl0
-    // Stalled or backward-stepping clock advances monotonically by slept_ns and recovers once raw > last.
-    assert green_clock_advance(5000u64, 5000u64, 200u64) == 5200u64
-    assert green_clock_advance(5200u64, 4900u64, 300u64) == 5500u64
-    assert green_clock_advance(5500u64, 5400u64, 0u64) == 5500u64
-    assert green_clock_advance(5500u64, 9000u64, 100u64) == 9000u64
-    // Saturation at u64.MAX and non-zero deadline invariant (`0` means untimed).
-    assert green_clock_advance(std.u64.MAX - 10u64, 0u64, 100u64) == std.u64.MAX
+    let (fz1, rz1) = green_clock_advance(fz0, rz0, 0u64, 10_000_000u64)
+    assert fz1 == 10_000_000u64 && rz1 == 0u64 && fz1 < dl0
+    // Pure zero path finishes on time:
+    let (fz2, rz2) = green_clock_advance(fz1, rz1, 0u64, 15_000_000u64)
+    assert fz2 == 25_000_000u64 && rz2 == 0u64 && fz2 >= dl0
+    // Recovery `0 -> 500s` does NOT expire `dl0` early, and subsequent +15ms tick expires `dl0`:
+    let (fr0, rr0) = green_clock_advance(fz1, rz1, 500_000_000_000u64, 0u64)
+    assert fr0 == 10_000_000u64 && rr0 == 500_000_000_000u64 && fr0 < dl0
+    assert green_idle_wait_floor(fr0, rr0) == 500_000_000_000u64
+    let (fr1, rr1) = green_clock_advance(fr0, rr0, 500_015_000_000u64, 0u64)
+    assert fr1 == 25_000_000u64 && rr1 == 500_015_000_000u64 && fr1 >= dl0
+
+    // 6. Saturation at u64.MAX and non-zero deadline invariant (`0` means untimed).
+    let (fmax, rmax) = green_clock_advance(std.u64.MAX - 10u64, 0u64, 0u64, 100u64)
+    assert fmax == std.u64.MAX && rmax == 0u64
     assert green_deadline_from(std.u64.MAX - 10u64, 100u64) == std.u64.MAX
     assert green_deadline_from(0u64, 0u64) == 1u64
 }
 
-test "green profiler: pause flushes scalar counters under lock without draining TLS_PROF_SITES" {
+test "green profiler: pause keeps TLS_PROF_SITES while carrier exit flushes sites and clears inflight" {
     if !green_tests_ready("prof_counters_only") { return }
     let (st, _) = green_test_child(|| -> () {
+        // Enable scalar counters only (clear PROF_CTL_SITES so runtime allocs do not perturb site_tbl)
+        // and allocate a full-size site table (`PROF_SITE_TBL_FULL_BYTES`).
         let prev_ctl: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Acquire)
-        std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), prev_ctl | PROF_CTL_COUNTERS, std.sync.Ordering.SeqCst)
-        let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_BYTES)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), PROF_CTL_COUNTERS, std.sync.Ordering.SeqCst)
+        let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_FULL_BYTES)
         assert site_tbl != 0u64
-        for zi in 0..(PROF_SITE_TBL_BYTES / 8u64) { rt_store_u64(site_tbl, zi * 8u64, 0u64) }
-        rt_store_u64(site_tbl, 0u64, 0x1234u64)
-        rt_store_u64(site_tbl, 16u64, 77u64)
+        zero_bytes(site_tbl, PROF_SITE_TBL_FULL_BYTES)
+        prof_table_insert(site_tbl, 0x1234u64, 8u64, 77u64, 616u64)
         let prev_tbl: u64 = tls_get(TLS_PROF_SITES)
         tls_set(TLS_PROF_SITES, site_tbl)
+        rt_prof_flush_scalars()
         let before_allocs: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_ALLOCS), std.sync.Ordering.Acquire)
+        let pause_ok = SpikeProbe {}
+        let pause_ok_a: u64 = spike_probe_addr(pause_ok)
         let sched: u64 = green_sched_new()
         assert sched != 0u64
         assert green_sched_spawn(sched, || -> () {
@@ -3185,15 +3308,105 @@ test "green profiler: pause flushes scalar counters under lock without draining 
             assert green_yield() == 1u64
             let _ = std.u64.black_box(v[0u64])
         })
+        assert green_sched_spawn(sched, || -> () {
+            // Task 1 just paused: its scalar allocs must already be flushed, TLS_PROF_SITES must
+            // NOT have been drained by the pause, and ROOT_PROF_INFLIGHT must be non-zero.
+            let mid_allocs: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_ALLOCS), std.sync.Ordering.Acquire)
+            let mid_site: u64 = green_test_prof_site_count(site_tbl, 0x1234u64, 8u64)
+            let mid_inf: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst)
+            if mid_allocs > before_allocs && mid_site == 77u64 && mid_inf >= 1u64 {
+                std.rt.atomic_store_at<u64>(pause_ok_a, 1u64, std.sync.Ordering.Release)
+            }
+        })
         let (ok, _) = green_sched_run_all(sched)
         assert ok
-        let after_allocs: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_ALLOCS), std.sync.Ordering.Acquire)
-        assert after_allocs > before_allocs
-        assert rt_load_u64(site_tbl, 16u64) == 77u64
+        assert std.rt.atomic_load_at<u64>(pause_ok_a, std.sync.Ordering.Acquire) == 1u64
+        // Carrier exit (`green_sched_run_all` returning) must flush TLS_PROF_SITES into ROOT_PROF_SITES
+        // and release ROOT_PROF_INFLIGHT.
+        assert green_test_prof_site_count(site_tbl, 0x1234u64, 8u64) == 0u64
+        assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 0u64
+        let gtbl: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_SITES), std.sync.Ordering.Acquire)
+        assert green_test_prof_site_count(gtbl, 0x1234u64, 8u64) == 77u64
+
+        // Same contract for `green_carrier_enter` / `green_carrier_exit`.
+        prof_table_insert(site_tbl, 0x2468u64, 8u64, 19u64, 152u64)
+        let (pf, ps, pt) = green_carrier_enter(sched)
+        assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 1u64
+        green_carrier_exit(sched, pf, ps, pt)
+        assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 0u64
+        assert green_test_prof_site_count(site_tbl, 0x2468u64, 8u64) == 0u64
+        let gtbl2: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_SITES), std.sync.Ordering.Acquire)
+        assert green_test_prof_site_count(gtbl2, 0x2468u64, 8u64) == 19u64
+
         tls_set(TLS_PROF_SITES, prev_tbl)
         rt_free(site_tbl)
         std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), prev_ctl, std.sync.Ordering.SeqCst)
         green_sched_destroy(sched)
+    })
+    assert st == 0i32
+}
+
+test "green profiler: busy peer carrier marks snapshot incomplete; kernel sleep and exit flush sites" {
+    if !green_tests_ready("prof_peer_carrier_sites") { return }
+    let (st, _) = green_test_child(|| -> () {
+        // Ensure profiling is off while the peer thread initializes its TLS so `rt_sanitize_init`
+        // does not pre-set `PROF_EMIT_INCOMPLETE` before the carrier starts.
+        std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), 0u64, std.sync.Ordering.SeqCst)
+        let ctx: u64 = rt_alloc(48u64)
+        assert ctx != 0u64
+        zero_bytes(ctx, 48u64)
+        let fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.prof_peer_carrier_entry()) }
+        let tid: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(fp), thread_ptr(ctx)) } == 0i32
+        while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        // Arm profiling cleanly and release the peer thread into `green_sched_run_all`.
+        std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_EMITTED), 0u64, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_INFLIGHT), 0u64, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u32>(root_at(ROOT_PROF_LOCK), 0u32, std.sync.Ordering.SeqCst)
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & ((POOL_WORKER_BIT | BLK_WORKER_BIT) ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+        tls_set(TLS_PROF_STATE, PROF_TLS_OWNER)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), PROF_CTL_COUNTERS, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u32>(ctx, 2u32, std.sync.Ordering.Release)
+
+        // 1. Wait until the peer carrier is busy running its yielding task.
+        while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) < 3u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        let peer_sched: u64 = std.rt.atomic_load_at<u64>(ctx + 8u64, std.sync.Ordering.Acquire)
+        assert peer_sched != 0u64
+        // While peer carrier is busy, snapshot must report incomplete (.None) due to ROOT_PROF_INFLIGHT.
+        assert (std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_EMITTED), std.sync.Ordering.Acquire) & PROF_EMIT_INCOMPLETE) == 0u64
+        assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) >= 1u64
+        assert rt_prof_snapshot_allocs() is .None
+
+        // 2. Tell peer task to park so peer carrier flushes TLS_PROF_SITES, drops inflight, and sleeps.
+        std.rt.atomic_store_at<u32>(ctx, 4u32, std.sync.Ordering.Release)
+        while std.rt.atomic_load_at<u64>(peer_sched + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire) == 0u64 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 0u64
+        assert rt_prof_snapshot_allocs() is .Some
+        assert rt_prof_try_lock(PROF_LOCK_SPINS) == PROF_LOCK_ACQUIRED
+        let gtbl_idle: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_SITES), std.sync.Ordering.Acquire)
+        let cnt_idle: u64 = green_test_prof_site_count(gtbl_idle, 0x5678u64, 16u64)
+        rt_prof_unlock(0u32)
+        assert cnt_idle == 55u64
+
+        // 3. Wake peer task so it records a second site row and exits its carrier.
+        std.rt.atomic_store_at<u32>(ctx + 16u64, 1u32, std.sync.Ordering.Release)
+        std.rt.wake_all_u32(ctx + 16u64)
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+        assert std.rt.atomic_load_at<u64>(ctx + 24u64, std.sync.Ordering.Acquire) == 1u64
+        assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 0u64
+        assert rt_prof_snapshot_allocs() is .Some
+        assert rt_prof_try_lock(PROF_LOCK_SPINS) == PROF_LOCK_ACQUIRED
+        let gtbl_exit: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_SITES), std.sync.Ordering.Acquire)
+        let cnt_exit: u64 = green_test_prof_site_count(gtbl_exit, 0x9ABCu64, 24u64)
+        rt_prof_unlock(0u32)
+        assert cnt_exit == 33u64
+        rt_free(ctx)
     })
     assert st == 0i32
 }
@@ -3216,11 +3429,16 @@ test "green stacks: a burst past 64 stacks gives the memory of the others back" 
     if !green_tests_ready("purge_after_burst") { return }
     let sched: u64 = green_sched_new()
     assert sched != 0u64
+    let off0: u64 = GREEN_GUARD_BYTES + 64u64
+    let off1: u64 = GREEN_GUARD_BYTES + 32768u64 + 64u64
+    let off2: u64 = GREEN_GUARD_BYTES + 98304u64 + 64u64
     for _ in 0..200u64 {
         assert green_sched_spawn(sched, || -> () {
             let (base, _) = green_current_stack_bounds()
-            // A word far below the task's own frames, just above the guard.
-            rt_store_u64(base + GREEN_GUARD_BYTES + 64u64, 0u64, 0x5AFEu64)
+            // Three distinct pages far below the task's own frames, above the guard.
+            rt_store_u64(base + off0, 0u64, 0x5AFEu64)
+            rt_store_u64(base + off1, 0u64, 0x5AFEu64)
+            rt_store_u64(base + off2, 0u64, 0x5AFEu64)
             let _ = green_yield()
         })
     }
@@ -3229,13 +3447,25 @@ test "green stacks: a burst past 64 stacks gives the memory of the others back" 
     let kept = 0u64
     let warm: u64 = rt_load_u64(sched, GSCHED_FREE_STACKS)
     while warm != 0u64 {
-        if rt_load_u64(rt_load_u64(warm, GSSLOT_BASE) + GREEN_GUARD_BYTES + 64u64, 0u64) == 0x5AFEu64 { kept = kept + 1u64 }
+        let sb: u64 = rt_load_u64(warm, GSSLOT_BASE)
+        if rt_load_u64(sb + off0, 0u64) == 0x5AFEu64
+            && rt_load_u64(sb + off1, 0u64) == 0x5AFEu64
+            && rt_load_u64(sb + off2, 0u64) == 0x5AFEu64
+        {
+            kept = kept + 1u64
+        }
         warm = rt_load_u64(warm, GSSLOT_NEXT)
     }
     let given_back = 0u64
     let cold: u64 = rt_load_u64(sched, GSCHED_COLD_STACKS)
     while cold != 0u64 {
-        if rt_load_u64(rt_load_u64(cold, GSSLOT_BASE) + GREEN_GUARD_BYTES + 64u64, 0u64) == 0u64 { given_back = given_back + 1u64 }
+        let sb: u64 = rt_load_u64(cold, GSSLOT_BASE)
+        if rt_load_u64(sb + off0, 0u64) == 0u64
+            && rt_load_u64(sb + off1, 0u64) == 0u64
+            && rt_load_u64(sb + off2, 0u64) == 0u64
+        {
+            given_back = given_back + 1u64
+        }
         cold = rt_load_u64(cold, GSSLOT_NEXT)
     }
     assert kept == GREEN_FREE_KEEP_MAX
@@ -3245,33 +3475,77 @@ test "green stacks: a burst past 64 stacks gives the memory of the others back" 
 
 test "green clock: timed waits end on time while the clock is behind the carrier's floor" {
     if !green_tests_ready("clock_behind_floor") { return }
+    // 1. Idle carrier: check each of the two 20ms parks on its own.
     let sched: u64 = green_sched_new()
     assert sched != 0u64
-    // The same as a clock that went back by one hour: every read stays below the floor.
     let floor: u64 = std.rt.monotonic_ns() + 3_600_000_000_000u64
     rt_store_u64(sched, GSCHED_CLOCK_NOW, floor)
-    let took = SpikeProbe {}
-    let took_a: u64 = spike_probe_addr(took)
+    let took1 = SpikeProbe {}
+    let took1_a: u64 = spike_probe_addr(took1)
+    let took2 = SpikeProbe {}
+    let took2_a: u64 = spike_probe_addr(took2)
     let word = SpikeProbe {}
     let word_a: u64 = spike_probe_addr(word)
-    let t0: u64 = std.rt.monotonic_ns()
     assert green_sched_spawn(sched, || -> () {
+        let t1: u64 = std.rt.monotonic_ns()
         std.rt.park_point(word_a, 0u32, .Some(20_000_000u64))
+        let dt1: u64 = std.rt.monotonic_ns() - t1
+        let t2: u64 = std.rt.monotonic_ns()
         std.rt.park_point(word_a, 0u32, .Some(20_000_000u64))
-        std.rt.atomic_store_at<u64>(took_a, std.rt.monotonic_ns() - t0, std.sync.Ordering.Release)
+        let dt2: u64 = std.rt.monotonic_ns() - t2
+        std.rt.atomic_store_at<u64>(took1_a, dt1, std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u64>(took2_a, dt2, std.sync.Ordering.Release)
     })
     let (ok, _) = green_sched_run_all(sched)
     assert ok
-    let ns: u64 = std.rt.atomic_load_at<u64>(took_a, std.sync.Ordering.Acquire)
-    assert ns >= 40_000_000u64 && ns < 5_000_000_000u64
+    let ns1: u64 = std.rt.atomic_load_at<u64>(took1_a, std.sync.Ordering.Acquire)
+    let ns2: u64 = std.rt.atomic_load_at<u64>(took2_a, std.sync.Ordering.Acquire)
+    assert ns1 >= 20_000_000u64 && ns1 < 5_000_000_000u64
+    assert ns2 >= 20_000_000u64 && ns2 < 5_000_000_000u64
     assert rt_load_u64(sched, GSCHED_CLOCK_NOW) >= floor + 40_000_000u64
     green_sched_destroy(sched)
+
+    // 2. Busy carrier (never goes idle): clock is 1 hour behind the floor while two tasks spin;
+    //    forward raw ticks still advance the floor so the 20ms timed wait finishes on time.
+    let sched_b: u64 = green_sched_new()
+    assert sched_b != 0u64
+    let floor_b: u64 = std.rt.monotonic_ns() + 3_600_000_000_000u64
+    rt_store_u64(sched_b, GSCHED_CLOCK_NOW, floor_b)
+    let done_b = SpikeProbe {}
+    let done_b_a: u64 = spike_probe_addr(done_b)
+    let took_b = SpikeProbe {}
+    let took_b_a: u64 = spike_probe_addr(took_b)
+    let word_b = SpikeProbe {}
+    let word_b_a: u64 = spike_probe_addr(word_b)
+    assert green_sched_spawn(sched_b, || -> () {
+        let tb0: u64 = std.rt.monotonic_ns()
+        std.rt.park_point(word_b_a, 0u32, .Some(20_000_000u64))
+        std.rt.atomic_store_at<u64>(took_b_a, std.rt.monotonic_ns() - tb0, std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u64>(done_b_a, 1u64, std.sync.Ordering.Release)
+    })
+    for _ in 0..2u64 {
+        assert green_sched_spawn(sched_b, || -> () {
+            while std.rt.atomic_load_at<u64>(done_b_a, std.sync.Ordering.Acquire) == 0u64 {
+                let _ = green_yield()
+            }
+        })
+    }
+    let (ok_b, _) = green_sched_run_all(sched_b)
+    assert ok_b
+    let nsb: u64 = std.rt.atomic_load_at<u64>(took_b_a, std.sync.Ordering.Acquire)
+    assert nsb >= 20_000_000u64 && nsb < 5_000_000_000u64
+    assert std.rt.atomic_load_at<u64>(sched_b + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire) == 0u64
+    assert rt_load_u64(sched_b, GSCHED_CLOCK_NOW) >= floor_b + 20_000_000u64
+    green_sched_destroy(sched_b)
 }
 
 test "green profiler: exiting while the root waits inside a carrier keeps its counts" {
     if !green_tests_ready("prof_root_wait_exit") { return }
     let (status, _) = green_test_child(|| -> () {
-        assert rt_prof_enable_counters()
+        // Enable scalar counters directly in this child instead of calling rt_prof_enable_counters(),
+        // which can return false on glibc 2.27..2.31.
+        let prev_ctl: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Acquire)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), prev_ctl | PROF_CTL_COUNTERS, std.sync.Ordering.SeqCst)
         let sched: u64 = green_sched_new()
         assert sched != 0u64
         let _ = green_carrier_enter(sched)
