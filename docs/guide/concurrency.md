@@ -57,10 +57,10 @@ Two rare limits:
 - If the system clock stops, fails or jumps, a sleep can end early or late. When the thread goes idle, it still ends.
 
 ## Servers
-`std.sys.Net.serve_each(listener, 10_000u64, std.time.seconds(10)) { conn => ... }?` accepts connections, runs each handler in its own task (at most 10,000 at once) and closes the connection after it. `blood show --docs std.sys.Net.serve_each` has two complete servers.
+`std.sys.Net.serve_each(listener, 10_000u64, std.time.seconds(10)) { conn => ... }?` accepts connections, handles each in its own task (at most 10,000 at once), then closes it. `blood show --docs std.sys.Net.serve_each` has two servers.
 - **Stop:** cancel the calling scope's `scope_token()`. Handlers get the grace time (third argument, default none) to finish, then are cancelled.
-- **Under `PoolTasks`** a cancel wakes no blocked `accept` or `recv`: limit both with `Net.set_timeouts`.
-- Don't loop over `accept` and `fork`: a `fork` can't take over the `Fd`. For other items: `std.tasks.spawn_each`.
+- **Under `PoolTasks`,** or `GreenTasks` running on it, a cancel wakes no blocked `accept` or `recv`: limit both with `Net.set_timeouts`.
+- Don't loop over `accept` and `fork`: a `fork` can't own the `Fd`. For other items: `std.tasks.spawn_each`.
 
 ## Atomics, Mutex, Shared
 - `std.sync.Atomic<T>`: inline `Portable + Shareable` int/bool. `Atomic.new(move v)`, `a.load(o)`, `a.store(v, o)`, `Atomic.into_inner(move a)`; ints add `fetch_add(v, o)`; `a.compare_exchange(expected, desired, ok, fail) -> (T, bool)`; `std.sync.Ordering.{Relaxed,Acquire,Release,AcqRel,SeqCst}`. Borrow across scoped `fork`s; `Shared.new_atomic<u64>(0)` escapes.

@@ -19,10 +19,10 @@ namespace std;
 /// - **Limit.** With `max_connections` handlers running, nobody accepts. Further clients wait in the
 ///   listener's backlog until a handler returns.
 /// - **Stop.** Another task cancels the scope that `serve_each` is called in, with its
-///   [[std.tasks.scope_token]]. Under [[std.tasks.GreenTasks]] that wakes a waiting accept at once. It
-///   reaches every handler, whose waiting socket calls fail `ECANCELED`, and `serve_each` returns
-///   when all have ended. The listener stays open, and another process that shares it goes on
-///   accepting.
+///   [[std.tasks.scope_token]]. Where [[std.tasks.GreenTasks]] runs on green threads, that wakes a
+///   waiting accept at once, and the waiting socket calls of the handlers fail `ECANCELED`. Elsewhere
+///   the point about `PoolTasks` below applies. `serve_each` returns when all handlers have ended.
+///   The listener stays open, and another process that shares it goes on accepting.
 /// - **Stop gently.** With a `grace` time the cancel only stops accepting. The handlers have that long
 ///   to finish, then they are cancelled too. This server stops when `stop` is set:
 ///
@@ -44,7 +44,8 @@ namespace std;
 ///   process. The time runs from the cancel only: after an accept error the handlers finish without a
 ///   limit. It needs a task that runs beside the loop, so `grace` fails `IoKind.Invalid` under
 ///   [[std.tasks.Tasks.Deterministic]], inside an `@export`, and when no thread can start.
-/// - **Stop under [[std.tasks.PoolTasks]].** A cancel does not wake a blocked accept or `recv`. The
+/// - **Stop under [[std.tasks.PoolTasks]],** and under `GreenTasks` where that runs on `PoolTasks`,
+///   such as on macOS and Windows. A cancel does not wake a blocked accept or `recv`. The
 ///   accept ends with the next connection, which is closed unanswered. To end it without one, set a
 ///   receive timeout on the listener with [[std.sys.Net.set_timeouts]]: the loop then looks for a
 ///   cancel once per timeout and pauses 10 ms before it accepts again. In non-blocking mode it looks
@@ -56,7 +57,7 @@ namespace std;
 /// - **Slow clients.** A handler waits for its client without a limit. [[std.sys.Net.set_timeouts]]
 ///   limits each single `recv` and `send`, so a client that sends one byte in time, again and again,
 ///   still keeps its handler. For a deadline on the whole request, put its calls into
-///   `with_timeout(std.time.seconds(30)) { ... }` under `GreenTasks`.
+///   `with_timeout(std.time.seconds(30)) { ... }` on green threads.
 /// - **Order on `GreenTasks`.** A new connection is accepted, and its handler runs to its first wait,
 ///   before tasks that are ready already. While more connections are waiting, that is up to 64 in a
 ///   row, so do not compute long before the first `recv`. A single new client costs the others one

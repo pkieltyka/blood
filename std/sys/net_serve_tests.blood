@@ -2,6 +2,15 @@
 namespace std;
 
 priv fn sv_get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
+
+/// Whether `GreenTasks` runs on green threads here. Elsewhere it runs on `PoolTasks`, where a cancel does not wake a waiting accept.
+priv fn sv_green(name: str) -> bool {
+    if std.rt.green_platform_ok() { return true }
+    if std.os.target_os() < 2u8 {
+        provide { std.os.Libc } { std.os.write_stderr("skip std.sys.net_serve_tests (${name}): green_platform_ok() is false on this host\n") }
+    }
+    false
+}
 priv fn sv_listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 })?
 }
@@ -66,6 +75,7 @@ priv fn sv_scope(l: std.os.Fd, limit: u64, clients: u64, rounds: u64, knock: boo
 }
 
 test "serve_each: 200 connections, then a cancel wakes the waiting accept (GreenTasks)" {
+    if !sv_green("200 connections") { return }
     provide { std.tasks.GreenTasks, std.sys.Net.Live } {
         let l = sv_listen()?
         defer std.sys.Net.close_quiet(move l)
@@ -96,6 +106,7 @@ test "serve_each: a cancel ends a non-blocking listener's loop without a connect
 test "serve_each: the limit holds and every client beyond it is served (GreenTasks, PoolTasks)" {
     provide { std.sys.Net.Live } {
         for green in [true, false] {
+            if green && !sv_green("limit") { continue }
             let l = sv_listen()?
             defer std.sys.Net.close_quiet(move l)
             let n = sv_count()
@@ -184,6 +195,7 @@ priv fn sv_gentle(l: std.os.Fd, limit: u64, grace: i64, rest: bool, knock: bool,
 test "serve_each: a handler finishes within the grace time, and the server ends with it (GreenTasks, PoolTasks)" {
     provide { std.sys.Net.Live } {
         for green in [true, false] {
+            if green && !sv_green("grace time") { continue }
             let l = sv_listen()?
             defer std.sys.Net.close_quiet(move l)
             let n = sv_count()
@@ -194,6 +206,7 @@ test "serve_each: a handler finishes within the grace time, and the server ends 
     }
 }
 test "serve_each: a stuck handler ends after the grace time, also at the limit (GreenTasks)" {
+    if !sv_green("stuck handler") { return }
     provide { std.tasks.GreenTasks, std.sys.Net.Live } {
         for limit in [1u64, 8u64] {
             let l = sv_listen()?
@@ -256,8 +269,10 @@ test "serve_each: the documented server with a grace time (GreenTasks), and its 
         let a = sv_count()
         let b = sv_count()
         provide { std.tasks.GreenTasks } {
-            assert sv_until(l, true, std.time.seconds(10), a)? == 1u64 && sv_get(a.done) == 1u64
-            assert sv_until(l, false, std.time.millis(50), b)? == 0u64 && sv_get(b.done) == 0u64 && sv_get(b.most) == 1u64
+            if sv_green("documented server") {
+                assert sv_until(l, true, std.time.seconds(10), a)? == 1u64 && sv_get(a.done) == 1u64
+                assert sv_until(l, false, std.time.millis(50), b)? == 0u64 && sv_get(b.done) == 0u64 && sv_get(b.most) == 1u64
+            }
             assert sv_until_error(a)?
         }
         assert provide { std.tasks.PoolTasks } { sv_until_error(a)? }
@@ -320,6 +335,7 @@ priv fn sv_echo_sink(conn: std.os.Fd, n: SvCount) needs { std.sys.Net } {
     }
 }
 test "serve_each: the documented echo server, and a deadline for a slow client (GreenTasks)" {
+    if !sv_green("documented echo server") { return }
     provide { std.tasks.GreenTasks, std.sys.Net.Live } {
         let l = sv_listen()?
         defer std.sys.Net.close_quiet(move l)
@@ -329,6 +345,44 @@ test "serve_each: the documented echo server, and a deadline for a slow client (
         let b = sv_count()
         sv_deadline(l, b)?
         assert sv_get(b.good) == 1u64 && sv_get(b.now) >= 5u64
+    }
+}
+
+/// Connects and sends nothing. Answers 0 for the end of the stream, 1 when the connection stays open, and 2 for any other error.
+priv fn sv_late_client(port: u16) -> u64 needs { std.sys.Net } {
+    try {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        std.sys.Net.set_timeouts(c, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }), .None)?
+        let rx = std.bytes.Bytes.new()
+        if std.sys.Net.recv(c, mut rx)? == 0u64 { 0u64 } else { 1u64 }
+    } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { 1u64 } else { 2u64 } }
+}
+/// Cancels a server after `pause_ms` and then connects. Counts its handlers in `now`. Answers what the client saw, or 3 after an accept error.
+priv fn sv_late(pause_ms: i64, n: SvCount) -> u64 needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let l = sv_listen()?
+    let port: u16 = try { std.sys.Net.local_port(l)? } catch { std.sys.IoError { .. } => 0u16 }
+    scope {
+        let tok = std.tasks.scope_token()
+        let k = fork {
+            sv_ms(pause_ms)
+            tok.cancel()
+            sv_late_client(port)
+        }
+        let clean = try { std.sys.Net.serve_each(l, 8u64) { conn => let _ = sv_inc(n.now); sv_echo(conn) }?; true } catch { std.sys.IoError { .. } => false }
+        // When the loop was not in accept yet, it did not take the client. This resets it.
+        std.sys.Net.close_quiet(move l)
+        let saw = k.join_ok()
+        if clean { saw } else { 3u64 }
+    }
+}
+test "serve_each: the connection that wakes an accept after a cancel is closed and gets no handler (PoolTasks)" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live } {
+        let n = sv_count()
+        let saw = 2u64
+        // Again with a longer pause when the cancel came before the accept.
+        for i in 1i64..20i64 { if saw == 2u64 { saw = sv_late(20i64 * i, n)? } }
+        assert saw == 0u64 && sv_get(n.now) == 0u64
     }
 }
 
@@ -347,7 +401,7 @@ priv fn sv_other_process(l: std.os.Fd) -> bool needs { std.tasks.Tasks, std.sys.
     }
 }
 test "serve_each: another process goes on accepting after a gentle stop (GreenTasks)" {
-    if !std.os.linux() { return }
+    if !sv_green("another process") { return }
     provide { std.sys.Net.Live, std.test.TrapChild } {
         let l = sv_listen()?
         defer std.sys.Net.close_quiet(move l)
@@ -450,6 +504,7 @@ test "serve_each: in a scope that is cancelled already it returns at once (Green
 
 /// A handler waits for the rest of a request when the scope is cancelled.
 test "serve_each: a cancel in the middle of a request ends the handler and closes the connection (GreenTasks)" {
+    if !sv_green("middle of a request") { return }
     provide { std.tasks.GreenTasks, std.sys.Net.Live } {
         let l = sv_listen()?
         defer std.sys.Net.close_quiet(move l)

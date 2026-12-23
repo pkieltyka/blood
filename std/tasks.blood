@@ -3694,8 +3694,9 @@ pub fn spawn_each<T: ?Discard + std.Portable>(max_concurrency: u64, next: || -> 
 /// [[spawn_each]] with two scopes, for a server that stops accepting and lets its tasks finish:
 /// `next` runs under the calling scope, `run` and `finish` under the scope that `handlers` names.
 /// Cancelling the calling scope ends the loop and leaves the running tasks alone. Cancelling
-/// `handlers` ends them and the loop. When `handlers` does not enclose the call, nothing else
-/// cancels the tasks, and the call returns only after they have ended by themselves.
+/// `handlers` ends them and the loop. When `handlers` does not enclose the call, that does not wake
+/// a waiting `next`: the loop ends with the next item, which is still run and finished. Nothing else
+/// cancels the tasks then, and the call returns only after they have ended by themselves.
 pub fn std.rt.spawn_each_in<T: ?Discard + std.Portable>(handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
     spawn_each_scoped<T>(handlers, max_concurrency, next, finish, run)
 }
