@@ -253,8 +253,8 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
             }
         })
 
-        // Joining a completed PoolTasks handle inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Joining a completed PoolTasks handle inside a green carrier must trap with RequiresViolation.
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
             let done = std.sync.WaitFlag.new()
             defer done.close()
             provide { std.tasks.PoolTasks } {
@@ -273,8 +273,8 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
             }
         })
 
-        // Joining a pending PoolTasks handle inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Joining a pending PoolTasks handle inside a green carrier must trap with RequiresViolation.
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
             let gate = std.sync.WaitFlag.new()
             defer gate.close()
             provide { std.tasks.PoolTasks } {
@@ -293,8 +293,8 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
             }
         })
 
-        // Joining a completed OffPoolTasks handle inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Joining a completed OffPoolTasks handle inside a green carrier must trap with RequiresViolation.
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
             let done = std.sync.WaitFlag.new()
             defer done.close()
             provide { std.rt.OffPoolTasks } {
@@ -313,8 +313,8 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
             }
         })
 
-        // Joining a pending OffPoolTasks handle inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Joining a pending OffPoolTasks handle inside a green carrier must trap with RequiresViolation.
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
             let gate = std.sync.WaitFlag.new()
             defer gate.close()
             provide { std.rt.OffPoolTasks } {
@@ -1139,6 +1139,8 @@ priv fn green_join_storm(rounds: u64) -> (u64, bool) {
     if provide { PoolTasks } { Tasks.carrier_limit() } < 2u64 { return (0u64, true) }
     let caller_tid: u64 = task_tid()
     let ran_inline = std.sync.Atomic<u64>.new(0u64)
+    // How many joins the joiner has begun.
+    let begun = std.sync.Atomic<u64>.new(0u64)
     let handles = std.sync.Channel.new<(u64, u64)>(1u64)
     let answers = std.sync.Channel.new<u64>(1u64)
     let done = 0u64
@@ -1152,6 +1154,7 @@ priv fn green_join_storm(rounds: u64) -> (u64, bool) {
                         let got: Option<(u64, u64)> = try { handles.recv()? }
                         match got {
                             .Some((id, cell)) => {
+                                let _ = begun.fetch_add(1u64, std.sync.Ordering.AcqRel)
                                 std.rt.task_native_join(id, cell)
                                 let _ = answers.send(std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire))
                             }
@@ -1165,8 +1168,9 @@ priv fn green_join_storm(rounds: u64) -> (u64, bool) {
                     scope {
                         for r in 0..rounds {
                             let t = fork {
-                                let _ = std.rt.green_yield()
-                                for i in 0..(r * 7u64) % 900u64 { let _ = std.u64.black_box(i) }
+                                // End at a moving distance from the moment the joiner starts to join.
+                                while begun.load(std.sync.Ordering.Acquire) <= r { std.rt.pool_yield_now() }
+                                for i in 0..(r * 7u64) % 1000u64 { let _ = std.u64.black_box(i) }
                                 r
                             }
                             let _ = handles.send((t.inner.task_id, t.inner.cell))

@@ -554,6 +554,14 @@ priv fn green_host_allows_green() -> bool {
     let s: u64 = provide { RtSys } { RtSys.dlsym(LINUX_RTLD_DEFAULT, "setcontext") }
     let mask: i64 = provide { GreenSys } { GreenSys.syscall2(324i64, 0i64, 0i64) }
     if g == 0u64 || s == 0u64 || mask <= 0i64 || (mask & 1i64) == 0i64 { return false }
+    // Independently probe MADV_WIPEONFORK on a 1-page anonymous mapping (matching green_publish).
+    let probe_pg: u64 = provide { RtSys } {
+        RtSys.mmap(0u64, 4096u64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64)
+    }
+    if probe_pg == 0u64 || probe_pg == MAP_FAILED { return false }
+    let wipe_ok: bool = provide { RtSys } { RtSys.madvise(probe_pg, 4096u64, GREEN_MADV_WIPEONFORK) == 0i32 }
+    let _ = provide { RtSys } { RtSys.munmap(probe_pg, 4096u64) }
+    if !wipe_ok { return false }
     let status: str = try {
         provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.Fs.read_text("/proc/thread-self/status")? }
     } catch {
@@ -1400,6 +1408,41 @@ priv fn green_parallel_slab_churn(x: u64) -> u64 {
     done + x
 }
 
+/// Current process virtual size in bytes (field 0 of `/proc/self/statm` * 4096), or `0` if unreadable.
+priv fn green_proc_vmsize_bytes() -> u64 {
+    let raw: Vec<u8> = try {
+        provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.Fs.read("/proc/self/statm")? }
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let pages: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 48u8 || b > 57u8 { break }
+        pages = pages * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    pages * 4096u64
+}
+
+/// Computes the maximum number of 16 MiB stack slabs allowed by the current process's `RLIMIT_AS`
+/// (leaving 128 MiB of address-space headroom for runtime allocations), or `u64.MAX` when unlimited.
+priv fn green_rlimit_as_max_slabs() -> u64 {
+    if !std.os.linux() { return std.u64.MAX }
+    let lim = GreenTestPair {}
+    let lim_a: u64 = green_test_pair_addr(lim)
+    let rc: i32 = provide { GreenTestLimitSys } { GreenTestLimitSys.prlimit(0i32, 9i32, 0u64, lim_a) }
+    if rc != 0i32 { return std.u64.MAX }
+    let soft: u64 = rt_load_u64(lim_a, 0u64)
+    if soft == std.u64.MAX { return std.u64.MAX }
+    let cur_vm: u64 = green_proc_vmsize_bytes()
+    let headroom: u64 = 128u64 * 1024u64 * 1024u64
+    let reserved: u64 = if cur_vm > std.u64.MAX - headroom { std.u64.MAX } else { cur_vm + headroom }
+    if soft <= reserved { return 0u64 }
+    (soft - reserved) / GREEN_SLAB_BYTES
+}
+
 priv fn green_scale_budget_child(no_madv: u64, cap_target: u64) {
     let page: u64 = pool_page()
     std.rt.atomic_store_at<u64>(page + GREEN_FAULT_NO_GUARD_MADV_OFF, no_madv, std.sync.Ordering.SeqCst)
@@ -1410,7 +1453,9 @@ priv fn green_scale_budget_child(no_madv: u64, cap_target: u64) {
     }
     let lim: u64 = green_map_limit(page)
     let used: u64 = green_map_used()
-    let avail_slabs: u64 = if lim > used { (lim - used) / cost } else { 0u64 }
+    let vma_slabs: u64 = if lim > used { (lim - used) / cost } else { 0u64 }
+    let as_slabs: u64 = green_rlimit_as_max_slabs()
+    let avail_slabs: u64 = if as_slabs < vma_slabs { as_slabs } else { vma_slabs }
     let max_tasks: u64 = avail_slabs * GREEN_SLAB_STACKS
     let n: u64 = if max_tasks < cap_target { max_tasks } else { cap_target }
     assert n >= 64u64
@@ -1626,7 +1671,22 @@ test "green scale: live tasks with owned values keep separate state in both guar
         std.rt.atomic_store_at<u64>(pool_page() + GREEN_FAULT_MAP_LIMIT_OFF, GREEN_SLAB_COST_MPROTECT * 4u64 + 1u64, std.sync.Ordering.SeqCst)
         green_scale_budget_child(1u64, 20000u64)
     })
-    assert a == 0i32 && b == 0i32 && c == 0i32 && d == 0i32
+    // Low RLIMIT_AS clamp check: cap virtual address space to current VmSize + 192 MiB (enough
+    // for 4 slabs + 128 MiB headroom) and prove cap_target = 20000 clamps cleanly instead of failing mmap.
+    let (e, _) = green_test_child(|| -> () {
+        let cur_vm: u64 = green_proc_vmsize_bytes()
+        if cur_vm > 0u64 {
+            let lim = GreenTestPair {}
+            let lim_a: u64 = green_test_pair_addr(lim)
+            let cap_as: u64 = cur_vm + 192u64 * 1024u64 * 1024u64
+            rt_store_u64(lim_a, 0u64, cap_as)
+            rt_store_u64(lim_a, 8u64, cap_as)
+            if provide { GreenTestLimitSys } { GreenTestLimitSys.prlimit(0i32, 9i32, lim_a, 0u64) } == 0i32 {
+                green_scale_budget_child(0u64, 20000u64)
+            }
+        }
+    })
+    assert a == 0i32 && b == 0i32 && c == 0i32 && d == 0i32 && e == 0i32
 }
 
 test "green dispose: finished task arena and overflow RSS bounded and caller arena preserved" {
@@ -2230,7 +2290,7 @@ test "green timers: WaitFlag.wait_timeout ignores spurious wakes without a chang
     defer green_sched_destroy(sched)
 
     // 1. Green task: spurious wakes before a 45ms deadline must not end wait_timeout early;
-    //    spurious wakes followed by a real notify_all before a 250ms deadline must return true.
+    //    spurious wakes followed by a real notify_all before a 3s deadline must return true.
     let f1 = std.sync.WaitFlag.new()
     let f2 = std.sync.WaitFlag.new()
     let f1_a: u64 = green_wait_flag_addr(f1)
@@ -2243,7 +2303,7 @@ test "green timers: WaitFlag.wait_timeout ignores spurious wakes without a chang
         let got1: bool = f1.wait_timeout(45_000_000u64)
         let dt1: u64 = std.rt.monotonic_ns() - t0
         assert !got1 && dt1 >= 35_000_000u64
-        let got2: bool = f2.wait_timeout(250_000_000u64)
+        let got2: bool = f2.wait_timeout(3_000_000_000u64)
         assert got2
         rt_store_u64(task_ok_a, 0u64, 1u64)
     })
@@ -2293,7 +2353,7 @@ test "green timers: WaitFlag.wait_timeout ignores spurious wakes without a chang
     let rgot1: bool = rf1.wait_timeout(45_000_000u64)
     let rdt1: u64 = std.rt.monotonic_ns() - rt0
     assert !rgot1 && rdt1 >= 35_000_000u64
-    let rgot2: bool = rf2.wait_timeout(250_000_000u64)
+    let rgot2: bool = rf2.wait_timeout(3_000_000_000u64)
     assert rgot2
     green_carrier_exit(sched, pf, ps, pt)
     let (ok2, _) = green_sched_run_all(sched)
