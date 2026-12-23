@@ -1476,15 +1476,59 @@ priv fn green_poller_ensure(sched: u64) -> (i32, bool) {
     (ep, was_stale)
 }
 
+/// Stack buffer for decimal formatting inside [[green_epoll_fatal_trap]] (zero heap allocations).
+@repr(C) @interior_mut
+priv struct GreenNumBuf {
+    bytes: [u8; 32] = [0u8; 32],
+}
+
+priv fn green_num_buf_addr(b: GreenNumBuf) -> u64 = @intrinsic("atomic_addr");
+
 /// Stops the program with a clear fatal trap when an already-validated carrier `epoll` descriptor
 /// fails with a non-`EINTR` error (indicating foreign code closed or replaced it), rather than
-/// spinning or hanging indefinitely.
+/// spinning or hanging indefinitely. Passes site `0` to `rt_trap` (a non-zero site above 1 is
+/// dereferenced as a pointer by the trap handler) and prints `err` in the stderr report.
 @overflow(trap)
 priv fn green_epoll_fatal_trap(err: i32) {
+    if !std.os.linux() { return () }
     provide { std.os.Libc } {
-        std.os.write_stderr("blood green carrier: epoll_wait failed permanently (poller descriptor closed or replaced)\n")
+        std.os.write_stderr("blood green carrier: epoll_wait failed permanently (errno=")
     }
-    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, if err > 0i32 { err.to_u64() } else { 0u64 })
+    let nb = GreenNumBuf {};
+    let nb_a: u64 = green_num_buf_addr(nb);
+    let len: u64 = 0u64;
+    let neg: bool = err < 0i32;
+    let v: u64 = if neg { (0i64 - err.to_i64()).to_u64() } else { err.to_u64() };
+    if v == 0u64 {
+        std.rt.atomic_store_at<u8>(nb_a, '0', std.sync.Ordering.Relaxed);
+        len = 1u64
+    } else {
+        while v > 0u64 && len < 24u64 {
+            std.rt.atomic_store_at<u8>(nb_a + len, (48u64 + (v % 10u64)).to_u8(), std.sync.Ordering.Relaxed);
+            v = v / 10u64;
+            len = len + 1u64
+        }
+        if neg && len < 25u64 {
+            std.rt.atomic_store_at<u8>(nb_a + len, '-', std.sync.Ordering.Relaxed);
+            len = len + 1u64
+        }
+        let lo: u64 = 0u64;
+        let hi: u64 = len - 1u64;
+        while lo < hi {
+            let a: u8 = std.rt.atomic_load_at<u8>(nb_a + lo, std.sync.Ordering.Relaxed);
+            let b: u8 = std.rt.atomic_load_at<u8>(nb_a + hi, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u8>(nb_a + lo, b, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u8>(nb_a + hi, a, std.sync.Ordering.Relaxed);
+            lo = lo + 1u64;
+            hi = hi - 1u64
+        }
+    }
+    let _ = provide { GreenSys } { GreenSys.write_ptr(2i32, nb_a, len) };
+    let _ = std.u64.black_box(nb_a);
+    provide { std.os.Libc } {
+        std.os.write_stderr(", poller descriptor closed or replaced)\n")
+    }
+    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
 }
 
 /// Runs one Linux `epoll` wait on `ep`: `epoll_wait(-1)` for untimed sleeps, `epoll_wait(0)` for

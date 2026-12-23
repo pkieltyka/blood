@@ -1642,8 +1642,11 @@ test "green io: creation epoll probe refusal returns -errno without parking and 
         gio_close_std(ca);
         gio_close_std(cb)
     });
-    assert st != 0i32
-    assert report.contains("epoll_wait failed permanently")
+    let exited: bool = (st & 127i32) == 0i32;
+    let code: i32 = (st >> 8i32) & 255i32;
+    assert exited && code == 101i32
+    assert report.contains("blood trap: requires_violation")
+    assert report.contains("epoll_wait failed permanently (errno=9,")
 }
 
 test "green io: forked child poller repair preserves reused inherited fd and destroy ignores stale wait count" {
