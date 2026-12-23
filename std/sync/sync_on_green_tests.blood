@@ -538,6 +538,7 @@ test "on green: WaitFlag notify_all, multi-waiter, spurious wake storms, and u64
 /// round we delay its notify until a new task has reused the cancelled waiter's stack.
 priv fn sog_flag_carrier(flag: WaitFlag, release: WaitFlag, mode: u64) needs { std.test.Asserts } {
     provide { std.tasks.GreenTasks } {
+        let fresh_stack = Atomic.new<u64>(0u64);
         scope {
             sog_assert_green();
             let (got, stack) = scope {
@@ -558,13 +559,20 @@ priv fn sog_flag_carrier(flag: WaitFlag, release: WaitFlag, mode: u64) needs { s
                 let fresh = fork {
                     let (base, _) = std.rt.green_current_stack_bounds();
                     let other = WaitFlag.new();
-                    release.notify_all();
-                    let ok = flag.wait_timeout(3_000_000_000u64) && !other.wait_cancel(.Some(1_000_000u64));
+                    let start = wait_clock_ns();
+                    fresh_stack.store(base, Ordering.Release);
+                    let notified = flag.wait_timeout(3_000_000_000u64);
+                    let elapsed = wait_clock_ns() - start;
+                    let quiet = !other.wait_cancel(.Some(1_000_000u64));
                     WaitFlag.close(move other);
-                    (base, ok)
+                    (notified && quiet, elapsed)
                 };
-                let (base, ok) = fresh.join_ok();
-                assert stack != 0u64 && stack == base && ok;
+                // On this carrier the first switch after publishing the base is the park.
+                let _ = std.rt.green_yield();
+                assert stack != 0u64 && fresh_stack.load(Ordering.Acquire) == stack && !flag.is_set();
+                release.notify_all();
+                let (ok, elapsed) = fresh.join_ok();
+                assert ok && elapsed < 1_000_000_000u64;
             }
         }
     }
@@ -583,7 +591,7 @@ test "on green: remote WaitFlag notify, racing cancel and late notify after stac
                 let worker = fork {
                     ready.notify_all();
                     let released = release.wait_timeout(3_000_000_000u64);
-                    flag.notify_all();
+                    if released { flag.notify_all() }
                     (released, std.perf.thread_id())
                 };
                 assert ready.wait_timeout(3_000_000_000u64);

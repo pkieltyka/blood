@@ -15,6 +15,7 @@ compiler/drive/asan_cache_e2e_tests.blood	linux	std/**
 compiler/drive/build/targets_tests.blood	any	std/**
 compiler/drive/build_tests.blood	linux	std/**
 compiler/drive/chan_unwind_tests.blood	linux	std/**
+compiler/drive/green_wake_drift_tests.blood	any	std/**
 compiler/drive/lint/lint_tests.blood	any	tools/lint-ratchet.sh,tools/workspace-manifest.sh
 compiler/drive/race_ok_e2e_tests.blood	linux	std/**
 compiler/drive/spawn_each_export_tests.blood	linux	std/**
