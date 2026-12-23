@@ -13,7 +13,6 @@ priv shareable extern service NetGreenSys {
     fn gettid(nr: i64) -> i64 fails { std.os.Errno } = "syscall";
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
     fn setsockopt_tv(fd: i32, level: i32, name: i32, val: NgTimeval, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
-    fn setsockopt_i32(fd: i32, level: i32, name: i32, val: i32, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
 }
 
 priv fn ng_sleep_ms(ms: u64) needs { std.sys.Clock } {
@@ -92,20 +91,29 @@ priv fn ng_set_timeout_ms(raw: i32, is_send: bool, ms: i64) -> bool {
 
 priv fn ng_set_buf_size(raw: i32, opt: i32, bytes: i32) {
     if !std.os.linux() { return }
-    let _ = try { provide { NetGreenSys } { NetGreenSys.setsockopt_i32(raw, std.os.SOL_SOCKET, opt, bytes, 4u32)? } }
+    let ok: bool = provide { std.os.Libc } {
+        try {
+            let rc: i32 = std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, opt, std.os.SockOpt { value: bytes }, 4u32)?;
+            rc == 0i32
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    };
+    assert ok
 }
 
 priv const NG_SO_SNDBUF: i32 = 7i32;
 priv const NG_SO_RCVBUF: i32 = 8i32;
 
-/// Fills socket `fd`'s send buffer without blocking (using `MSG_DONTWAIT`) so the next blocking
-/// `Net.send` / `send_from` / `send_vectored2` / `sendfile` must park waiting for writability.
+/// Fills socket `fd`'s send buffer without blocking (using `MSG_DONTWAIT`) and asserts that
+/// `EAGAIN` is actually reached so the next blocking send call must park waiting for writability.
 priv fn ng_fill_send_buf(fd: std.os.Fd) -> u64 {
     let raw: i32 = fd.borrow().raw_fd();
     ng_set_buf_size(raw, NG_SO_SNDBUF, 4096i32);
     let chunk: Vec<u8> = Vec.filled<u8>(4096u64, 0x5Au8);
     let total: u64 = 0u64;
     let rounds: u64 = 0u64;
+    let hit_eagain: bool = false;
     provide { std.os.Libc } {
         while rounds < 2048u64 {
             let r: Result<u64, std.os.Errno> = try {
@@ -118,11 +126,16 @@ priv fn ng_fill_send_buf(fd: std.os.Fd) -> u64 {
                     if n == 0u64 { break }
                     total = total + n;
                 },
-                .Err(_) => break,
+                .Err(e) => {
+                    assert e.code == std.os.EAGAIN
+                    hit_eagain = true;
+                    break
+                },
             }
             rounds = rounds + 1u64;
         }
     }
+    assert hit_eagain && total > 0u64
     total
 }
 
@@ -336,17 +349,18 @@ test "net green: sibling keeps running through accept, recv, partial send, send_
         };
         assert ticks.load(std.sync.Ordering.Acquire) >= 3u64
 
-        // 2. Large partial Net.send (256 KiB on an already-full socket buffer) while sibling ticks and receiver drains.
+        // 2. Large partial Net.send (256 KiB on a real 4 KiB-configured buffer) without pre-filling:
+        // verifies the first write is partial, hits EAGAIN, parks while sibling ticks, and resumes
+        // across multiple sends until all 256 KiB arrive intact.
         let (srv_fd, cli_fd) = ng_tcp_pair()?;
         defer std.sys.Net.close_quiet(move srv_fd)
         defer std.sys.Net.close_quiet(move cli_fd)
-        let pre0: u64 = ng_fill_send_buf(cli_fd);
-        assert pre0 > 0u64
         let total_len: u64 = 256u64 * 1024u64;
         let big: Vec<u8> = Vec.with_capacity<u8>(total_len);
         for i in 0u64..total_len { big.push(((i * 131u64 + 7u64) & 255u64).to_u8()) }
         let send_done = std.sync.WaitFlag.new();
         defer std.sync.WaitFlag.close(move send_done)
+        let saw_sender_still_running = std.sync.Atomic.new<u64>(0u64);
         ticks.store(0u64, std.sync.Ordering.Release);
 
         scope {
@@ -368,34 +382,35 @@ test "net green: sibling keeps running through accept, recv, partial send, send_
                 ng_os_tid() == root_tid
             };
             let drainer = fork {
-                // Delay start so sender hits EAGAIN immediately and parks while sibling ticks.
+                // Delay so sender writes its partial first chunk, fills the small buffer, and parks on EAGAIN.
                 ng_sleep_ms(20u64);
-                let want: u64 = pre0 + total_len;
                 let got: u64 = 0u64;
                 let ok: bool = true;
                 let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64);
-                while got < want {
+                while got < total_len {
+                    if !send_done.is_set() {
+                        let _ = saw_sender_still_running.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    }
                     buf.clear();
                     let n: u64 = try { std.sys.Net.recv_upto(srv_fd, mut buf, 8192u64)? } catch { std.sys.IoError { .. } => 0u64 };
                     if n == 0u64 { ok = false; break }
                     let v = buf.view_of();
                     for j in 0u64..n {
-                        if got + j >= pre0 {
-                            let idx: u64 = got + j - pre0;
-                            let expect: u8 = ((idx * 131u64 + 7u64) & 255u64).to_u8();
-                            if v[j] != expect { ok = false; break }
-                        }
+                        let expect: u8 = (((got + j) * 131u64 + 7u64) & 255u64).to_u8();
+                        if v[j] != expect { ok = false; break }
                     }
                     if !ok { break }
                     got = got + n;
                 }
-                ok && got == want && ng_os_tid() == root_tid
+                ok && got == total_len && ng_os_tid() == root_tid
             };
             assert sender.join_ok()
             assert sibling.join_ok()
             assert drainer.join_ok()
         };
         assert ticks.load(std.sync.Ordering.Acquire) >= 3u64
+        assert saw_sender_still_running.load(std.sync.Ordering.Acquire) >= 2u64
+        let _ = std.sync.Atomic.into_inner(move saw_sender_still_running);
 
         // 3. send_from on a full send buffer parks green until receiver drains.
         let pre1: u64 = ng_fill_send_buf(cli_fd);
@@ -558,7 +573,8 @@ test "net green: every net_green_wait outcome row (off, timeout, cancel ECANCELE
         assert sib_ticks.load(std.sync.Ordering.Acquire) >= 2u64
 
         // Full send timeout -> WouldBlock.
-        let _ = ng_fill_send_buf(c_fd);
+        let filled: u64 = ng_fill_send_buf(c_fd);
+        assert filled > 0u64
         assert ng_set_timeout_ms(c_fd.borrow().raw_fd(), true, 30i64)
         let send_to_wb: bool = scope {
             let w = fork {
@@ -672,10 +688,15 @@ test "net green: every net_green_wait outcome row (off, timeout, cancel ECANCELE
             let closer = fork {
                 ng_sleep_ms(20u64);
                 provide { std.os.Libc } {
-                    let _ = try std.os.close(move std.os.from_raw(raw_to_close))
+                    try {
+                        std.os.close(move std.os.from_raw(raw_to_close))?;
+                        true
+                    } catch {
+                        std.os.Errno { .. } => false,
+                    }
                 }
             };
-            closer.join_ok();
+            assert closer.join_ok();
             waiter.join_ok()
         };
         // Disarm close_s without double-closing raw_to_close (already closed by sibling).
@@ -902,12 +923,13 @@ test "net green: connect zero and positive timeout, connect_fd SO_SNDTIMEO, and 
         provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
             scope {
                 let thread2 = fork {
-                    let _ = try c1_ready.recv();
+                    let got_ready: bool = try { c1_ready.recv()? } catch { std.sync.ChannelClosed {} => false };
+                    assert got_ready
                     c2_tid.store(ng_os_tid().to_u64(), std.sync.Ordering.Release);
                     let (rc, el): (i32, u64) = ng_carrier2_wait(p_raw);
                     c2_el.store(el, std.sync.Ordering.Release);
                     c2_rc.store((rc + 10i32).to_u64(), std.sync.Ordering.Release);
-                    let _ = c2_done.try_send(true);
+                    assert c2_done.try_send(true).is_ok()
                 };
 
                 // Carrier 1 runs on the main OS thread.
@@ -919,13 +941,18 @@ test "net green: connect zero and positive timeout, connect_fd SO_SNDTIMEO, and 
                         };
                         let kick = fork {
                             ng_sleep_ms(15u64);
-                            let _ = c1_ready.try_send(true);
-                            let _ = try c2_done.recv();
+                            assert c1_ready.try_send(true).is_ok()
+                            let got_done: bool = try { c2_done.recv()? } catch { std.sync.ChannelClosed {} => false };
+                            assert got_done
                             // Drain one queued connection so carrier 1's wait finishes promptly.
-                            let _ = try {
+                            let acc_ok: bool = try {
                                 let a: std.os.Fd = std.sys.Net.accept(listener)?;
                                 std.sys.Net.close_quiet(move a);
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
                             };
+                            assert acc_ok
                         };
                         kick.join_ok();
                         w1.join_ok();
