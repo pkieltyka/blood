@@ -1,4 +1,4 @@
-/// Tests for `std/rt/green.blood` (step 3a: stacks, switch, per-task state).
+/// Tests for `std/rt/green.blood` (step 3a: stacks, switch, per-task state, slabs, guards, probes).
 namespace std.rt;
 
 @repr(C) @interior_mut
@@ -16,6 +16,45 @@ priv struct Aligned16 {
 }
 
 priv fn aligned16_addr(x: Aligned16) -> u64 = @intrinsic("atomic_addr");
+
+/// Dummy 2-word `DetTlsSlot` (`{ hook_fp, rt_ptr }`) for verifying `TLS_DET_SCHED` coexistence.
+@repr(C) @interior_mut
+priv struct DummyDetSlot {
+    hook_fp: u64 = 0u64,
+    rt_ptr: u64 = 0u64,
+}
+
+priv fn dummy_det_slot_addr(s: DummyDetSlot) -> u64 = @intrinsic("atomic_addr");
+
+/// Raw pthread entry point used to verify `TLS_FLAG_GREEN` survives `rt_sanitize_init()` on a
+/// brand-new OS thread whose `CACHE_SAN_INIT` bit starts clear, and that `TLS_EXPORT_DEPTH != 0`
+/// disables `green_platform_ok()`.
+@target(os: "linux")
+priv shareable extern service GreenTestThreadSym {
+    @c_symbol("green_test_fresh_thread_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+@c_fn("green_test_fresh_thread_entry")
+priv fn green_test_fresh_thread_entry(out_a: u64) -> u64 {
+    if out_a == 0u64 || !std.os.linux() { return 0u64 }
+    let before: u64 = tls_get(TLS_FLAGS)
+    let was_uninit: bool = (before & CACHE_SAN_INIT) == 0u64
+    // Set TLS_FLAG_GREEN BEFORE this thread's first heap allocation invokes rt_sanitize_init().
+    tls_set(TLS_FLAGS, before | TLS_FLAG_GREEN)
+    let v: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    v.push(42u64)
+    let after: u64 = tls_get(TLS_FLAGS)
+    let survived: bool = (after & TLS_FLAG_GREEN) != 0u64 && (after & CACHE_SAN_INIT) != 0u64 && v[0u64] == 42u64
+    tls_set(TLS_FLAGS, after & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+    let (ran_ok, steps) = green_spike_run_one(|| -> () {
+        assert green_yield() == 1u64
+    })
+    let bits: u64 = (if was_uninit { 1u64 } else { 0u64 })
+        | (if survived { 2u64 } else { 0u64 })
+        | (if ran_ok && steps == 2u64 { 4u64 } else { 0u64 })
+    std.rt.atomic_store_at<u64>(out_a, bits, std.sync.Ordering.Release)
+    0u64
+}
 
 priv enum SpikeTree {
     Leaf { n: u64 },
@@ -168,6 +207,37 @@ priv fn run_under_root_arena_and_zero_budget(sched: u64) -> (bool, u64, u64) {
     }
 }
 
+/// Deep recursion hitting the 16 KiB low guard page (`@cold` prevents inlining; touching a local
+/// `[u64; 256]` = 2 KiB frame guarantees non-tail recursion down into the guard).
+@cold
+priv fn green_overflow_recurse(n: u64) -> u64 {
+    let pad: [u64; 256] = [n; 256]
+    let v: u64 = std.u64.black_box(pad[n & 255u64])
+    if n == 0u64 { v } else { v + green_overflow_recurse(n - 1u64) }
+}
+
+/// Single oversized stack frame (`[u64; 36864]` = 288 KiB > 256 KiB stack) whose 4 KiB stack probe
+/// hits the 16 KiB guard page in one frame prologue without stepping past it.
+@cold
+priv fn green_overflow_big_frame(seed: u64) -> u64 {
+    let huge: [u64; 36864] = [seed; 36864]
+    std.u64.black_box(huge[0u64]) + std.u64.black_box(huge[36863u64])
+}
+
+/// Feeds `s` through `green_shstk_scan_step` + `green_shstk_scan_finish` for pure parser tests.
+priv fn scan_shstk_str(s: str) -> bool {
+    let line_st: u64 = 0u64
+    let tok_st: u64 = 0u64
+    let found: bool = false
+    for i in 0..s.len() {
+        let (nl, nt, nf) = green_shstk_scan_step(line_st, tok_st, found, s.byte(i))
+        line_st = nl
+        tok_st = nt
+        found = nf
+    }
+    green_shstk_scan_finish(line_st, tok_st, found)
+}
+
 test "green spike: one task runs on its own aligned stack through pool_hook and det_sched_dispatch" {
     if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
     assert green_platform_ok()
@@ -286,4 +356,338 @@ test "green state swap: two interleaving tasks isolate arena, heap budget, and r
     assert rt_load_u64(sum_b_p, 0u64) == 288u64
     assert rt_load_u64(allocs_a_p, 0u64) == 9u64
     assert rt_load_u64(allocs_b_p, 0u64) == 30u64
+}
+
+test "green flag: TLS_FLAG_GREEN survives first heap allocation on a fresh thread" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let out = SpikeProbe {}
+    let out_a: u64 = spike_probe_addr(out)
+    let entry: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.entry()) }
+    let tid: u64 = 0u64
+    let rc: i32 = provide { ThreadSys } {
+        ThreadSys.create(mut tid, std.Option.None, thread_ptr(entry), thread_ptr(out_a))
+    }
+    assert rc == 0i32
+    let joined: i32 = provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) }
+    assert joined == 0i32
+    let bits: u64 = std.rt.atomic_load_at<u64>(out_a, std.sync.Ordering.Acquire)
+    // bit 0: CACHE_SAN_INIT was 0 before first alloc; bit 1: TLS_FLAG_GREEN survived; bit 2: task ran on fresh thread.
+    assert bits == 7u64
+}
+
+test "green dispatch: coexisting TLS_DET_SCHED slot stays intact across green dispatch" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let dummy = DummyDetSlot { hook_fp: 0x1122_3344_5566_7788u64, rt_ptr: 0x99AA_BBCC_DDEE_FF00u64 }
+    let dummy_a: u64 = dummy_det_slot_addr(dummy)
+    let saved_det: u64 = tls_get(TLS_DET_SCHED)
+    defer tls_set(TLS_DET_SCHED, saved_det)
+
+    // With TLS_DET_SCHED set, green_platform_ok() must refuse to start a new carrier.
+    tls_set(TLS_DET_SCHED, dummy_a)
+    assert !green_platform_ok()
+    assert green_sched_new() == 0u64
+    tls_set(TLS_DET_SCHED, 0u64)
+
+    // With a live green carrier AND TLS_DET_SCHED both set on the same thread, green_yield()
+    // through det_sched_dispatch(POOL_HOOK_GREEN, ...) must leave TLS_DET_SCHED and its slot intact.
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    let ran = SpikeProbe {}
+    let ran_a: u64 = spike_probe_addr(ran)
+    assert green_sched_spawn(sched, || -> () {
+        assert det_sched_slot() == dummy_a
+        assert rt_load_u64(dummy_a, 0u64) == 0x1122_3344_5566_7788u64
+        assert rt_load_u64(dummy_a, 8u64) == 0x99AA_BBCC_DDEE_FF00u64
+        assert green_yield() == 1u64
+        assert det_sched_slot() == dummy_a
+        assert rt_load_u64(dummy_a, 0u64) == 0x1122_3344_5566_7788u64
+        assert rt_load_u64(dummy_a, 8u64) == 0x99AA_BBCC_DDEE_FF00u64
+        rt_store_u64(ran_a, 0u64, 1u64)
+    })
+    tls_set(TLS_DET_SCHED, dummy_a)
+    let (ok, steps) = green_sched_run_all(sched)
+    assert ok && steps == 2u64
+    assert rt_load_u64(ran_a, 0u64) == 1u64
+    assert det_sched_slot() == dummy_a
+    assert rt_load_u64(dummy_a, 0u64) == 0x1122_3344_5566_7788u64
+    assert rt_load_u64(dummy_a, 8u64) == 0x99AA_BBCC_DDEE_FF00u64
+    green_sched_destroy(sched)
+}
+
+test "green guards: STATE_ARGV == 0 and shstk status parsing disable green cleanly" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let saved_argv: u64 = rt_state_get(STATE_ARGV)
+    defer rt_state_set(STATE_ARGV, saved_argv)
+    assert saved_argv != 0u64 && green_platform_ok()
+    rt_state_set(STATE_ARGV, 0u64)
+    assert !green_platform_ok()
+    assert green_sched_new() == 0u64
+    rt_state_set(STATE_ARGV, saved_argv)
+    assert green_platform_ok()
+
+    // Non-zero TLS_EXPORT_DEPTH must also disable green_platform_ok().
+    let saved_exp: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    defer tls_set(std.sync.TLS_EXPORT_DEPTH, saved_exp)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    assert !green_platform_ok()
+    assert green_sched_new() == 0u64
+    tls_set(std.sync.TLS_EXPORT_DEPTH, saved_exp)
+    assert green_platform_ok()
+
+    // Pure shadow-stack status scanner checks.
+    assert scan_shstk_str("Name:\tapp\nx86_Thread_features:\tshstk\n")
+    assert scan_shstk_str("x86_Thread_features:\tibt shstk\n")
+    assert scan_shstk_str("x86_Thread_features:\tshstk")
+    assert !scan_shstk_str("x86_Thread_features:\t\n")
+    assert !scan_shstk_str("x86_Thread_features:\tibt\n")
+    assert !scan_shstk_str("x86_Thread_features:\tshstk_extra\n")
+    assert !scan_shstk_str("x86_Thread_features_locked:\tshstk\nx86_Thread_features:\t\n")
+}
+
+test "green scale: 10,000 tasks yielding concurrently on one carrier" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let used_before: u64 = green_map_used()
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    let acc = SpikeProbe {}
+    let acc_a: u64 = spike_probe_addr(acc)
+    let n: u64 = 10000u64
+    for i in 0..n {
+        assert green_sched_spawn(sched, || -> () {
+            assert green_yield() == 1u64
+            assert green_yield() == 1u64
+            let cur: u64 = rt_load_u64(acc_a, 0u64)
+            rt_store_u64(acc_a, 0u64, cur + i + 1u64)
+        })
+    }
+    // 10,000 live stacks requires ceil(10000 / 64) = 157 slabs.
+    assert green_sched_slab_count(sched) == 157u64
+    let (ok, steps) = green_sched_run_all(sched)
+    assert ok && steps == n * 3u64
+    assert rt_load_u64(acc_a, 0u64) == n * (n + 1u64) / 2u64
+    // All 157 * 64 = 10048 stacks returned to free list (bodies beyond 64 released via MADV_DONTNEED).
+    assert green_sched_free_count(sched) == 157u64 * GREEN_SLAB_STACKS
+    green_sched_destroy(sched)
+    assert green_map_used() == used_before
+}
+
+test "green reuse: 100,000 tasks in sequence keep one slab and a stable mapping count" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let used_before: u64 = green_map_used()
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    let acc = SpikeProbe {}
+    let acc_a: u64 = spike_probe_addr(acc)
+
+    // Warm the first 64-stack slab before snapshotting /proc/self/maps.
+    assert green_sched_spawn(sched, || -> () { let _ = green_yield() })
+    let (warm_ok, _) = green_sched_run_all(sched)
+    assert warm_ok && green_sched_slab_count(sched) == 1u64
+    let maps_before: u64 = green_count_proc_maps()
+    assert maps_before > 0u64
+
+    let n: u64 = 100000u64
+    for i in 0..n {
+        assert green_sched_spawn(sched, || -> () {
+            assert green_yield() == 1u64
+            let cur: u64 = rt_load_u64(acc_a, 0u64)
+            rt_store_u64(acc_a, 0u64, cur + 1u64)
+        })
+        let (ok, steps) = green_sched_run_all(sched)
+        assert ok && steps == 2u64
+    }
+    let maps_after: u64 = green_count_proc_maps()
+    assert rt_load_u64(acc_a, 0u64) == n
+    assert green_sched_slab_count(sched) == 1u64
+    assert green_sched_free_count(sched) == GREEN_SLAB_STACKS
+    // Mapping count stays stable (allowing tiny glibc/allocator noise, never scaling with 100k tasks).
+    assert maps_after <= maps_before + 8u64
+    green_sched_destroy(sched)
+    assert green_map_used() == used_before
+}
+
+test "green overflow: deep recursion hits guard page with SIGSEGV and stack overflow report" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let res: Result<(i32, str), std.os.Errno> = provide { std.test.TrapChild, std.os.Libc } {
+        try {
+            Result.Ok(std.test.child_report(|| -> () {
+                let _ = green_spike_run_one(|| -> () {
+                    let _ = std.u64.black_box(green_overflow_recurse(512u64))
+                })
+            })?)
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    match res {
+        .Ok((status, msg)) => {
+            assert (status & 127i32) == 11i32
+            assert msg.contains("possible stack overflow")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "green overflow: single oversized frame hits guard page via stack probe with SIGSEGV" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let res: Result<(i32, str), std.os.Errno> = provide { std.test.TrapChild, std.os.Libc } {
+        try {
+            Result.Ok(std.test.child_report(|| -> () {
+                let _ = green_spike_run_one(|| -> () {
+                    let _ = std.u64.black_box(green_overflow_big_frame(7u64))
+                })
+            })?)
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    match res {
+        .Ok((status, msg)) => {
+            assert (status & 127i32) == 11i32
+            assert msg.contains("possible stack overflow")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "green overflow: mprotect fallback guard page also catches overflow with SIGSEGV" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let res: Result<(i32, str), std.os.Errno> = provide { std.test.TrapChild, std.os.Libc } {
+        try {
+            Result.Ok(std.test.child_report(|| -> () {
+                let page: u64 = pool_page()
+                std.rt.atomic_store_at<u64>(page + GREEN_FAULT_NO_GUARD_MADV_OFF, 1u64, std.sync.Ordering.Release)
+                let _ = green_spike_run_one(|| -> () {
+                    let _ = std.u64.black_box(green_overflow_recurse(512u64))
+                })
+            })?)
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    match res {
+        .Ok((status, msg)) => {
+            assert (status & 127i32) == 11i32
+            assert msg.contains("possible stack overflow")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "green failures: forced guard, getcontext, setcontext, and VMA budget failures roll back cleanly" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let page: u64 = pool_page()
+    assert page != 0u64
+    let used_before: u64 = green_map_used()
+
+    // 1. Forced guard failure: slab is unmapped, budget refunded, no unguarded stack handed out.
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_GUARD_OFF, 1u64, std.sync.Ordering.Release)
+    assert !green_sched_spawn(sched, || -> () {})
+    assert green_sched_slab_count(sched) == 0u64
+    assert green_sched_free_count(sched) == 0u64
+    assert green_map_used() == used_before
+
+    // 2. Forced getcontext failure: task fails to enter, stack returned to free list cleanly.
+    assert green_sched_spawn(sched, || -> () { assert false })
+    assert green_sched_slab_count(sched) == 1u64
+    assert green_sched_free_count(sched) == GREEN_SLAB_STACKS - 1u64
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_GETCTX_OFF, 1u64, std.sync.Ordering.Release)
+    let (ok_g, steps_g) = green_sched_run_all(sched)
+    assert !ok_g && steps_g == 1u64
+    assert green_sched_free_count(sched) == GREEN_SLAB_STACKS
+
+    // 3. Forced setcontext failure: task state rolled back to root state, stack returned to free list.
+    assert green_sched_spawn(sched, || -> () { assert false })
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_SETCTX_OFF, 1u64, std.sync.Ordering.Release)
+    let (ok_s, steps_s) = green_sched_run_all(sched)
+    assert !ok_s && steps_s == 1u64
+    assert green_sched_free_count(sched) == GREEN_SLAB_STACKS
+    assert (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64
+    green_sched_destroy(sched)
+    assert green_map_used() == used_before
+
+    // 4. Forced VMA budget exhaustion under mprotect fallback (128 mappings/slab):
+    //    limit 128 allows 1 slab (64 stacks), 65th concurrent task fails; destroy refunds all 128.
+    let sched2: u64 = green_sched_new()
+    assert sched2 != 0u64
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_NO_GUARD_MADV_OFF, 1u64, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, used_before + GREEN_SLAB_COST_MPROTECT + 1u64, std.sync.Ordering.Release)
+    defer {
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_NO_GUARD_MADV_OFF, 0u64, std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, 0u64, std.sync.Ordering.Release)
+    }
+    for _i in 0..GREEN_SLAB_STACKS {
+        assert green_sched_spawn(sched2, || -> () { let _ = green_yield() })
+    }
+    assert green_map_used() == used_before + GREEN_SLAB_COST_MPROTECT
+    assert !green_sched_spawn(sched2, || -> () {})
+    assert green_sched_slab_count(sched2) == 1u64
+    let (ok2, steps2) = green_sched_run_all(sched2)
+    assert ok2 && steps2 == GREEN_SLAB_STACKS * 2u64
+    green_sched_destroy(sched2)
+    assert green_map_used() == used_before
+
+    // 5. Out-of-memory trap when no stack can be allocated (child process).
+    let oom_res: Result<(i32, str), std.os.Errno> = provide { std.test.TrapChild, std.os.Libc } {
+        try {
+            Result.Ok(std.test.child_report(|| -> () {
+                let s3: u64 = green_sched_new()
+                assert s3 != 0u64
+                let p3: u64 = pool_page()
+                std.rt.atomic_store_at<u64>(p3 + GREEN_FAULT_MAP_LIMIT_OFF, 1u64, std.sync.Ordering.Release)
+                green_sched_spawn_or_trap(s3, || -> () {})
+            })?)
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    match oom_res {
+        .Ok((status, msg)) => {
+            assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 101i32
+            assert msg.contains("blood trap: arena_out_of_memory")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "green profiler: finished task respects frozen ROOT_PROF_LOCK and does not mutate totals" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let res: Result<(i32, str), std.os.Errno> = provide { std.test.TrapChild, std.os.Libc } {
+        try {
+            Result.Ok(std.test.child_report(|| -> () {
+                // Arm scalar profiling counters and freeze ROOT_PROF_LOCK (state 2, as exit report does).
+                std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), PROF_CTL_COUNTERS, std.sync.Ordering.Release)
+                std.rt.atomic_store_at<u32>(root_at(ROOT_PROF_LOCK), 2u32, std.sync.Ordering.Release)
+                let before: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_ALLOCS), std.sync.Ordering.Acquire)
+                let sched: u64 = green_sched_new()
+                assert sched != 0u64
+                assert green_sched_spawn(sched, || -> () {
+                    let v: Vec<u64> = Vec.with_capacity<u64>(8u64)
+                    v.push(1u64)
+                    assert green_yield() == 1u64
+                })
+                assert green_sched_spawn(sched, || -> () {
+                    let v: Vec<u64> = Vec.with_capacity<u64>(8u64)
+                    v.push(2u64)
+                    assert green_yield() == 1u64
+                })
+                let (ok, steps) = green_sched_run_all(sched)
+                green_sched_destroy(sched)
+                assert ok && steps == 4u64
+                let after: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_ALLOCS), std.sync.Ordering.Acquire)
+                assert after == before
+            })?)
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    match res {
+        .Ok((status, msg)) => {
+            assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
+            assert !msg.contains("blood trap:")
+        },
+        .Err(_) => assert false,
+    }
 }
