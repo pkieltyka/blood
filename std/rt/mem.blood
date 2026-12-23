@@ -867,6 +867,7 @@ pub const GREEN_OP_IO_DEADLINE: u64 = 6u64;
 pub const GREEN_OP_IO_WAIT: u64 = 7u64;
 pub const GREEN_OP_IO_CLOSE_BEGIN: u64 = 8u64;
 pub const GREEN_OP_IO_CLOSE_END: u64 = 9u64;
+pub const GREEN_OP_IO_TICK: u64 = 10u64;
 
 /// Direction flags and result codes for [[green_io_wait]].
 pub const GREEN_IO_READ: u32 = 1u32;
@@ -1012,6 +1013,22 @@ pub fn green_completion_word(page: u64, live: u64) -> u64 {
     if table == 0u64 { return 0u64 }
     let idx: u64 = ((live >> 6u64) ^ (live >> 14u64)) & (GREEN_COMP_SLOTS - 1u64);
     table + GTBL_COMP_OFF + idx * GREEN_COMP_STRIDE
+}
+
+/// Counts one socket or poll call made on an active green carrier without switching tasks.
+/// Off a carrier (or on WebAssembly / BIR VM) this is a single TLS flag test and returns at once.
+/// Every 16 consecutive calls without a task switch, yields once and marks the carrier scheduler
+/// loop to poll epoll, inbox, and timers before picking the next task.
+@inline
+@overflow(trap)
+pub fn green_io_tick() {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return () }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return () }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return () }
+    let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if code == 0u64 { return () }
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_IO_TICK, 0u64)
 }
 
 /// True when the current native thread is executing on an active green carrier (`TLS_FLAG_GREEN`
