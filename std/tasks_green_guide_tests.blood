@@ -1,0 +1,126 @@
+/// What `docs/guide/concurrency.md` says about [[GreenTasks]], for the statements that no other test
+/// shows. Change a test here together with the guide.
+namespace std.tasks;
+
+/// What a user writes: a whole `PoolTasks` scope, or a `par_map` on `PoolTasks`, in a green scope.
+priv fn guide_pool_scope() -> u64 {
+    provide { PoolTasks } { scope { let t = fork { 7u64 }; Task.join_ok(move t) } }
+}
+
+priv fn guide_pool_par_map() -> u64 {
+    let items: [u64; 200] = [1u64; 200]
+    provide { PoolTasks } { par_map(items, |x: u64| -> u64 { x + 1u64 }).len() }
+}
+
+test "guide: pool work inside a green scope traps, and beside it works" {
+    if !green_tasks_supported() { return }
+    assert guide_pool_scope() == 7u64
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
+            provide { GreenTasks } { scope { let _ = guide_pool_scope() } }
+        })
+        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
+            provide { GreenTasks } { scope { let t = fork { guide_pool_scope() }; let _ = Task.join_ok(move t) } }
+        })
+        // With one CPU a `par_map` on the pool forks nothing, so there is nothing to trap.
+        if (provide { PoolTasks } { Tasks.width() }) > 1u64 {
+            std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
+                provide { GreenTasks } { scope { let t = fork { guide_pool_par_map() }; let _ = Task.join_ok(move t) } }
+            })
+        } else {
+            provide { GreenTasks } { scope { let t = fork { guide_pool_par_map() }; assert Task.join_ok(move t) == 200u64 } }
+        }
+    }
+}
+
+/// Two items that need each other: the first waits up to 50 ms for the second to run.
+priv fn guide_meets(i: u64, second_ran: std.sync.WaitFlag) -> bool {
+    if i == 0u64 { second_ran.wait_timeout(50_000_000u64) } else { second_ran.notify_all(); true }
+}
+
+test "guide: par_map runs its items one after another, so items that need each other must be forked" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        let ids: [u64; 2] = [0u64, 1u64]
+        let mapped = std.sync.WaitFlag.new()
+        defer mapped.close()
+        let met = par_map(ids, |i: u64| -> bool { guide_meets(i, mapped) })
+        assert !met[0] && met[1]
+        let forked = std.sync.WaitFlag.new()
+        defer forked.close()
+        scope {
+            let a = fork { guide_meets(0u64, forked) }
+            let b = fork { guide_meets(1u64, forked) }
+            assert Task.join_ok(move a)
+            assert Task.join_ok(move b)
+        }
+    }
+}
+
+test "guide: a sibling's store is not seen by a task that spins, and is seen after it waits" {
+    if !green_tasks_supported() { return }
+    let word = std.sync.Atomic.new<u64>(0u64)
+    provide { GreenTasks } {
+        scope {
+            let spinner = fork {
+                let end = std.rt.monotonic_ns() + 30_000_000u64
+                while word.load(std.sync.Ordering.Acquire) == 0u64 && std.rt.monotonic_ns() < end {}
+                let spun = word.load(std.sync.Ordering.Acquire)
+                let _ = helper_sleep_ok(std.time.millis(1))
+                (spun, word.load(std.sync.Ordering.Acquire))
+            }
+            let writer = fork { word.store(1u64, std.sync.Ordering.Release) }
+            assert Task.join_ok(move spinner) == (0u64, 1u64)
+            Task.join_ok(move writer)
+        }
+    }
+    let _ = std.sync.Atomic.into_inner(move word)
+}
+
+test "guide: Latch, Barrier and Semaphore waits let a sibling run" {
+    if !green_tasks_supported() { return }
+    let latch = std.sync.Latch.new(1u64)
+    let barrier = std.sync.Barrier.new(2u64)
+    let permits = std.sync.Semaphore.new(0u64)
+    let caller = std.perf.thread_id()
+    provide { GreenTasks } {
+        scope {
+            let a = fork {
+                latch.wait()
+                let _ = barrier.wait()
+                permits.release(1u64)
+                std.perf.thread_id()
+            }
+            let b = fork {
+                latch.count_down()
+                let _ = barrier.wait()
+                permits.acquire(1u64)
+                std.perf.thread_id()
+            }
+            assert Task.join_ok(move a) == caller
+            assert Task.join_ok(move b) == caller
+        }
+    }
+}
+
+test "guide: a cancel wakes neither a race arm in recv nor a fork that waits for a place" {
+    if !green_tasks_supported() { return }
+    let quiet = std.sync.Channel.new<u64>(1u64)
+    provide { GreenTasks } {
+        let t0 = std.rt.monotonic_ns()
+        let first = race { 1u64, match quiet.recv_timeout(40_000_000u64) { .Ok(v) => v, .Err(_) => 2u64 } }
+        assert first == 1u64
+        assert std.rt.monotonic_ns() - t0 >= 40_000_000u64
+        let t1 = std.rt.monotonic_ns()
+        scope(max_concurrency = 1) {
+            let tok = scope_token()
+            let a = fork { tok.cancel(); let _ = quiet.recv_timeout(40_000_000u64) }
+            // The first task takes the only place and cancels the scope while this fork waits for it.
+            let b = fork { () }
+            assert std.rt.monotonic_ns() - t1 >= 40_000_000u64
+            Task.join_ok(move a)
+            Task.join_ok(move b)
+        }
+    }
+    std.sync.Channel.release(move quiet)
+}
