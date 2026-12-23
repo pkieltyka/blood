@@ -76,6 +76,7 @@ pub layer std.sys.Clock.Live: std.sys.Clock {
     fn sleep(d: std.time.Duration) {
         if d.ns <= 0 { return }
         let ns: u64 = d.ns.to_u64()
+        if std.rt.green_sleep_ns(ns) { return }
         let start = std.rt.monotonic_ns()
         let is_wasm = std.os.target() is .Wasm
         let tok = if !is_wasm { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }

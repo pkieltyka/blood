@@ -351,3 +351,549 @@ test "GreenTasks: a PoolTasks system thread can join a green task handle" {
     assert joined_ok.load(std.sync.Ordering.Acquire) == 1u64
     assert got_val == 12345u64
 }
+
+@align(32)
+@derive(Copy)
+priv struct GreenAlign32 {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+@align(64)
+@derive(Copy)
+priv struct GreenAlign64 {
+    k0: u64,
+    k1: u64,
+    k2: u64,
+    k3: u64,
+    k4: u64,
+    k5: u64,
+    k6: u64,
+    k7: u64,
+}
+
+priv fn green_mutex_hold_and_wait(
+    m: view std.sync.Mutex<u64>,
+    saw_self_held: std.sync.Atomic<u64>,
+    holder_in: std.sync.WaitFlag,
+    release_holder: std.sync.WaitFlag,
+    delta: u64,
+) {
+    m.with(|mut v: u64| -> () {
+        if m.is_held_by_current_task() {
+            let _ = saw_self_held.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+        holder_in.notify_all()
+        let _ = release_holder.wait_timeout(5_000_000_000u64)
+        v = v + delta
+    })
+}
+
+priv fn green_mutex_contend(
+    m: view std.sync.Mutex<u64>,
+    saw_self_held: std.sync.Atomic<u64>,
+    saw_sibling_not_held: std.sync.Atomic<u64>,
+    holder_in: std.sync.WaitFlag,
+    check_try_none: bool,
+    delta: u64,
+) {
+    let _ = holder_in.wait_timeout(5_000_000_000u64)
+    if !m.is_held_by_current_task() {
+        let _ = saw_sibling_not_held.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+    if check_try_none {
+        assert m.try_with(|mut v: u64| -> u64 { v }) is .None
+    }
+    m.with(|mut v: u64| -> () {
+        if m.is_held_by_current_task() {
+            let _ = saw_self_held.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+        v = v + delta
+    })
+}
+
+priv fn green_shared_mutex_bump(sm: view std.sync.Shared<std.sync.Mutex<u64>>, n: u64) {
+    for _ in 0..n {
+        sm.with_mutex(|mut v: u64| -> () {
+            let _ = std.rt.green_yield()
+            v = v + 1u64
+        })
+    }
+}
+
+priv fn green_mutex_check_root_owned(
+    rm: view std.sync.Mutex<u64>,
+    child_saw_not_mine: std.sync.Atomic<u64>,
+    child_try_none: std.sync.Atomic<u64>,
+) {
+    if !rm.is_held_by_current_task() {
+        child_saw_not_mine.store(1u64, std.sync.Ordering.Release)
+    }
+    if rm.try_with(|mut x: u64| -> u64 { x }) is .None {
+        child_try_none.store(1u64, std.sync.Ordering.Release)
+    }
+}
+
+priv fn green_mutex_reenter_inner(m: view std.sync.Mutex<u64>) {
+    m.with(|mut _w: u64| -> () { () })
+}
+
+priv fn green_mutex_reenter_self(m: view std.sync.Mutex<u64>) {
+    m.with(|mut _v: u64| -> () {
+        green_mutex_reenter_inner(m)
+    })
+}
+
+priv fn green_mutex_reenter_from_root_body(m: view std.sync.Mutex<u64>) {
+    provide { std.tasks.GreenTasks } {
+        scope {
+            green_mutex_reenter_inner(m)
+        }
+    }
+}
+
+priv fn green_mutex_reenter_from_root(m: view std.sync.Mutex<u64>) {
+    m.with(|mut _v: u64| -> () {
+        green_mutex_reenter_from_root_body(m)
+    })
+}
+
+priv fn green_root_scope_while_holding_mutex_body(
+    rm: view std.sync.Mutex<u64>,
+    child_saw_not_mine: std.sync.Atomic<u64>,
+    child_try_none: std.sync.Atomic<u64>,
+) {
+    assert rm.is_held_by_current_task()
+    provide { std.tasks.GreenTasks } {
+        scope {
+            assert rm.is_held_by_current_task()
+            let c = fork {
+                green_mutex_check_root_owned(rm, child_saw_not_mine, child_try_none)
+            }
+            c.join_ok()
+            assert rm.is_held_by_current_task()
+        }
+    }
+}
+
+priv fn green_root_scope_while_holding_mutex(
+    rm: view std.sync.Mutex<u64>,
+    child_saw_not_mine: std.sync.Atomic<u64>,
+    child_try_none: std.sync.Atomic<u64>,
+) {
+    rm.with(|mut v: u64| -> () {
+        green_root_scope_while_holding_mutex_body(rm, child_saw_not_mine, child_try_none)
+        v = v + 1u64
+    })
+}
+
+test "GreenTasks: two tasks ping-ponging across two channels, and close/cancel racing waits" {
+    if !green_tasks_supported() { return () }
+    let a_to_b = std.sync.Channel.new<u64>(1u64)
+    let b_to_a = std.sync.Channel.new<u64>(1u64)
+    defer a_to_b.release()
+    defer b_to_a.release()
+    let rounds: u64 = 200u64
+    let final_val: u64 = provide { std.tasks.GreenTasks } {
+        scope {
+            let ta = fork {
+                let v: u64 = 0u64
+                for _ in 0..rounds {
+                    let _ = a_to_b.send(v + 1u64)
+                    match try { b_to_a.recv()? } {
+                        .Ok(x) => { v = x }
+                        .Err(_) => break
+                    }
+                }
+                v
+            }
+            let tb = fork {
+                for _ in 0..rounds {
+                    match try { a_to_b.recv()? } {
+                        .Ok(x) => { let _ = b_to_a.send(x + 1u64) }
+                        .Err(_) => break
+                    }
+                }
+            }
+            let r = ta.join_ok()
+            tb.join_ok()
+            r
+        }
+    }
+    assert final_val == rounds * 2u64
+
+    // Channel close wakes both blocked recv and blocked send on a full bounded channel.
+    let c1 = std.sync.Channel.new<u64>(1u64)
+    defer c1.release()
+    let c2 = std.sync.Channel.new<u64>(1u64)
+    defer c2.release()
+    let _ = c2.send(99u64)
+    let recv_closed = std.sync.Atomic<u64>.new(0u64)
+    let send_closed = std.sync.Atomic<u64>.new(0u64)
+    let wait_cancel_woken = std.sync.Atomic<u64>.new(0u64)
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+    let started = std.sync.Atomic<u64>.new(0u64)
+    provide { std.tasks.GreenTasks } {
+        scope {
+            let tr = fork {
+                let _ = started.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                match try { c1.recv()? } {
+                    .Ok(_) => {}
+                    .Err(_) => recv_closed.store(1u64, std.sync.Ordering.Release)
+                }
+            }
+            let ts = fork {
+                let _ = started.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                match c2.send(100u64) {
+                    .Ok(_) => {}
+                    .Err(_) => send_closed.store(1u64, std.sync.Ordering.Release)
+                }
+            }
+            let tw = fork {
+                let _ = started.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                let ok = wf.wait_cancel(.None)
+                if !ok {
+                    wait_cancel_woken.store(1u64, std.sync.Ordering.Release)
+                }
+            }
+            while started.load(std.sync.Ordering.Acquire) < 3u64 {
+                let _ = std.rt.green_yield()
+            }
+            let _ = std.rt.green_yield()
+            c1.close()
+            c2.close()
+            tr.join_ok()
+            ts.join_ok()
+            Task.cancel(move tw)
+        }
+    }
+    assert recv_closed.load(std.sync.Ordering.Acquire) == 1u64
+    assert send_closed.load(std.sync.Ordering.Acquire) == 1u64
+    assert wait_cancel_woken.load(std.sync.Ordering.Acquire) == 1u64
+}
+
+test "GreenTasks: Mutex sibling contention, Shared.with_mutex, is_held_by_current_task, and root lock across scope entry" {
+    if !green_tasks_supported() { return () }
+    // 1. Multiple green contenders on one Mutex while holder yields/sleeps (verifies parked=true
+    //    preservation so unlock wakes remaining contenders too).
+    let m = std.sync.Mutex.new<u64>(0u64)
+    let saw_self_held = std.sync.Atomic<u64>.new(0u64)
+    let saw_sibling_not_held = std.sync.Atomic<u64>.new(0u64)
+    let holder_in = std.sync.WaitFlag.new()
+    defer holder_in.close()
+    let release_holder = std.sync.WaitFlag.new()
+    defer release_holder.close()
+    provide { std.tasks.GreenTasks } {
+        scope {
+            let t1 = fork {
+                green_mutex_hold_and_wait(m, saw_self_held, holder_in, release_holder, 10u64)
+            }
+            let t2 = fork {
+                green_mutex_contend(m, saw_self_held, saw_sibling_not_held, holder_in, true, 20u64)
+            }
+            let t3 = fork {
+                green_mutex_contend(m, saw_self_held, saw_sibling_not_held, holder_in, false, 30u64)
+            }
+            let _ = holder_in.wait_timeout(5_000_000_000u64)
+            // Yield a couple rounds so t2 and t3 both enter the slow path and park before t1 unlocks.
+            for _ in 0..8u64 { let _ = std.rt.green_yield() }
+            assert !m.is_held_by_current_task()
+            release_holder.notify_all()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+    }
+    assert m.into_inner() == 60u64
+    assert saw_self_held.load(std.sync.Ordering.Acquire) == 3u64
+    assert saw_sibling_not_held.load(std.sync.Ordering.Acquire) == 2u64
+
+    // 2. Shared.with_mutex and Shared.try_with_mutex across green siblings.
+    let sm = std.sync.Shared.new_mutex<u64>(0u64)
+    defer sm.release_mutex()
+    provide { std.tasks.GreenTasks } {
+        scope {
+            let s1 = fork { green_shared_mutex_bump(sm, 50u64) }
+            let s2 = fork { green_shared_mutex_bump(sm, 50u64) }
+            s1.join_ok()
+            s2.join_ok()
+        }
+    }
+    assert sm.with_mutex(|mut v: u64| -> u64 { v }) == 100u64
+
+    // 3. Root acquires a Mutex BEFORE entering its first GreenTasks scope: ownership stays root's
+    //    inside the scope while a child task sees it as held by another task (not itself).
+    let rm = std.sync.Mutex.new<u64>(7u64)
+    let child_saw_not_mine = std.sync.Atomic<u64>.new(0u64)
+    let child_try_none = std.sync.Atomic<u64>.new(0u64)
+    green_root_scope_while_holding_mutex(rm, child_saw_not_mine, child_try_none)
+    assert rm.into_inner() == 8u64
+    assert child_saw_not_mine.load(std.sync.Ordering.Acquire) == 1u64
+    assert child_try_none.load(std.sync.Ordering.Acquire) == 1u64
+}
+
+test "GreenTasks: Mutex re-entry traps for both carrier root and child task" {
+    if !green_tasks_supported() { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        // Re-entry by a child task must trap.
+        std.test.expect_trap(|| -> () {
+            let m = std.sync.Mutex.new<u64>(1u64)
+            provide { std.tasks.GreenTasks } {
+                scope {
+                    let t = fork { green_mutex_reenter_self(m) }
+                    t.join_ok()
+                }
+            }
+            let _ = m.into_inner()
+        })
+
+        // Re-entry by root that acquired the Mutex before entering its first GreenTasks scope must trap.
+        std.test.expect_trap(|| -> () {
+            let m = std.sync.Mutex.new<u64>(1u64)
+            green_mutex_reenter_from_root(m)
+            let _ = m.into_inner()
+        })
+    }
+}
+
+test "GreenTasks: wrong-layer pairing traps both ways on a carrier, and off-carrier GreenTasks.fork on pool frame falls back" {
+    if !green_tasks_supported() { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        // On a carrier: PoolTasks.fork on a GreenTasks frame traps.
+        std.test.expect_trap(|| -> () {
+            provide { std.tasks.GreenTasks } {
+                scope {
+                    provide { std.tasks.PoolTasks } {
+                        let t = fork { 1u64 }
+                        let _ = t.join_ok()
+                    }
+                }
+            }
+        })
+
+        // On a carrier: GreenTasks.fork on a PoolTasks frame (frame.sched == 0) traps.
+        std.test.expect_trap(|| -> () {
+            provide { std.tasks.GreenTasks } {
+                scope {
+                    let c = fork {
+                        provide { std.tasks.PoolTasks } {
+                            let pf = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+                            provide { std.tasks.GreenTasks } {
+                                let t = Tasks.fork(pf, || -> () { () })
+                                Tasks.join_raw(move t)
+                            }
+                            Tasks.scope_exit(pf)
+                        }
+                    }
+                    c.join_ok()
+                }
+            }
+        })
+    }
+
+    // Off a carrier (`frame.sched == 0` and `!green_on_carrier()`): GreenTasks.fork on a PoolTasks
+    // frame falls back to `pool_fork_id` and succeeds.
+    let ran = std.sync.Atomic<u64>.new(0u64)
+    provide { std.tasks.PoolTasks } {
+        let pf = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+        provide { std.tasks.GreenTasks } {
+            let t = Tasks.fork(pf, || -> () {
+                ran.store(1u64, std.sync.Ordering.Release)
+            })
+            Tasks.join_raw(move t)
+        }
+        Tasks.scope_exit(pf)
+    }
+    assert ran.load(std.sync.Ordering.Acquire) == 1u64
+}
+
+test "GreenTasks: loop capture copy and 32/64-byte aligned captures in fork" {
+    if !green_tasks_supported() { return () }
+    let sum = std.sync.Atomic<u64>.new(0u64)
+    let ch = std.sync.Channel.new<str>(32u64)
+    defer ch.release()
+    provide { std.tasks.GreenTasks } {
+        scope {
+            let expected: u64 = 0u64
+            for i in 1u64..33u64 {
+                expected = expected + i
+                let t = fork {
+                    let _ = std.rt.green_yield()
+                    let _ = sum.fetch_add(i, std.sync.Ordering.AcqRel)
+                    let _ = ch.send("item-$i")
+                }
+                // Intentionally don't join inside the loop so all 32 tasks stay live concurrently
+                // and verify each got its own copied capture packet.
+                Task.cancel(move t)
+            }
+            assert expected == 528u64
+        }
+    }
+    assert sum.load(std.sync.Ordering.Acquire) == 528u64
+    let got_count: u64 = 0u64
+    ch.close()
+    loop {
+        match try { ch.recv()? } {
+            .Ok(s) => {
+                assert s.len >= 6u64
+                got_count = got_count + 1u64
+            }
+            .Err(_) => break
+        }
+    }
+    assert got_count == 32u64
+
+    // 32- and 64-byte aligned captures in fork.
+    let a32 = GreenAlign32 { a: 11u64, b: 22u64, c: 33u64, d: 44u64 }
+    let a64 = GreenAlign64 { k0: 1u64, k1: 2u64, k2: 3u64, k3: 4u64, k4: 5u64, k5: 6u64, k6: 7u64, k7: 8u64 }
+    let (r32, r64) = provide { std.tasks.GreenTasks } {
+        scope {
+            let t32 = fork {
+                let _ = std.rt.green_yield()
+                a32.a + a32.b + a32.c + a32.d
+            }
+            let t64 = fork {
+                let _ = std.rt.green_yield()
+                a64.k0 + a64.k1 + a64.k2 + a64.k3 + a64.k4 + a64.k5 + a64.k6 + a64.k7
+            }
+            (t32.join_ok(), t64.join_ok())
+        }
+    }
+    assert r32 == 110u64
+    assert r64 == 36u64
+}
+
+priv fn green_clock_sleep_concurrent(root_tid: u64, slept_ok: std.sync.Atomic<u64>) needs { Tasks, std.sys.Clock } {
+    scope {
+        for _ in 0..40u64 {
+            let t = fork {
+                assert task_tid() == root_tid
+                std.sys.Clock.sleep(std.time.millis(25))
+                let _ = slept_ok.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            // Cancel the task handle without waiting; Clock.Live.sleep stays deaf to cancel,
+            // and scope exit waits for all 40 tasks to finish their 25 ms sleep concurrently.
+            Task.cancel(move t)
+        }
+    }
+}
+
+priv fn green_cancel_sleep_worker(started: std.sync.WaitFlag, cancelled_sleep: std.sync.Atomic<u64>) needs { Tasks } {
+    scope {
+        let t = fork {
+            started.notify_all()
+            match try { std.tasks.sleep(std.time.seconds(5))? } {
+                .Ok(_) => {}
+                .Err(_) => cancelled_sleep.store(1u64, std.sync.Ordering.Release)
+            }
+        }
+        let _ = started.wait_timeout(5_000_000_000u64)
+        Task.cancel(move t)
+    }
+}
+
+priv fn green_race_sleep_arms() -> u64 needs { Tasks } {
+    race {
+        {
+            let _ = try { std.tasks.sleep(std.time.seconds(5))? }
+            1u64
+        },
+        {
+            let _ = try { std.tasks.sleep(std.time.millis(15))? }
+            2u64
+        },
+    }
+}
+
+priv fn green_with_timeout_fast() -> u64 needs { Tasks } {
+    try {
+        with_timeout(std.time.millis(500)) {
+            let _ = try { std.tasks.sleep(std.time.millis(10))? }
+            99u64
+        }
+    } catch { Timeout {} => 0u64 }
+}
+
+priv fn green_with_timeout_slow() -> bool needs { Tasks } {
+    try {
+        with_timeout(std.time.millis(25)) {
+            let _ = try { std.tasks.sleep(std.time.seconds(5))? }
+            ()
+        }
+        false
+    } catch { Timeout {} => true }
+}
+
+test "GreenTasks: Clock.Live.sleep and std.tasks.sleep run concurrently on one carrier thread" {
+    if !green_tasks_supported() { return () }
+    let root_tid: u64 = task_tid()
+    let slept_ok = std.sync.Atomic<u64>.new(0u64)
+    let t0: u64 = std.rt.monotonic_ns()
+    provide { std.tasks.GreenTasks, std.sys.Clock.Live } {
+        green_clock_sleep_concurrent(root_tid, slept_ok)
+    }
+    let elapsed_ms: u64 = (std.rt.monotonic_ns() - t0) / 1_000_000u64
+    assert slept_ok.load(std.sync.Ordering.Acquire) == 40u64
+    assert elapsed_ms >= 20u64 && elapsed_ms < 600u64
+
+    // std.tasks.sleep wakes immediately on cancel (well under the 5 s sleep duration).
+    let cancelled_sleep = std.sync.Atomic<u64>.new(0u64)
+    let started = std.sync.WaitFlag.new()
+    defer started.close()
+    let t1: u64 = std.rt.monotonic_ns()
+    provide { std.tasks.GreenTasks } {
+        green_cancel_sleep_worker(started, cancelled_sleep)
+    }
+    let cancel_ms: u64 = (std.rt.monotonic_ns() - t1) / 1_000_000u64
+    assert cancelled_sleep.load(std.sync.Ordering.Acquire) == 1u64
+    assert cancel_ms < 1_000u64
+}
+
+test "GreenTasks: all, race, and with_timeout work under GreenTasks" {
+    if !green_tasks_supported() { return () }
+    // `all`: both arms run concurrently and exchange a message over a channel.
+    let ch = std.sync.Channel.new<u64>(1u64)
+    defer ch.release()
+    let (left, right) = provide { std.tasks.GreenTasks } {
+        all {
+            {
+                let _ = ch.send(77u64)
+                100u64
+            },
+            {
+                match try { ch.recv()? } {
+                    .Ok(v) => v + 23u64
+                    .Err(_) => 0u64
+                }
+            },
+        }
+    }
+    assert left == 100u64
+    assert right == 100u64
+
+    // `race`: fast arm wins and slow `std.tasks.sleep` arm is cancelled promptly.
+    let t0: u64 = std.rt.monotonic_ns()
+    let winner: u64 = provide { std.tasks.GreenTasks } {
+        green_race_sleep_arms()
+    }
+    let race_ms: u64 = (std.rt.monotonic_ns() - t0) / 1_000_000u64
+    assert winner == 2u64
+    assert race_ms < 1_000u64
+
+    // `with_timeout`: fast body succeeds; slow `std.tasks.sleep` times out promptly.
+    let fast_val: u64 = provide { std.tasks.GreenTasks } {
+        green_with_timeout_fast()
+    }
+    assert fast_val == 99u64
+
+    let t1: u64 = std.rt.monotonic_ns()
+    let slow_timed_out: bool = provide { std.tasks.GreenTasks } {
+        green_with_timeout_slow()
+    }
+    let to_ms: u64 = (std.rt.monotonic_ns() - t1) / 1_000_000u64
+    assert slow_timed_out
+    assert to_ms < 1_000u64
+}

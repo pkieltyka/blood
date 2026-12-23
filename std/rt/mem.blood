@@ -892,6 +892,29 @@ pub fn green_self_task_id() -> u64 {
     if task != 0u64 { task | 1u64 } else { 0u64 }
 }
 
+/// Untouched task-local word used by [[green_sleep_ns]] to arm a carrier timer without a wake.
+@repr(C) @interior_mut
+priv struct GreenSleepWord {
+    word: u32 = 0u32,
+}
+
+priv fn green_sleep_word_addr(w: GreenSleepWord) -> u64 = @intrinsic("atomic_addr");
+
+/// Sleeps for `ns` nanoseconds on the active green carrier's timer heap (deaf to cancellation,
+/// matching `std.sys.Clock.Live.sleep`) by parking on a task-local untouched word via
+/// [[green_park_point]]. Returns `true` if handled on a carrier, or `false` off a carrier, under
+/// the BIR VM, or on WebAssembly.
+@overflow(trap)
+pub fn green_sleep_ns(ns: u64) -> bool {
+    if !green_on_carrier() { return false }
+    if ns == 0u64 { return true }
+    let w = GreenSleepWord {}
+    let wa: u64 = green_sleep_word_addr(w)
+    let ok: bool = green_park_point(wa, 0u32, std.Option.Some(ns))
+    let _ = std.u64.black_box(wa)
+    ok
+}
+
 /// Brief spin budget for a once-init latch before parking with `park_u32`.
 pub const ONCE_SPIN_BEFORE_PARK: u64 = 64u64;
 
