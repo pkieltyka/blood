@@ -691,3 +691,33 @@ test "green profiler: finished task respects frozen ROOT_PROF_LOCK and does not 
         .Err(_) => assert false,
     }
 }
+
+test "green dispose: destroying a scheduler frees the arena block and overflow of a parked task" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let page: u64 = pool_page()
+    let used_before: u64 = green_map_used()
+    let root_base_before: u64 = rt_state_get(STATE_ARENA_BASE)
+    for _r in 0..32u64 {
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        // Task 1 adopts its own arena block + an overflow segment, then yields.
+        assert green_sched_spawn(sched, || -> () {
+            provide { std.mem.Arena } {
+                let cap: u64 = rt_state_get(STATE_ARENA_CAP)
+                let big: [u8] = std.slice.new<u8>(cap + 4096u64, 1u8)
+                let _ = std.u64.black_box(big[0u64].to_u64())
+                // Trigger forced getcontext failure on the next task's start so run_all aborts
+                // while this task is still parked on the ready queue with its arena live.
+                std.rt.atomic_store_at<u64>(page + GREEN_FAULT_GETCTX_OFF, 1u64, std.sync.Ordering.Release)
+                assert green_yield() == 1u64
+            }
+        })
+        assert green_sched_spawn(sched, || -> () {})
+        let (ok, _) = green_sched_run_all(sched)
+        assert !ok
+        // Destroying the scheduler must release Task 1's saved arena + overflow without perturbing root's.
+        green_sched_destroy(sched)
+        assert rt_state_get(STATE_ARENA_BASE) == root_base_before
+    }
+    assert green_map_used() == used_before
+}

@@ -797,14 +797,25 @@ pub fn green_sched_new() -> u64 {
     sched
 }
 
-/// Frees a finished or aborted task record on the scheduler stack, releasing its arena block and
-/// returning its guarded stack slot to `sched`'s free list.
+/// Frees a finished or aborted task record on the scheduler stack (or during `green_sched_destroy`),
+/// releasing its arena block (and any overflow chain if the task was still parked) and returning its
+/// guarded stack slot to `sched`'s free list.
 @overflow(trap)
 priv fn green_task_dispose(sched: u64, task: u64) {
     let arena_base: u64 = rt_load_u64(task, GTASK_ARENA_FREE);
     if arena_base != 0u64 {
         rt_store_u64(task, GTASK_ARENA_FREE, 0u64);
         arena_block_free(arena_base)
+    } else {
+        let saved_base: u64 = rt_load_u64(task + GTASK_SAVED, GSTATE_ARENA_BASE);
+        if saved_base != 0u64 {
+            rt_store_u64(task + GTASK_SAVED, GSTATE_ARENA_BASE, 0u64);
+            let cur_base: u64 = rt_state_get(STATE_ARENA_BASE);
+            rt_state_set(STATE_ARENA_BASE, saved_base);
+            arena_release();
+            rt_state_set(STATE_ARENA_BASE, cur_base);
+            arena_block_free(saved_base)
+        }
     }
     let env_owned: u64 = rt_load_u64(task, GTASK_ENV_OWNED);
     let env: u64 = rt_load_u64(task, GTASK_ENV);
@@ -928,8 +939,10 @@ pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
     (ok, steps)
 }
 
-/// Destroys `sched`, disposing any unrun tasks, unmapping all owned stack slabs, and refunding
-/// their VMA mapping budget.
+/// Destroys `sched`, disposing any unrun or parked tasks (freeing their arena blocks/overflow
+/// chains and stack slots without running Blood destructors on abandoned stacks — callers should
+/// normally run all tasks to completion before destroying a scheduler), unmapping all owned stack
+/// slabs, and refunding their VMA mapping budget.
 @overflow(trap)
 pub fn green_sched_destroy(sched: u64) {
     if sched == 0u64 { return () }
