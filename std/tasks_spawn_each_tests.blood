@@ -291,6 +291,25 @@ test "spawn_each inside a recoverable export: works, and a trapped task that nev
     }
 }
 
+@timeout(ms: 2000)
+test "spawn_each inside a recoverable export: cancel stops polling before next answers" {
+    let saved = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+    defer std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, saved)
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    provide { PoolTasks } {
+        let more = std.sync.Channel.new<bool>(1u64)
+        let live = ScopeCell { cell: 1u64 }
+        scope {
+            let tok = scope_token()
+            tok.cancel()
+            assert !spawn_each_more(more, cell_addr(live), tok)
+        }
+        // The in-flight task can still post its answer while the owner drains the scope.
+        assert more.send(true) is .Ok
+        std.sync.Channel.release(move more)
+    }
+}
+
 test "spawn_each on native Tasks.Deterministic: runs one item at a time in order, stops cleanly, respects cancel and own scopes" {
     // Touch `green_tasks_supported()` so the runner executes natively (not VM fibers), where
     // Tasks.Deterministic runs each fork inline one item at a time.

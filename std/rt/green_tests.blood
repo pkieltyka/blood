@@ -8,8 +8,6 @@ priv struct SpikeProbe {
 
 priv fn spike_probe_addr(p: SpikeProbe) -> u64 = @intrinsic("atomic_addr");
 
-priv fn green_wait_flag_addr(f: std.sync.WaitFlag) -> u64 = @intrinsic("atomic_addr");
-
 /// 16-byte-aligned struct to verify System V AMD64 stack alignment (`RSP % 16 == 8` on entry).
 @repr(C) @align(16) @interior_mut
 priv struct Aligned16 {

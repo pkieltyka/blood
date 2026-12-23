@@ -37,6 +37,10 @@
 ///   does not wake `Semaphore.acquire` or `Latch.wait`.
 namespace std.sync;
 
+/// Address used to inject spurious wakes in the carrier timer test. The flag's first field
+/// in memory need not be its state word.
+pub fn std.rt.green_wait_flag_addr(f: WaitFlag) -> u64 { atomic_addr_of(f.state) }
+
 priv fn sog_supported() -> bool {
     !std.rt.fibers_active() && std.perf.steps() == 0u64 && std.rt.green_platform_ok()
 }
@@ -531,6 +535,95 @@ test "on green: WaitFlag notify_all, multi-waiter, spurious wake storms, and u64
         assert Atomic.into_inner<u32>(move p_ok) == 4u32;
         WaitFlag.close(move pf);
     }
+}
+
+/// The pool worker holds the shared flag until the green child has parked. In the last
+/// round we delay its notify until a new task has reused the cancelled waiter's stack.
+priv fn sog_flag_carrier(flag: WaitFlag, release: WaitFlag, mode: u64) needs { std.test.Asserts } {
+    provide { std.tasks.GreenTasks } {
+        scope {
+            sog_assert_green();
+            let (got, stack) = scope {
+                let tok = std.tasks.scope_token();
+                let waiter = fork {
+                    let (base, _) = std.rt.green_current_stack_bounds();
+                    (flag.wait_cancel(.None), base)
+                };
+                let _ = std.rt.green_yield();
+                assert (flag.state.load(Ordering.Acquire) & WAIT_FLAG_HAS_WAKE) != 0u32;
+                if mode != 2u64 { release.notify_all() }
+                if mode != 0u64 { tok.cancel() }
+                waiter.join_ok()
+            };
+            if mode == 0u64 { assert got }
+            if mode == 2u64 {
+                assert !got;
+                let fresh = fork {
+                    let (base, _) = std.rt.green_current_stack_bounds();
+                    let other = WaitFlag.new();
+                    release.notify_all();
+                    let ok = flag.wait_timeout(3_000_000_000u64) && !other.wait_cancel(.Some(1_000_000u64));
+                    WaitFlag.close(move other);
+                    (base, ok)
+                };
+                let (base, ok) = fresh.join_ok();
+                assert stack != 0u64 && stack == base && ok;
+            }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "on green: remote WaitFlag notify, racing cancel and late notify after stack reuse" {
+    if !sog_supported() { return }
+    let caller = std.perf.thread_id();
+    for mode in 0u64..3u64 {
+        let flag = WaitFlag.new();
+        let release = WaitFlag.new();
+        let ready = WaitFlag.new();
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let worker = fork {
+                    ready.notify_all();
+                    let released = release.wait_timeout(3_000_000_000u64);
+                    flag.notify_all();
+                    (released, std.perf.thread_id())
+                };
+                assert ready.wait_timeout(3_000_000_000u64);
+                sog_flag_carrier(flag, release, mode);
+                let (released, remote) = worker.join_ok();
+                assert released && remote != caller && flag.is_set();
+            }
+        }
+        WaitFlag.close(move ready);
+        WaitFlag.close(move release);
+        WaitFlag.close(move flag);
+    }
+}
+
+@timeout(ms: 5000)
+test "on green: a sliced WaitFlag wait survives the first export cancel check" {
+    if !sog_supported() { return }
+    let f = WaitFlag.new();
+    let idle = WaitFlag.new();
+    provide { std.tasks.GreenTasks } {
+        scope {
+            sog_assert_green();
+            let t = fork { wf_nap(100_000_000u64); f.notify_all() };
+            assert wf_wait_exported(f);
+            t.join_ok();
+            let start = wait_clock_ns();
+            {
+                let depth = std.rt.tls_get(TLS_EXPORT_DEPTH);
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64);
+                defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth);
+                assert !idle.wait_cancel(.Some(200_000_000u64));
+            }
+            assert wait_clock_ns() - start >= 180_000_000u64;
+        }
+    }
+    WaitFlag.close(move f);
+    WaitFlag.close(move idle);
 }
 
 test "on green: WaitFlag wait_cancel, shared-flag cancel isolation, defer mask, and wake wrap" {
