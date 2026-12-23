@@ -40,6 +40,134 @@ priv fn spike_tree_sum(t: SpikeTree) -> u64 {
     }
 }
 
+priv fn make_heap_vec(cap: u64, first: u64) -> Vec<u64> {
+    let x: Vec<u64> = Vec.with_capacity<u64>(cap)
+    x.push(first)
+    x
+}
+
+/// Task A workload for the riskiest-assumption interleaving test: tight exact heap budget (`<= 9`
+/// heap allocs: 7 boxed `Node` cells in `spike_tree_build(3, ...)` + 2 heap `Vec`s), live
+/// `provide { std.mem.Arena }` buffer, and a recursive enum held across 3 yields while Task B runs,
+/// allocates 30 heap objects + its own arena, and exits (freeing its arena).
+@budget(max_heap_allocs: 9)
+priv fn risk_task_a(trace_a: u64, base_out: u64, sum_out: u64, allocs_out: u64) {
+    provide { std.mem.Arena } {
+        let a0: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+        let arena_buf: [u64] = std.slice.new<u64>(64u64, 0xA1A1_0000u64)
+        for i in 0..64u64 { arena_buf[i] = 0xA1A1_0000u64 + i }
+        let my_base: u64 = rt_state_get(STATE_ARENA_BASE)
+        let wm0: u64 = rt_state_get(STATE_ARENA_WM)
+        assert my_base != 0u64 && wm0 > 0u64
+        rt_store_u64(base_out, 0u64, my_base)
+
+        // Recursive enum (depth 3 = 7 boxed Node payloads) + 1 heap Vec = 8 allocs.
+        let tree: SpikeTree = spike_tree_build(3u64, 10u64)
+        let v: Vec<u64> = make_heap_vec(8u64, 100u64)
+        let a1: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+        assert a1 == a0 + 8u64
+
+        // Yield 1: B starts, enters Arena, allocates heap & arena, yields.
+        rt_store_u64(trace_a, 0u64, rt_load_u64(trace_a, 0u64) * 10u64 + 1u64)
+        assert green_yield() == 1u64
+        assert rt_state_get(STATE_ARENA_BASE) == my_base
+        assert rt_state_get(STATE_ARENA_WM) == wm0
+        assert rt_state_get(STATE_HEAP_ALLOCS) == a1
+        for i in 0..64u64 { assert arena_buf[i] == 0xA1A1_0000u64 + i }
+
+        // Yield 2: B runs, performs 30 heap allocs (far past A's max_heap_allocs: 9 if shared!),
+        // and exits (calling arena_release + arena_block_free on B's own arena).
+        rt_store_u64(trace_a, 0u64, rt_load_u64(trace_a, 0u64) * 10u64 + 3u64)
+        assert green_yield() == 1u64
+        assert rt_state_get(STATE_ARENA_BASE) == my_base
+        assert rt_state_get(STATE_ARENA_WM) == wm0
+        assert rt_state_get(STATE_HEAP_ALLOCS) == a1
+        for i in 0..64u64 { assert arena_buf[i] == 0xA1A1_0000u64 + i }
+
+        // Final allowed heap alloc (9 of 9) after B has exited: still inside A's budget!
+        let v2: Vec<u64> = make_heap_vec(4u64, 200u64)
+        let a2: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+        assert a2 == a1 + 1u64
+
+        // Yield 3 (now alone on the queue) and verify arena + recursive enum remain intact.
+        rt_store_u64(trace_a, 0u64, rt_load_u64(trace_a, 0u64) * 10u64 + 5u64)
+        assert green_yield() == 1u64
+        assert rt_state_get(STATE_ARENA_BASE) == my_base
+        assert rt_state_get(STATE_HEAP_ALLOCS) == a2
+        let arena_sum: u64 = 0u64
+        for i in 0..64u64 {
+            assert arena_buf[i] == 0xA1A1_0000u64 + i
+            arena_sum = arena_sum + (arena_buf[i] - 0xA1A1_0000u64)
+        }
+        // tree (depth 3, base 10): 8 leaves, avg = 10 + 3*1.5 = 14.5 -> 116; arena_sum = 63*64/2 = 2016; v[0]+v2[0] = 300.
+        rt_store_u64(sum_out, 0u64, spike_tree_sum(tree) + arena_sum + v[0u64] + v2[0u64])
+        rt_store_u64(allocs_out, 0u64, a2 - a0)
+    }
+}
+
+/// Task B workload: looser heap budget (`<= 32`), own `provide { std.mem.Arena }` with a different
+/// byte pattern, recursive enum (depth 4 = 15 boxed Node payloads) + 15 heap `Vec`s, exits while A is paused.
+@budget(max_heap_allocs: 32)
+priv fn risk_task_b(trace_a: u64, base_out: u64, sum_out: u64, allocs_out: u64) {
+    provide { std.mem.Arena } {
+        let b0: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+        let arena_buf: [u64] = std.slice.new<u64>(128u64, 0xB2B2_0000u64)
+        for i in 0..128u64 { arena_buf[i] = 0xB2B2_0000u64 + i * 3u64 }
+        let my_base: u64 = rt_state_get(STATE_ARENA_BASE)
+        let wm0: u64 = rt_state_get(STATE_ARENA_WM)
+        assert my_base != 0u64 && wm0 > 0u64
+        rt_store_u64(base_out, 0u64, my_base)
+
+        let tree: SpikeTree = spike_tree_build(4u64, 2u64)
+        let acc: u64 = 0u64
+        // 15 Node boxes + 5 Heap Vecs = 20 heap allocs before first yield (well past A's max_heap_allocs: 9!).
+        for i in 0..5u64 {
+            let tmp: Vec<u64> = make_heap_vec(4u64, i + 1u64)
+            acc = acc + tmp[0u64]
+        }
+        let b1: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+        assert b1 == b0 + 20u64
+
+        rt_store_u64(trace_a, 0u64, rt_load_u64(trace_a, 0u64) * 10u64 + 2u64)
+        assert green_yield() == 1u64
+        assert rt_state_get(STATE_ARENA_BASE) == my_base
+        assert rt_state_get(STATE_ARENA_WM) == wm0
+        assert rt_state_get(STATE_HEAP_ALLOCS) == b1
+        for i in 0..128u64 { assert arena_buf[i] == 0xB2B2_0000u64 + i * 3u64 }
+
+        // 10 more heap allocs before exiting (total 30 in B; A must still see 8!).
+        for i in 0..10u64 {
+            let tmp: Vec<u64> = make_heap_vec(8u64, i + 10u64)
+            acc = acc + tmp[0u64]
+        }
+        let b2: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+        assert b2 == b0 + 30u64
+        rt_store_u64(trace_a, 0u64, rt_load_u64(trace_a, 0u64) * 10u64 + 4u64)
+        // tree (depth 4, base 2): 16 leaves, avg = 2 + 4*1.5 = 8 -> 128; acc = 15 + 145 = 160.
+        rt_store_u64(sum_out, 0u64, spike_tree_sum(tree) + acc)
+        rt_store_u64(allocs_out, 0u64, b2 - b0)
+    }
+}
+
+/// Runs `green_sched_run_all` under a zero-heap-budget root holding its own live `std.mem.Arena`
+/// slice so root, scheduler, Task A, and Task B state isolation are all verified at once.
+@budget(max_heap_allocs: 0)
+priv fn run_under_root_arena_and_zero_budget(sched: u64) -> (bool, u64, u64) {
+    provide { std.mem.Arena } {
+        let root_buf: [u64] = std.slice.new<u64>(32u64, 0xC3C3_0000u64)
+        for i in 0..32u64 { root_buf[i] = 0xC3C3_0000u64 + i * 7u64 }
+        let root_base: u64 = rt_state_get(STATE_ARENA_BASE)
+        let root_wm: u64 = rt_state_get(STATE_ARENA_WM)
+        let root_allocs: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+        let (ok, steps) = green_sched_run_all(sched)
+        assert rt_state_get(STATE_ARENA_BASE) == root_base
+        assert rt_state_get(STATE_ARENA_WM) == root_wm
+        assert rt_state_get(STATE_HEAP_ALLOCS) == root_allocs
+        for i in 0..32u64 { assert root_buf[i] == 0xC3C3_0000u64 + i * 7u64 }
+        (ok, steps, root_base)
+    }
+}
+
 test "green spike: one task runs on its own aligned stack through pool_hook and det_sched_dispatch" {
     if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
     assert green_platform_ok()
@@ -117,4 +245,45 @@ test "green spike: 200 sequential tasks through real entry and hook" {
         assert ok && steps == 2u64
     }
     assert rt_load_u64(acc_a, 0u64) == 20100u64
+}
+
+test "green state swap: two interleaving tasks isolate arena, heap budget, and recursive enums from each other and root" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let trace = SpikeProbe {}
+    let base_a = SpikeProbe {}
+    let base_b = SpikeProbe {}
+    let sum_a = SpikeProbe {}
+    let sum_b = SpikeProbe {}
+    let allocs_a = SpikeProbe {}
+    let allocs_b = SpikeProbe {}
+
+    let trace_p: u64 = spike_probe_addr(trace)
+    let base_a_p: u64 = spike_probe_addr(base_a)
+    let base_b_p: u64 = spike_probe_addr(base_b)
+    let sum_a_p: u64 = spike_probe_addr(sum_a)
+    let sum_b_p: u64 = spike_probe_addr(sum_b)
+    let allocs_a_p: u64 = spike_probe_addr(allocs_a)
+    let allocs_b_p: u64 = spike_probe_addr(allocs_b)
+
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    assert green_sched_spawn(sched, || -> () { risk_task_a(trace_p, base_a_p, sum_a_p, allocs_a_p) })
+    assert green_sched_spawn(sched, || -> () { risk_task_b(trace_p, base_b_p, sum_b_p, allocs_b_p) })
+
+    let (ok, steps, root_base) = run_under_root_arena_and_zero_budget(sched)
+    green_sched_destroy(sched)
+
+    assert ok
+    // A yields 3 times (4 runs), B yields 1 time (2 runs) -> 6 scheduler steps total.
+    assert steps == 6u64
+    // Exact FIFO interleaving: A(1) -> B(2) -> A(3) -> B(4, exits) -> A(5, yields) -> A(exits).
+    assert rt_load_u64(trace_p, 0u64) == 12345u64
+    let ab: u64 = rt_load_u64(base_a_p, 0u64)
+    let bb: u64 = rt_load_u64(base_b_p, 0u64)
+    assert ab != 0u64 && bb != 0u64 && root_base != 0u64
+    assert ab != bb && ab != root_base && bb != root_base
+    assert rt_load_u64(sum_a_p, 0u64) == 2432u64
+    assert rt_load_u64(sum_b_p, 0u64) == 288u64
+    assert rt_load_u64(allocs_a_p, 0u64) == 9u64
+    assert rt_load_u64(allocs_b_p, 0u64) == 30u64
 }

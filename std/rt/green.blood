@@ -19,8 +19,6 @@ pub const GREEN_STACK_BYTES: u64 = 262144u64;
 /// Low-end guard size per stack (16 KiB; Blood probes frames every 4 KiB).
 pub const GREEN_GUARD_BYTES: u64 = 16384u64;
 
-/// 16-byte-aligned `jmp_buf` storage (256 bytes, matching compiler's own).
-priv const GREEN_JMP_BUF_BYTES: u64 = 256u64;
 /// Scratch `ucontext_t` storage used in place on first task dispatch (1024 bytes).
 priv const GREEN_UCONTEXT_BYTES: u64 = 1024u64;
 
@@ -43,6 +41,32 @@ priv const GREEN_TASK_RUNNING: u64 = 1u64;
 priv const GREEN_TASK_READY: u64 = 2u64;
 priv const GREEN_TASK_DONE: u64 = 3u64;
 
+/// Per-context saved runtime state (`GreenState`, 22 words = 176 bytes, 16-byte aligned).
+/// Every context (root, scheduler loop, and each green task) owns one record swapped on switch.
+priv const GSTATE_ARENA_BASE: u64 = 0u64;
+priv const GSTATE_ARENA_WM: u64 = 8u64;
+priv const GSTATE_ARENA_DROPS: u64 = 16u64;
+priv const GSTATE_ACTIVE_SCOPE: u64 = 24u64;
+priv const GSTATE_HEAP_ALLOCS: u64 = 32u64;
+priv const GSTATE_HEAP_BYTES: u64 = 40u64;
+priv const GSTATE_BUFFER_COPIES: u64 = 48u64;
+priv const GSTATE_HEAP_DEADLINE: u64 = 56u64;
+priv const GSTATE_COPY_DEADLINE: u64 = 64u64;
+priv const GSTATE_CANCEL_CELL: u64 = 72u64;
+priv const GSTATE_CANCEL_HUB: u64 = 80u64;
+priv const GSTATE_CANCEL_WAIT: u64 = 88u64;
+priv const GSTATE_PENDING_BOX: u64 = 96u64;
+priv const GSTATE_PENDING_DROP: u64 = 104u64;
+priv const GSTATE_NATIVE_JOIN_LIVE: u64 = 112u64;
+priv const GSTATE_NATIVE_JOIN_CELL: u64 = 120u64;
+priv const GSTATE_MASK_DEPTH: u64 = 128u64;
+priv const GSTATE_CONT_STATE: u64 = 136u64;
+priv const GSTATE_JOB_ID: u64 = 144u64;
+priv const GSTATE_PROF_FLUSHED_ALLOCS: u64 = 152u64;
+priv const GSTATE_PROF_FLUSHED_BYTES: u64 = 160u64;
+priv const GSTATE_PROF_FLUSHED_COPIES: u64 = 168u64;
+priv const GREEN_STATE_BYTES: u64 = 176u64;
+
 /// `GreenTask` byte layout (16-byte aligned; `jmp_buf` sits at offset 0).
 priv const GTASK_JMP: u64 = 0u64;
 priv const GTASK_SCHED: u64 = 256u64;
@@ -50,9 +74,12 @@ priv const GTASK_STACK_BASE: u64 = 264u64;
 priv const GTASK_STACK_TOP: u64 = 272u64;
 priv const GTASK_CODE: u64 = 280u64;
 priv const GTASK_ENV: u64 = 288u64;
-priv const GTASK_STATE: u64 = 296u64;
-priv const GTASK_NEXT: u64 = 304u64;
-priv const GTASK_BYTES: u64 = 320u64;
+priv const GTASK_ENV_OWNED: u64 = 296u64;
+priv const GTASK_STATE: u64 = 304u64;
+priv const GTASK_NEXT: u64 = 312u64;
+priv const GTASK_ARENA_FREE: u64 = 320u64;
+priv const GTASK_SAVED: u64 = 336u64;
+priv const GTASK_BYTES: u64 = 336u64 + GREEN_STATE_BYTES;
 
 /// `GreenSched` byte layout (16-byte aligned; scheduler `jmp_buf` sits at offset 0).
 priv const GSCHED_JMP: u64 = 0u64;
@@ -65,8 +92,85 @@ priv const GSCHED_HOOK_CODE: u64 = 296u64;
 /// Dispatch slot (`{ hook_fp, rt_ptr }`) passed to `det_sched_dispatch`.
 priv const GSCHED_SLOT_FP: u64 = 304u64;
 priv const GSCHED_SLOT_RT: u64 = 312u64;
-priv const GSCHED_UCONTEXT: u64 = 320u64;
-priv const GSCHED_BYTES: u64 = 320u64 + GREEN_UCONTEXT_BYTES;
+priv const GSCHED_READY_HEAD: u64 = 320u64;
+priv const GSCHED_READY_TAIL: u64 = 328u64;
+priv const GSCHED_STEPS: u64 = 336u64;
+priv const GSCHED_ROOT_STATE: u64 = 352u64;
+priv const GSCHED_SCHED_STATE: u64 = 352u64 + GREEN_STATE_BYTES;
+priv const GSCHED_UCONTEXT: u64 = 352u64 + GREEN_STATE_BYTES + GREEN_STATE_BYTES;
+priv const GSCHED_BYTES: u64 = GSCHED_UCONTEXT + GREEN_UCONTEXT_BYTES;
+
+/// Initializes a fresh `GreenState` record: all fields zero except heap and copy deadlines, which
+/// start at `std.u64.MAX` (matching `@__blood_heap_deadline` / `@__blood_copy_deadline` initializers;
+/// zero would trap on the first allocation or copy).
+@overflow(wrap)
+priv fn green_state_init_fresh(dst: u64) {
+    let off: u64 = 0u64;
+    while off < GREEN_STATE_BYTES {
+        rt_store_u64(dst, off, 0u64);
+        off = off + 8u64
+    }
+    rt_store_u64(dst, GSTATE_HEAP_DEADLINE, std.u64.MAX);
+    rt_store_u64(dst, GSTATE_COPY_DEADLINE, std.u64.MAX)
+}
+
+/// Saves the thread's per-task `rt_state` cells and `RtTls` words into `from`, then loads `to`.
+priv fn green_swap_state(from: u64, to: u64) {
+    if from == to { return () }
+    let tls: u64 = rt_tls_addr<RtTls>();
+
+    // Save current `rt_state` cells into `from`.
+    rt_store_u64(from, GSTATE_ARENA_BASE, rt_state_get(STATE_ARENA_BASE));
+    rt_store_u64(from, GSTATE_ARENA_WM, rt_state_get(STATE_ARENA_WM));
+    rt_store_u64(from, GSTATE_ARENA_DROPS, rt_state_get(STATE_ARENA_DROPS));
+    rt_store_u64(from, GSTATE_ACTIVE_SCOPE, rt_state_get(STATE_ACTIVE_SCOPE));
+    rt_store_u64(from, GSTATE_HEAP_ALLOCS, rt_state_get(STATE_HEAP_ALLOCS));
+    rt_store_u64(from, GSTATE_HEAP_BYTES, rt_state_get(STATE_HEAP_BYTES));
+    rt_store_u64(from, GSTATE_BUFFER_COPIES, rt_state_get(STATE_BUFFER_COPIES));
+    rt_store_u64(from, GSTATE_HEAP_DEADLINE, rt_state_get(STATE_HEAP_DEADLINE));
+    rt_store_u64(from, GSTATE_COPY_DEADLINE, rt_state_get(STATE_COPY_DEADLINE));
+
+    // Save current per-task `RtTls` words into `from`.
+    rt_store_u64(from, GSTATE_CANCEL_CELL, rt_load_u64(tls, TLS_CANCEL_CELL));
+    rt_store_u64(from, GSTATE_CANCEL_HUB, rt_load_u64(tls, TLS_CANCEL_HUB));
+    rt_store_u64(from, GSTATE_CANCEL_WAIT, rt_load_u64(tls, TLS_CANCEL_WAIT));
+    rt_store_u64(from, GSTATE_PENDING_BOX, rt_load_u64(tls, TLS_PENDING_BOX));
+    rt_store_u64(from, GSTATE_PENDING_DROP, rt_load_u64(tls, TLS_PENDING_DROP));
+    rt_store_u64(from, GSTATE_NATIVE_JOIN_LIVE, rt_load_u64(tls, TLS_NATIVE_JOIN_LIVE));
+    rt_store_u64(from, GSTATE_NATIVE_JOIN_CELL, rt_load_u64(tls, TLS_NATIVE_JOIN_CELL));
+    rt_store_u64(from, GSTATE_MASK_DEPTH, rt_load_u64(tls, TLS_MASK_DEPTH));
+    rt_store_u64(from, GSTATE_CONT_STATE, rt_load_u64(tls, TLS_CONT_STATE));
+    rt_store_u64(from, GSTATE_JOB_ID, rt_load_u64(tls, TLS_JOB_ID));
+    rt_store_u64(from, GSTATE_PROF_FLUSHED_ALLOCS, rt_load_u64(tls, TLS_PROF_FLUSHED_ALLOCS));
+    rt_store_u64(from, GSTATE_PROF_FLUSHED_BYTES, rt_load_u64(tls, TLS_PROF_FLUSHED_BYTES));
+    rt_store_u64(from, GSTATE_PROF_FLUSHED_COPIES, rt_load_u64(tls, TLS_PROF_FLUSHED_COPIES));
+
+    // Load `to`'s `rt_state` cells.
+    rt_state_set(STATE_ARENA_BASE, rt_load_u64(to, GSTATE_ARENA_BASE));
+    rt_state_set(STATE_ARENA_WM, rt_load_u64(to, GSTATE_ARENA_WM));
+    rt_state_set(STATE_ARENA_DROPS, rt_load_u64(to, GSTATE_ARENA_DROPS));
+    rt_state_set(STATE_ACTIVE_SCOPE, rt_load_u64(to, GSTATE_ACTIVE_SCOPE));
+    rt_state_set(STATE_HEAP_ALLOCS, rt_load_u64(to, GSTATE_HEAP_ALLOCS));
+    rt_state_set(STATE_HEAP_BYTES, rt_load_u64(to, GSTATE_HEAP_BYTES));
+    rt_state_set(STATE_BUFFER_COPIES, rt_load_u64(to, GSTATE_BUFFER_COPIES));
+    rt_state_set(STATE_HEAP_DEADLINE, rt_load_u64(to, GSTATE_HEAP_DEADLINE));
+    rt_state_set(STATE_COPY_DEADLINE, rt_load_u64(to, GSTATE_COPY_DEADLINE));
+
+    // Load `to`'s per-task `RtTls` words.
+    rt_store_u64(tls, TLS_CANCEL_CELL, rt_load_u64(to, GSTATE_CANCEL_CELL));
+    rt_store_u64(tls, TLS_CANCEL_HUB, rt_load_u64(to, GSTATE_CANCEL_HUB));
+    rt_store_u64(tls, TLS_CANCEL_WAIT, rt_load_u64(to, GSTATE_CANCEL_WAIT));
+    rt_store_u64(tls, TLS_PENDING_BOX, rt_load_u64(to, GSTATE_PENDING_BOX));
+    rt_store_u64(tls, TLS_PENDING_DROP, rt_load_u64(to, GSTATE_PENDING_DROP));
+    rt_store_u64(tls, TLS_NATIVE_JOIN_LIVE, rt_load_u64(to, GSTATE_NATIVE_JOIN_LIVE));
+    rt_store_u64(tls, TLS_NATIVE_JOIN_CELL, rt_load_u64(to, GSTATE_NATIVE_JOIN_CELL));
+    rt_store_u64(tls, TLS_MASK_DEPTH, rt_load_u64(to, GSTATE_MASK_DEPTH));
+    rt_store_u64(tls, TLS_CONT_STATE, rt_load_u64(to, GSTATE_CONT_STATE));
+    rt_store_u64(tls, TLS_JOB_ID, rt_load_u64(to, GSTATE_JOB_ID));
+    rt_store_u64(tls, TLS_PROF_FLUSHED_ALLOCS, rt_load_u64(to, GSTATE_PROF_FLUSHED_ALLOCS));
+    rt_store_u64(tls, TLS_PROF_FLUSHED_BYTES, rt_load_u64(to, GSTATE_PROF_FLUSHED_BYTES));
+    rt_store_u64(tls, TLS_PROF_FLUSHED_COPIES, rt_load_u64(to, GSTATE_PROF_FLUSHED_COPIES))
+}
 
 /// Resolves `(getcontext, setcontext)` via `dlsym(RTLD_DEFAULT, ...)` on Linux x86-64.
 @overflow(trap)
@@ -80,7 +184,7 @@ priv fn green_resolve_context_fns() -> (u64, u64) {
     }
 }
 
-/// Whether this host can run the Linux x86-64 green-thread switch spike.
+/// Whether this host can run the Linux x86-64 green-thread runtime.
 @overflow(trap)
 pub fn green_platform_ok() -> bool {
     if !std.os.linux() || !rt_tls_has_ext512() { return false }
@@ -90,22 +194,61 @@ pub fn green_platform_ok() -> bool {
     g != 0u64 && s != 0u64
 }
 
+/// Enqueues `task` onto the tail of `sched`'s FIFO ready queue.
+priv fn green_ready_push(sched: u64, task: u64) {
+    rt_store_u64(task, GTASK_NEXT, 0u64);
+    let tail: u64 = rt_load_u64(sched, GSCHED_READY_TAIL);
+    if tail == 0u64 {
+        rt_store_u64(sched, GSCHED_READY_HEAD, task);
+        rt_store_u64(sched, GSCHED_READY_TAIL, task)
+    } else {
+        rt_store_u64(tail, GTASK_NEXT, task);
+        rt_store_u64(sched, GSCHED_READY_TAIL, task)
+    }
+}
+
+/// Pops the next ready task from `sched`'s FIFO ready queue, or returns `0` if empty.
+priv fn green_ready_pop(sched: u64) -> u64 {
+    let head: u64 = rt_load_u64(sched, GSCHED_READY_HEAD);
+    if head == 0u64 { return 0u64 }
+    let next: u64 = rt_load_u64(head, GTASK_NEXT);
+    rt_store_u64(head, GTASK_NEXT, 0u64);
+    rt_store_u64(sched, GSCHED_READY_HEAD, next);
+    if next == 0u64 {
+        rt_store_u64(sched, GSCHED_READY_TAIL, 0u64)
+    }
+    head
+}
+
 /// First Blood frame on every task's stack, invoked through `blood_rt_pool_hook` (`POOL_HOOK_GREEN`).
-/// Never returns: finishes by switching back to the carrier's scheduler loop via `_longjmp`.
+/// Entered with `task`'s saved state already loaded and `TLS_FLAG_GREEN` set. Never returns: finishes
+/// by tearing down task-local arena/profiler state, swapping back to scheduler state, and `_longjmp`.
 @overflow(wrap)
 priv fn green_entry_run() {
     let task: u64 = tls_get(TLS_GREEN_ARG0);
     let sched: u64 = rt_load_u64(task, GTASK_SCHED);
     let code: u64 = rt_load_u64(task, GTASK_CODE);
     let env: u64 = rt_load_u64(task, GTASK_ENV);
-    rt_store_u64(task, GTASK_STATE, GREEN_TASK_RUNNING);
-    tls_set(TLS_GREEN_SCHED, sched);
-    tls_set(TLS_GREEN_TASK, task);
-    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
+    let env_owned: u64 = rt_load_u64(task, GTASK_ENV_OWNED);
     provide { JobSys } { JobSys.run(code, env) };
-    // Clear TLS_FLAG_GREEN before returning to the scheduler loop.
-    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    if env_owned != 0u64 && env != 0u64 {
+        rt_store_u64(task, GTASK_ENV, 0u64);
+        rt_store_u64(task, GTASK_ENV_OWNED, 0u64);
+        rt_free(env)
+    }
+    // Release arena overflow and flush profiler deltas while the task's state is still current.
+    arena_release();
+    if rt_prof_active() { rt_prof_flush_scalars() }
+    let arena_base: u64 = rt_state_get(STATE_ARENA_BASE);
+    rt_store_u64(task, GTASK_ARENA_FREE, arena_base);
+    rt_state_set(STATE_ARENA_BASE, 0u64);
+    rt_state_set(STATE_ARENA_WM, 0u64);
+    rt_state_set(STATE_ARENA_DROPS, 0u64);
     rt_store_u64(task, GTASK_STATE, GREEN_TASK_DONE);
+    // Clear TLS_FLAG_GREEN and swap back to scheduler state before jumping to the scheduler stack.
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
+    tls_set(TLS_GREEN_TASK, 0u64);
     if std.os.linux() {
         provide { GreenSys } { GreenSys.longjmp(sched + GSCHED_JMP, 1i32) }
     }
@@ -130,10 +273,11 @@ priv fn green_task_switch_to_sched() {
     if resumed == 0i32 {
         rt_store_u64(task, GTASK_STATE, GREEN_TASK_READY);
         tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+        green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
+        tls_set(TLS_GREEN_TASK, 0u64);
         provide { GreenSys } { GreenSys.longjmp(sched + GSCHED_JMP, 1i32) }
     }
-    // Reload state from TLS after _longjmp returns here.
-    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN)
+    // Resumed by the scheduler, which already swapped `sched -> task` and set `TLS_FLAG_GREEN`.
 }
 
 /// Shared hook job invoked through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, req)`.
@@ -158,7 +302,7 @@ priv fn green_hook_job_code() -> u64 {
 
 /// Yields the running green task through the real `det_sched_dispatch` -> `blood_rt_pool_hook` path.
 @overflow(wrap)
-pub fn green_spike_yield() -> u64 {
+pub fn green_yield() -> u64 {
     if !std.os.linux() || std.perf.steps() != 0u64 { return 0u64 }
     if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
     let sched: u64 = tls_get(TLS_GREEN_SCHED);
@@ -167,8 +311,14 @@ pub fn green_spike_yield() -> u64 {
     det_sched_dispatch(POOL_HOOK_GREEN, sched + GSCHED_SLOT_FP, hook_code, GREEN_OP_YIELD, 0u64)
 }
 
-/// Switches from the carrier's scheduler stack into `task` (entering via `getcontext` + `setcontext`
-/// on first run, or `_longjmp` on subsequent resumes). Returns once `task` yields or finishes.
+/// Alias retained for the step-1 spike tests.
+pub fn green_spike_yield() -> u64 {
+    green_yield()
+}
+
+/// Switches from the carrier's scheduler stack (with `sched_state` active and `TLS_FLAG_GREEN`
+/// clear) into `task` (entering via `getcontext` + `setcontext` on first run, or `_longjmp` on
+/// subsequent resumes). Returns once `task` yields or finishes, with `sched_state` active again.
 /// Returns `true` on normal return from the task, `false` if `getcontext` or `setcontext` failed.
 @cold
 @overflow(wrap)
@@ -198,48 +348,40 @@ priv fn green_sched_step_task(sched: u64, task: u64) -> bool {
         rt_store_u64(ucp, UC_REG_R8, 0u64);
         rt_store_u64(ucp, UC_REG_RBP, 0u64);
         rt_store_u64(ucp, UC_REG_RSP, rsp);
+        rt_store_u64(task, GTASK_STATE, GREEN_TASK_RUNNING);
+        tls_set(TLS_GREEN_SCHED, sched);
+        tls_set(TLS_GREEN_TASK, task);
+        green_swap_state(sched + GSCHED_SCHED_STATE, task + GTASK_SAVED);
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
         let _ = provide { GreenSys } { GreenSys.call_setcontext(sfp, ucp) };
-        // setcontext only returns on error.
+        // setcontext only returns on error; roll back task state to scheduler state cleanly.
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+        green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
+        tls_set(TLS_GREEN_TASK, 0u64);
+        rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
         return false
     }
     rt_store_u64(task, GTASK_STATE, GREEN_TASK_RUNNING);
     tls_set(TLS_GREEN_SCHED, sched);
     tls_set(TLS_GREEN_TASK, task);
+    green_swap_state(sched + GSCHED_SCHED_STATE, task + GTASK_SAVED);
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
     provide { GreenSys } { GreenSys.longjmp(task + GTASK_JMP, 1i32) };
     false
 }
 
-/// Runs `job` to completion on its own 256 KiB guarded stack on the calling thread through the real
-/// `blood_rt_pool_hook` entry and `det_sched_dispatch` hook. Returns `(ok, steps)` where `steps` is
-/// the number of scheduler resumes performed.
+/// Allocates and initializes a single-carrier `GreenSched`, or returns `0` if unsupported/OOM.
 @overflow(trap)
-pub fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
-    if !green_platform_ok() { return (false, 0u64) }
+pub fn green_sched_new() -> u64 {
+    if !green_platform_ok() { return 0u64 }
     let _ = rt_sanitize_flags();
     let page: u64 = pool_page();
     let hook_fp: u64 = pool_hook_addr();
-    if page == 0u64 || hook_fp == 0u64 { return (false, 0u64) }
+    if page == 0u64 || hook_fp == 0u64 { return 0u64 }
     let (gfp, sfp) = green_resolve_context_fns();
-    if gfp == 0u64 || sfp == 0u64 { return (false, 0u64) }
-    let stack_base: u64 = provide { RtSys } {
-        RtSys.mmap(0u64, GREEN_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0u64)
-    };
-    if stack_base == 0u64 || stack_base == MAP_FAILED { return (false, 0u64) }
-    let guard_rc: i32 = provide { RtSys } { RtSys.mprotect(stack_base, GREEN_GUARD_BYTES, PROT_NONE) };
-    if guard_rc != 0i32 {
-        let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) };
-        return (false, 0u64)
-    }
-    let sched: u64 = cell_alloc_aligned(GSCHED_BYTES, 16u64);
-    let task: u64 = cell_alloc_aligned(GTASK_BYTES, 16u64);
-    if sched == 0u64 || task == 0u64 {
-        if sched != 0u64 { cell_free_aligned(sched, 16u64) }
-        if task != 0u64 { cell_free_aligned(task, 16u64) }
-        let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) };
-        return (false, 0u64)
-    }
-    let (code, env, _) = rt_job_parts_fn(job);
+    if gfp == 0u64 || sfp == 0u64 { return 0u64 }
+    let sched: u64 = rt_alloc(GSCHED_BYTES);
+    if sched == 0u64 { return 0u64 }
     rt_store_u64(sched, GSCHED_PAGE, page);
     rt_store_u64(sched, GSCHED_GETCTX, gfp);
     rt_store_u64(sched, GSCHED_SETCTX, sfp);
@@ -248,35 +390,162 @@ pub fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
     rt_store_u64(sched, GSCHED_HOOK_CODE, green_hook_job_code());
     rt_store_u64(sched, GSCHED_SLOT_FP, hook_fp);
     rt_store_u64(sched, GSCHED_SLOT_RT, page);
+    rt_store_u64(sched, GSCHED_READY_HEAD, 0u64);
+    rt_store_u64(sched, GSCHED_READY_TAIL, 0u64);
+    rt_store_u64(sched, GSCHED_STEPS, 0u64);
+    green_state_init_fresh(sched + GSCHED_ROOT_STATE);
+    green_state_init_fresh(sched + GSCHED_SCHED_STATE);
+    sched
+}
+
+/// Frees a finished or aborted task record and its stack/env packet on the scheduler stack.
+@overflow(trap)
+priv fn green_task_dispose(task: u64) {
+    let arena_base: u64 = rt_load_u64(task, GTASK_ARENA_FREE);
+    if arena_base != 0u64 {
+        rt_store_u64(task, GTASK_ARENA_FREE, 0u64);
+        arena_block_free(arena_base)
+    }
+    let env_owned: u64 = rt_load_u64(task, GTASK_ENV_OWNED);
+    let env: u64 = rt_load_u64(task, GTASK_ENV);
+    if env_owned != 0u64 && env != 0u64 {
+        rt_store_u64(task, GTASK_ENV, 0u64);
+        rt_store_u64(task, GTASK_ENV_OWNED, 0u64);
+        rt_free(env)
+    }
+    let stack_base: u64 = rt_load_u64(task, GTASK_STACK_BASE);
+    if stack_base != 0u64 {
+        rt_store_u64(task, GTASK_STACK_BASE, 0u64);
+        let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) }
+    }
+    rt_free(task)
+}
+
+/// Spawns `job` onto `sched`'s FIFO ready queue on its own 256 KiB guarded stack.
+/// Copies closure captures into an owned packet so caller-stack captures stay valid across waits.
+@overflow(trap)
+pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
+    if sched == 0u64 { return false }
+    let stack_base: u64 = provide { RtSys } {
+        RtSys.mmap(0u64, GREEN_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0u64)
+    };
+    if stack_base == 0u64 || stack_base == MAP_FAILED { return false }
+    let guard_rc: i32 = provide { RtSys } { RtSys.mprotect(stack_base, GREEN_GUARD_BYTES, PROT_NONE) };
+    if guard_rc != 0i32 {
+        let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) };
+        return false
+    }
+    let task: u64 = rt_alloc(GTASK_BYTES);
+    if task == 0u64 {
+        let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) };
+        return false
+    }
+    let (code, raw_env, pay) = rt_job_parts_fn(job);
+    let env: u64 = if pay > 0u64 {
+        let pkt: u64 = rt_alloc(pay);
+        if pkt == 0u64 {
+            rt_free(task);
+            let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) };
+            return false
+        }
+        rt_memcpy(pkt, 0u64, raw_env, 0u64, pay);
+        pkt
+    } else {
+        0u64
+    };
     rt_store_u64(task, GTASK_SCHED, sched);
     rt_store_u64(task, GTASK_STACK_BASE, stack_base);
     rt_store_u64(task, GTASK_STACK_TOP, stack_base + GREEN_STACK_BYTES);
     rt_store_u64(task, GTASK_CODE, code);
     rt_store_u64(task, GTASK_ENV, env);
+    rt_store_u64(task, GTASK_ENV_OWNED, if pay > 0u64 { 1u64 } else { 0u64 });
     rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
     rt_store_u64(task, GTASK_NEXT, 0u64);
+    rt_store_u64(task, GTASK_ARENA_FREE, 0u64);
+    green_state_init_fresh(task + GTASK_SAVED);
+    green_ready_push(sched, task);
+    true
+}
 
+/// Runs all ready tasks on `sched` in FIFO cooperative order until the ready queue empties.
+/// Swaps the caller's root state out for `sched_state` across the scheduler loop so root,
+/// scheduler, and every task remain isolated. Returns `(ok, steps)`.
+@overflow(trap)
+pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
+    if sched == 0u64 { return (false, 0u64) }
+    let prev_green_flag: u64 = tls_get(TLS_FLAGS) & TLS_FLAG_GREEN;
     let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
     let prev_task: u64 = tls_get(TLS_GREEN_TASK);
-    let steps: u64 = 0u64;
+
+    // Enter scheduler context: save root state, load scheduler state, clear TLS_FLAG_GREEN.
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
+    tls_set(TLS_GREEN_SCHED, sched);
+    tls_set(TLS_GREEN_TASK, 0u64);
+
     let ok: bool = true;
-    while rt_load_u64(task, GTASK_STATE) != GREEN_TASK_DONE {
+    let steps: u64 = 0u64;
+    while true {
+        let task: u64 = green_ready_pop(sched);
+        if task == 0u64 { break }
         steps = steps + 1u64;
         if !green_sched_step_task(sched, task) {
+            green_task_dispose(task);
             ok = false;
             break
         }
-        if steps > 100000u64 {
-            ok = false;
-            break
+        let st: u64 = rt_load_u64(task, GTASK_STATE);
+        if st == GREEN_TASK_READY {
+            green_ready_push(sched, task)
+        } else {
+            green_task_dispose(task)
         }
     }
-    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    rt_store_u64(sched, GSCHED_STEPS, rt_load_u64(sched, GSCHED_STEPS) + steps);
+
+    // Flush any profiler deltas and release any arena the scheduler itself may have touched.
+    arena_release();
+    if rt_prof_active() { rt_prof_flush_scalars() }
+    let sched_arena: u64 = rt_state_get(STATE_ARENA_BASE);
+    if sched_arena != 0u64 {
+        rt_state_set(STATE_ARENA_BASE, 0u64);
+        rt_state_set(STATE_ARENA_WM, 0u64);
+        rt_state_set(STATE_ARENA_DROPS, 0u64);
+        arena_block_free(sched_arena)
+    }
+
+    // Restore root context.
+    green_swap_state(sched + GSCHED_SCHED_STATE, sched + GSCHED_ROOT_STATE);
     tls_set(TLS_GREEN_SCHED, prev_sched);
     tls_set(TLS_GREEN_TASK, prev_task);
-    cell_free_aligned(task, 16u64);
-    cell_free_aligned(sched, 16u64);
-    let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) };
+    tls_set(TLS_FLAGS, (tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | prev_green_flag);
+    (ok, steps)
+}
+
+/// Destroys `sched`, disposing any unrun tasks still in its ready queue.
+@overflow(trap)
+pub fn green_sched_destroy(sched: u64) {
+    if sched == 0u64 { return () }
+    while true {
+        let task: u64 = green_ready_pop(sched);
+        if task == 0u64 { break }
+        green_task_dispose(task)
+    }
+    rt_free(sched)
+}
+
+/// Runs `job` to completion on its own 256 KiB guarded stack on the calling thread through the real
+/// `blood_rt_pool_hook` entry and `det_sched_dispatch` hook. Returns `(ok, steps)`.
+@overflow(trap)
+pub fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
+    let sched: u64 = green_sched_new();
+    if sched == 0u64 { return (false, 0u64) }
+    if !green_sched_spawn(sched, job) {
+        green_sched_destroy(sched);
+        return (false, 0u64)
+    }
+    let (ok, steps) = green_sched_run_all(sched);
+    green_sched_destroy(sched);
     (ok, steps)
 }
 
