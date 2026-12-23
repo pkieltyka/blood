@@ -370,10 +370,44 @@ priv fn dns_enter_blocking() -> std.rt.BlockToken {
     }
 }
 
+/// Raw outcome of a POSIX `getaddrinfo(3)` call carried across [[std.rt.green_offload]] to the
+/// caller, which maps errors, walks the `addrinfo` list, and calls `freeaddrinfo(3)`.
+@derive(Copy)
+priv struct DnsPosixOut {
+    priv invalid_host: bool,
+    priv rc: i32,
+    priv res: Option<std.ffi.Ptr<std.sys.CAddrInfo>>,
+}
+
+/// Runs POSIX `getaddrinfo(3)` in a fresh `Arena` inside the blocking bracket without failing,
+/// returning `invalid_host = true` when `host` cannot be encoded as a C string.
+priv fn dns_posix_getaddrinfo(host: str, hints: std.sys.CAddrInfo) -> DnsPosixOut {
+    let res: Option<std.ffi.Ptr<std.sys.CAddrInfo>> = Option.None
+    let invalid_host: bool = false
+    let rc: i32 = provide { Arena } {
+        try {
+            let cnode: std.ffi.CStr = std.ffi.CStr.from_str(host)?
+            let tok: std.rt.BlockToken = dns_enter_blocking()
+            defer std.rt.exit_blocking(tok)
+            provide { std.sys.DnsSys } {
+                std.sys.DnsSys.getaddrinfo(cnode, Option.None, hints, mut res)
+            }
+        } catch {
+            std.Malformed { .. } => {
+                invalid_host = true
+                0
+            },
+        }
+    }
+    DnsPosixOut { invalid_host, rc, res }
+}
+
 /// The machine's resolver via `getaddrinfo`. Calls `std.sys.wsa_ensure()` first on Windows and
 /// frees the `addrinfo` list via `freeaddrinfo` on every exit path once `getaddrinfo` succeeds.
 /// Brackets `getaddrinfo` with `std.rt.enter_blocking` / `std.rt.exit_blocking` on non-Wasm
-/// targets so blocking DNS calls release their `PoolTasks` runnable slot.
+/// targets so blocking DNS calls release their `PoolTasks` runnable slot, and hands POSIX lookups
+/// to a blocking worker via [[std.rt.green_offload]] on a `GreenTasks` carrier when a worker is
+/// free (falling back to a direct call when the blocking pool is busy or off a carrier).
 pub layer std.sys.Dns.Live: std.sys.Dns {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
         std.sys.dns_validate_host(host)?
@@ -424,23 +458,26 @@ pub layer std.sys.Dns.Live: std.sys.Dns {
             }
             return out
         }
-        let res: Option<std.ffi.Ptr<std.sys.CAddrInfo>> = Option.None
-        let rc: i32 = provide { Arena } {
-            let cnode: std.ffi.CStr = try {
-                std.ffi.CStr.from_str(host)?
-            } catch {
-                std.Malformed { .. } => fail std.sys.DnsError.InvalidHost { host: host.clone() },
-            }
-            let tok: std.rt.BlockToken = dns_enter_blocking()
-            defer std.rt.exit_blocking(tok)
-            provide { std.sys.DnsSys } {
-                std.sys.DnsSys.getaddrinfo(cnode, Option.None, hints, mut res)
-            }
+        let slot = std.sync.Mutex.new<Option<DnsPosixOut>>(Option.None)
+        let offloaded: bool = std.rt.green_offload(|| -> () {
+            let r: DnsPosixOut = dns_posix_getaddrinfo(host, hints)
+            slot.with { mut dst => dst = Option.Some(r) }
+        })
+        let got: DnsPosixOut = match std.sync.Mutex.into_inner(move slot) {
+            Option.Some(v) => v,
+            Option.None => if offloaded {
+                DnsPosixOut { invalid_host: false, rc: 0, res: Option.None }
+            } else {
+                dns_posix_getaddrinfo(host, hints)
+            },
         }
-        if rc != 0 {
-            fail std.sys.dns_error_of(host, rc)
+        if got.invalid_host {
+            fail std.sys.DnsError.InvalidHost { host: host.clone() }
         }
-        let Option.Some(head) = res else {
+        if got.rc != 0 {
+            fail std.sys.dns_error_of(host, got.rc)
+        }
+        let Option.Some(head) = got.res else {
             fail std.sys.DnsError.NotFound { host: host.clone() }
         }
         defer {
