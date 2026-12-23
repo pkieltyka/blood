@@ -35,6 +35,7 @@ priv fn dummy_det_slot_addr(s: DummyDetSlot) -> u64 = @intrinsic("atomic_addr");
 priv shareable extern service GreenTestThreadSym {
     @c_symbol("green_test_fresh_thread_entry") fn entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_fresh_overflow_entry") fn overflow_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_keep_altstack_entry") fn keep_altstack_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_remote_waker_entry") fn waker_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_cross_owner_entry") fn cross_owner_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_delayed_wake_entry") fn delayed_wake_entry() -> std.ffi.CFn<u64>;
@@ -288,6 +289,45 @@ priv fn green_test_fresh_overflow_entry(_arg: u64) -> u64 {
     let _ = green_spike_run_one(|| -> () {
         let _ = std.u64.black_box(green_overflow_recurse(512u64))
     })
+    0u64
+}
+
+@c_fn("green_test_keep_altstack_entry")
+priv fn green_test_keep_altstack_entry(out_a: u64) -> u64 {
+    if out_a == 0u64 || !std.os.linux() { return 0u64 }
+    let custom_sz: u64 = 32768u64
+    let custom_sp: u64 = provide { RtSys } {
+        RtSys.mmap(0u64, custom_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64)
+    }
+    if custom_sp == 0u64 || custom_sp == MAP_FAILED {
+        std.rt.atomic_store_at<u64>(out_a, 10u64, std.sync.Ordering.Release)
+        return 0u64
+    }
+    let set_ss = GreenSigAltStack { ss_sp: custom_sp, ss_flags: 0i32, _pad: 0i32, ss_size: custom_sz }
+    let set_a: u64 = green_sigaltstack_addr(set_ss)
+    let rc_set: i32 = provide { GreenSys } { GreenSys.sigaltstack(set_a, 0u64) }
+    let _ = std.u64.black_box(set_a)
+    if rc_set != 0i32 {
+        let _ = provide { RtSys } { RtSys.munmap(custom_sp, custom_sz) }
+        std.rt.atomic_store_at<u64>(out_a, 11u64, std.sync.Ordering.Release)
+        return 0u64
+    }
+    let (ok, steps) = green_spike_run_one(|| -> () { assert green_yield() == 1u64 })
+    let after = GreenSigAltStack {}
+    let after_a: u64 = green_sigaltstack_addr(after)
+    let rc_get: i32 = provide { GreenSys } { GreenSys.sigaltstack(0u64, after_a) }
+    let _ = std.u64.black_box(after_a)
+    let preserved: bool = ok && steps == 2u64 && rc_get == 0i32
+        && (after.ss_flags & GREEN_SS_DISABLE) == 0i32
+        && after.ss_sp == custom_sp
+        && after.ss_size == custom_sz
+    // Disable custom altstack before unmapping its memory.
+    let dis = GreenSigAltStack { ss_sp: 0u64, ss_flags: GREEN_SS_DISABLE, _pad: 0i32, ss_size: 0u64 }
+    let dis_a: u64 = green_sigaltstack_addr(dis)
+    let _ = provide { GreenSys } { GreenSys.sigaltstack(dis_a, 0u64) }
+    let _ = std.u64.black_box(dis_a)
+    let _ = provide { RtSys } { RtSys.munmap(custom_sp, custom_sz) }
+    std.rt.atomic_store_at<u64>(out_a, if preserved { 1u64 } else { 12u64 }, std.sync.Ordering.Release)
     0u64
 }
 
@@ -3097,6 +3137,77 @@ test "green guards: MADV_GUARD_INSTALL failure on a slab falls back to mprotect 
             std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, 0u64, std.sync.Ordering.SeqCst)
         }
         green_sched_destroy(sched2)
+    })
+    assert st == 0i32
+}
+
+test "green clock: pure clock floor handles stopped, zero, backward, recovering, and saturating clocks" {
+    // Normal advancing clock tracks raw without jumping ahead on early wake or slack.
+    assert green_clock_advance(1000u64, 1200u64, 500u64) == 1200u64
+    assert green_clock_advance(1000u64, 1500u64, 0u64) == 1500u64
+    // Clock returning 0 advances by slept_ns so a timed wait still ends.
+    let c0: u64 = green_clock_advance(0u64, 0u64, 0u64)
+    assert c0 == 0u64
+    let dl0: u64 = green_deadline_from(c0, 25_000_000u64)
+    assert dl0 == 25_000_000u64
+    let c1: u64 = green_clock_advance(c0, 0u64, 10_000_000u64)
+    assert c1 == 10_000_000u64 && c1 < dl0
+    let c2: u64 = green_clock_advance(c1, 0u64, 15_000_000u64)
+    assert c2 == 25_000_000u64 && c2 >= dl0
+    // Stalled or backward-stepping clock advances monotonically by slept_ns and recovers once raw > last.
+    assert green_clock_advance(5000u64, 5000u64, 200u64) == 5200u64
+    assert green_clock_advance(5200u64, 4900u64, 300u64) == 5500u64
+    assert green_clock_advance(5500u64, 5400u64, 0u64) == 5500u64
+    assert green_clock_advance(5500u64, 9000u64, 100u64) == 9000u64
+    // Saturation at u64.MAX and non-zero deadline invariant (`0` means untimed).
+    assert green_clock_advance(std.u64.MAX - 10u64, 0u64, 100u64) == std.u64.MAX
+    assert green_deadline_from(std.u64.MAX - 10u64, 100u64) == std.u64.MAX
+    assert green_deadline_from(0u64, 0u64) == 1u64
+}
+
+test "green profiler: pause flushes scalar counters under lock without draining TLS_PROF_SITES" {
+    if !green_tests_ready("prof_counters_only") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let prev_ctl: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Acquire)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), prev_ctl | PROF_CTL_COUNTERS, std.sync.Ordering.SeqCst)
+        let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_BYTES)
+        assert site_tbl != 0u64
+        for zi in 0..(PROF_SITE_TBL_BYTES / 8u64) { rt_store_u64(site_tbl, zi * 8u64, 0u64) }
+        rt_store_u64(site_tbl, 0u64, 0x1234u64)
+        rt_store_u64(site_tbl, 16u64, 77u64)
+        let prev_tbl: u64 = tls_get(TLS_PROF_SITES)
+        tls_set(TLS_PROF_SITES, site_tbl)
+        let before_allocs: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_ALLOCS), std.sync.Ordering.Acquire)
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        assert green_sched_spawn(sched, || -> () {
+            let v: Vec<u64> = make_heap_vec(32u64, 9u64)
+            assert green_yield() == 1u64
+            let _ = std.u64.black_box(v[0u64])
+        })
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok
+        let after_allocs: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_ALLOCS), std.sync.Ordering.Acquire)
+        assert after_allocs > before_allocs
+        assert rt_load_u64(site_tbl, 16u64) == 77u64
+        tls_set(TLS_PROF_SITES, prev_tbl)
+        rt_free(site_tbl)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), prev_ctl, std.sync.Ordering.SeqCst)
+        green_sched_destroy(sched)
+    })
+    assert st == 0i32
+}
+
+test "green altstack: green_sched_new preserves an existing thread alternate signal stack" {
+    if !green_tests_ready("keep_existing_altstack") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let out = SpikeProbe {}
+        let out_a: u64 = spike_probe_addr(out)
+        let fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.keep_altstack_entry()) }
+        let tid: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(fp), thread_ptr(out_a)) } == 0i32
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+        assert std.rt.atomic_load_at<u64>(out_a, std.sync.Ordering.Acquire) == 1u64
     })
     assert st == 0i32
 }

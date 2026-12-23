@@ -24,6 +24,35 @@ priv shareable extern service GreenSys {
     fn read_buf(fd: i32, mut buf: GreenReadBuf, len: u64) -> i64 = "read";
     fn close_fd(fd: i32) -> i32 = "close";
     fn syscall2(nr: i64, ...a0: i64, a1: i64) -> i64 = "syscall";
+    fn sigaltstack(ss: u64, old_ss: u64) -> i32 = "sigaltstack";
+}
+
+/// Linux x86-64 `stack_t` layout (24 bytes) for querying an existing alternate signal stack.
+@repr(C) @interior_mut
+priv struct GreenSigAltStack {
+    ss_sp: u64 = 0u64,
+    ss_flags: i32 = 0i32,
+    _pad: i32 = 0i32,
+    ss_size: u64 = 0u64,
+}
+
+priv fn green_sigaltstack_addr(s: GreenSigAltStack) -> u64 = @intrinsic("atomic_addr");
+priv const GREEN_SS_DISABLE: i32 = 2i32;
+
+/// Ensures the calling carrier thread has an active alternate signal stack so green stack
+/// overflows produce the standard crash report. Keeps any active signal stack already installed
+/// on the thread (for example by foreign/host code or an earlier Blood init), and calls
+/// [[ThreadSys.thread_init]] only when no alternate signal stack is active (`SS_DISABLE` or empty).
+priv fn green_ensure_altstack() {
+    if !std.os.linux() { return () }
+    let old = GreenSigAltStack {};
+    let old_a: u64 = green_sigaltstack_addr(old);
+    let rc: i32 = provide { GreenSys } { GreenSys.sigaltstack(0u64, old_a) };
+    let _ = std.u64.black_box(old_a);
+    if rc == 0i32 && (old.ss_flags & GREEN_SS_DISABLE) == 0i32 && old.ss_sp != 0u64 && old.ss_size != 0u64 {
+        return ()
+    }
+    provide { ThreadSys } { ThreadSys.thread_init() }
 }
 
 /// Fixed per-task stack span (256 KiB total: 16 KiB low guard + 240 KiB usable body).
@@ -253,8 +282,11 @@ priv const GSCHED_SINCE_POLL: u64 = GSCHED_INBOX_HEAD + 72u64;
 priv const GSCHED_COLD_STACKS: u64 = GSCHED_INBOX_HEAD + 80u64;
 /// Number of warm (non-purged) stack slots currently held on `GSCHED_FREE_STACKS` (at most `GREEN_FREE_KEEP_MAX`).
 priv const GSCHED_WARM_COUNT: u64 = GSCHED_INBOX_HEAD + 88u64;
-/// Embedded `GreenTask` record for the carrier's root waiter (16-byte aligned).
-priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 96u64;
+/// Carrier-local monotonic clock floor (ns): `max(monotonic_ns(), last)` advanced by elapsed idle
+/// sleep when the OS clock fails (`0`), stalls, or steps backward.
+priv const GSCHED_CLOCK_NOW: u64 = GSCHED_INBOX_HEAD + 96u64;
+/// Embedded `GreenTask` record for the carrier's root waiter (16-byte aligned; +104..+111 pad).
+priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 112u64;
 priv const GSCHED_BYTES: u64 = GSCHED_ROOT_TASK + GTASK_BYTES;
 
 /// Byte `i` of `"x86_Thread_features:"` (length 20), used by [[green_shstk_scan_step]].
@@ -898,13 +930,72 @@ priv fn green_timer_peek_deadline(sched: u64) -> u64 {
     rt_load_u64(rt_load_u64(arr, 0u64), GTASK_TIMER_DEADLINE)
 }
 
-/// Fires all timers on `sched` whose deadline is `<= monotonic_ns()`. For each expired timer,
+/// Advances a carrier's monotonic clock floor `last` using raw `monotonic_ns()` reading `raw`
+/// and the `slept_ns` duration of an idle kernel wait that just elapsed without a wake.
+/// Returns `raw` whenever the clock moved forward (`raw > last`), else saturating `last + slept_ns`
+/// so timed green waits still expire if `CLOCK_MONOTONIC` fails (`0`), stalls, or steps backward.
+@overflow(trap)
+priv fn green_clock_advance(last: u64, raw: u64, slept_ns: u64) -> u64 {
+    if raw > last {
+        raw
+    } else if slept_ns > std.u64.MAX - last {
+        std.u64.MAX
+    } else {
+        last + slept_ns
+    }
+}
+
+/// Computes a non-zero monotonic deadline from carrier clock `now` and `timeout_ns`
+/// (saturating at `u64.MAX`, clamping `0` to `1` since `0` means "no timer").
+@overflow(trap)
+priv fn green_deadline_from(now: u64, timeout_ns: u64) -> u64 {
+    let sum: u64 = if timeout_ns > std.u64.MAX - now { std.u64.MAX } else { now + timeout_ns };
+    if sum == 0u64 { 1u64 } else { sum }
+}
+
+/// Updates and returns `sched`'s monotonic clock floor after an idle wait of `slept_ns` ns
+/// (`0` for a plain clock read or an early wake).
+@overflow(trap)
+priv fn green_sched_clock_step(sched: u64, slept_ns: u64) -> u64 {
+    let last: u64 = rt_load_u64(sched, GSCHED_CLOCK_NOW);
+    let next: u64 = green_clock_advance(last, std.rt.monotonic_ns(), slept_ns);
+    rt_store_u64(sched, GSCHED_CLOCK_NOW, next);
+    next
+}
+
+/// Returns `sched`'s monotonic clock floor, advancing it if `monotonic_ns()` moved forward.
+@overflow(trap)
+priv fn green_sched_now(sched: u64) -> u64 {
+    green_sched_clock_step(sched, 0u64)
+}
+
+/// Flushes only the running green task's (or carrier root's) scalar profiler counter deltas
+/// (`STATE_HEAP_ALLOCS`, `STATE_HEAP_BYTES`, `STATE_BUFFER_COPIES`) under `ROOT_PROF_LOCK`,
+/// leaving `TLS_PROF_SITES` untouched because the site table stays on the carrier OS thread and
+/// is not swapped per task.
+@overflow(wrap)
+priv fn green_prof_flush_counters() {
+    if std.os.target_os() >= 2u8 || !rt_prof_active() { return () }
+    let has_scalars: bool = rt_state_get(STATE_HEAP_ALLOCS) != tls_get(TLS_PROF_FLUSHED_ALLOCS)
+        || rt_state_get(STATE_HEAP_BYTES) != tls_get(TLS_PROF_FLUSHED_BYTES)
+        || rt_state_get(STATE_BUFFER_COPIES) != tls_get(TLS_PROF_FLUSHED_COPIES);
+    if !has_scalars { return () }
+    let lk: u8 = rt_prof_try_lock(PROF_LOCK_SPINS);
+    if lk == PROF_LOCK_ACQUIRED {
+        rt_prof_flush_scalars();
+        rt_prof_unlock(0u32);
+    } else if lk == PROF_LOCK_TIMEOUT {
+        prof_mark_incomplete();
+    }
+}
+
+/// Fires all timers on `sched` whose deadline is `<= green_sched_now(sched)`. For each expired timer,
 /// locks the task's parking bucket and unlinks it only if still linked (whoever unlinks wins the
 /// race against a concurrent waker). Returns the number of tasks woken by timers.
 @overflow(trap)
 priv fn green_timers_fire_due(sched: u64) -> u64 {
     if rt_load_u64(sched, GSCHED_TIMER_LEN) == 0u64 { return 0u64 }
-    let now: u64 = std.rt.monotonic_ns();
+    let now: u64 = green_sched_now(sched);
     let fired: u64 = 0u64;
     while rt_load_u64(sched, GSCHED_TIMER_LEN) > 0u64 {
         let arr: u64 = rt_load_u64(sched, GSCHED_TIMER_ARR);
@@ -1269,9 +1360,9 @@ priv fn green_entry_run() {
             std.rt.wake_all_u32(cw)
         }
     }
-    // Release arena overflow and flush profiler deltas (under ROOT_PROF_LOCK) while task state is live.
+    // Release arena overflow and flush scalar profiler deltas (under ROOT_PROF_LOCK) while task state is live.
     arena_release();
-    rt_prof_flush_thread(false);
+    green_prof_flush_counters();
     let arena_base: u64 = rt_state_get(STATE_ARENA_BASE);
     rt_store_u64(task, GTASK_ARENA_FREE, arena_base);
     rt_state_set(STATE_ARENA_BASE, 0u64);
@@ -1317,9 +1408,9 @@ priv fn green_task_switch_to_sched(is_yield: bool) {
     if task == 0u64 || rt_load_u64(task, GTASK_IS_ROOT) != 0u64 || !std.os.linux() { return () }
     let resumed: i32 = provide { GreenSys } { GreenSys.setjmp(task + GTASK_JMP) };
     if resumed == 0i32 {
-        // Flush any unflushed profiler deltas while the task's state is still current so an exit
-        // while this task is paused never loses its counts. No-op (one load) when profiling is off.
-        rt_prof_flush_thread(false);
+        // Flush any unflushed scalar profiler deltas while the task's state is still current so an
+        // exit while this task is paused never loses its counts (site table stays on carrier OS thread).
+        green_prof_flush_counters();
         if is_yield {
             rt_store_u64(task, GTASK_YIELDED, 1u64);
             std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_READY, std.sync.Ordering.Release)
@@ -1396,19 +1487,21 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
                     std.rt.park_u32_raw(sched + GSCHED_SLEEP_SEQ, seq)
                 } else {
                     park_u32_timeout_raw(sched + GSCHED_SLEEP_SEQ, seq, slice);
-                    if std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.Acquire) == seq {
+                    let timed_out: bool = std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.Acquire) == seq;
+                    let _ = green_sched_clock_step(sched, if timed_out { slice } else { 0u64 });
+                    if timed_out {
                         pool_block_hint()
                     }
                 }
             } else {
-                let now: u64 = std.rt.monotonic_ns();
+                let now: u64 = green_sched_now(sched);
                 if next_dl > now {
                     let rem: u64 = next_dl - now;
                     let wait_ns: u64 = if slice != 0u64 && slice < rem { slice } else { rem };
                     park_u32_timeout_raw(sched + GSCHED_SLEEP_SEQ, seq, wait_ns);
-                    if slice != 0u64
-                        && std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.Acquire) == seq
-                    {
+                    let timed_out: bool = std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.Acquire) == seq;
+                    let _ = green_sched_clock_step(sched, if timed_out { wait_ns } else { 0u64 });
+                    if slice != 0u64 && timed_out {
                         pool_block_hint()
                     }
                 }
@@ -1452,7 +1545,7 @@ priv fn green_root_wait_until_consumed(sched: u64, root_task: u64) {
     }
     rt_store_u64(sched, GSCHED_RUNNING, 1u64);
     defer rt_store_u64(sched, GSCHED_RUNNING, 0u64);
-    rt_prof_flush_thread(false);
+    green_prof_flush_counters();
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
     green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
     tls_set(TLS_GREEN_TASK, 0u64);
@@ -1460,7 +1553,7 @@ priv fn green_root_wait_until_consumed(sched: u64, root_task: u64) {
     let _ = green_sched_loop(sched, root_task);
 
     arena_release();
-    rt_prof_flush_thread(false);
+    green_prof_flush_counters();
     let sched_arena: u64 = rt_state_get(STATE_ARENA_BASE);
     if sched_arena != 0u64 {
         rt_state_set(STATE_ARENA_BASE, 0u64);
@@ -1512,9 +1605,9 @@ priv fn green_park_link_deadline(addr: u64, expect: u32, deadline: u64) -> bool 
 pub fn green_park_link_timed(addr: u64, expect: u32, has_timeout: u64, timeout_ns: u64) -> bool {
     if has_timeout != 0u64 && timeout_ns == 0u64 { return false }
     let deadline: u64 = if has_timeout != 0u64 {
-        let now: u64 = std.rt.monotonic_ns();
-        let sum: u64 = if timeout_ns > std.u64.MAX - now { std.u64.MAX } else { now + timeout_ns };
-        if sum == 0u64 { 1u64 } else { sum }
+        let sched: u64 = tls_get(TLS_GREEN_SCHED);
+        let now: u64 = if sched != 0u64 { green_sched_now(sched) } else { std.rt.monotonic_ns() };
+        green_deadline_from(now, timeout_ns)
     } else {
         0u64
     };
@@ -1553,19 +1646,14 @@ priv fn green_park_point_hook(req_a: u64) {
     let sched: u64 = tls_get(TLS_GREEN_SCHED);
     let task: u64 = green_current_waiter(sched);
     if task == 0u64 { return () }
-    let now0: u64 = std.rt.monotonic_ns();
-    let deadline: u64 = if to_ns > std.u64.MAX - now0 {
-        std.u64.MAX
-    } else {
-        let sum: u64 = now0 + to_ns;
-        if sum == 0u64 { 1u64 } else { sum }
-    };
+    let now0: u64 = green_sched_now(sched);
+    let deadline: u64 = green_deadline_from(now0, to_ns);
     while true {
         if !green_park_link_deadline(addr, expect, deadline) { return () }
         green_park_switch_current();
         if rt_load_u64(task, GTASK_TIMED_OUT) != 0u64 { return () }
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect { return () }
-        if std.rt.monotonic_ns() >= deadline { return () }
+        if green_sched_now(sched) >= deadline { return () }
     }
 }
 
@@ -1709,12 +1797,13 @@ priv fn green_sched_step_task(sched: u64, task: u64) {
 }
 
 /// Allocates and initializes a single-carrier `GreenSched`, or returns `0` if unsupported/OOM.
-/// Installs the calling thread's alternate signal stack via [[ThreadSys.thread_init]] (idempotent)
-/// so green stack overflows produce the standard crash report even on threads not started by Blood's pool.
+/// Ensures the calling thread has an active alternate signal stack (preserving any existing one,
+/// else installing Blood's default via [[ThreadSys.thread_init]]) so green stack overflows produce
+/// the standard crash report even on threads not started by Blood's pool.
 @overflow(trap)
 pub fn green_sched_new() -> u64 {
     if !green_platform_ok() { return 0u64 }
-    provide { ThreadSys } { ThreadSys.thread_init() };
+    green_ensure_altstack();
     let page: u64 = pool_page();
     let hook_fp: u64 = pool_hook_addr();
     if page == 0u64 || hook_fp == 0u64 { return 0u64 }
@@ -1759,6 +1848,7 @@ pub fn green_sched_new() -> u64 {
     rt_store_u64(sched, GSCHED_TIMER_LEN, 0u64);
     rt_store_u64(sched, GSCHED_TIMER_CAP, 0u64);
     rt_store_u64(sched, GSCHED_SINCE_POLL, 0u64);
+    rt_store_u64(sched, GSCHED_CLOCK_NOW, std.rt.monotonic_ns());
     green_state_init_fresh(sched + GSCHED_ROOT_STATE);
     green_state_init_fresh(sched + GSCHED_SCHED_STATE);
     // Initialize embedded root waiter record.
@@ -1944,9 +2034,9 @@ pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
     let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
     let prev_task: u64 = tls_get(TLS_GREEN_TASK);
 
-    // Flush the root's profiler deltas before hiding root state so an exit while root is paused
-    // never drops its counts. No-op (one load) when profiling is off.
-    rt_prof_flush_thread(false);
+    // Flush the root's scalar profiler deltas before hiding root state so an exit while root is
+    // paused never drops its counts (site table stays on carrier OS thread).
+    green_prof_flush_counters();
     // Enter scheduler context: save root state, load scheduler state, clear TLS_FLAG_GREEN.
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
     green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
@@ -1955,9 +2045,9 @@ pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
 
     let (ok, steps) = green_sched_loop(sched, 0u64);
 
-    // Flush any profiler deltas (under ROOT_PROF_LOCK) and release any arena the scheduler touched.
+    // Flush any scalar profiler deltas (under ROOT_PROF_LOCK) and release any arena the scheduler touched.
     arena_release();
-    rt_prof_flush_thread(false);
+    green_prof_flush_counters();
     let sched_arena: u64 = rt_state_get(STATE_ARENA_BASE);
     if sched_arena != 0u64 {
         rt_state_set(STATE_ARENA_BASE, 0u64);
