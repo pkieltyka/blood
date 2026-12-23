@@ -1174,3 +1174,36 @@ test "GreenTasks: a system thread joining 20,000 green tasks as they end misses 
     let _ = dbg(msg)
     assert st == 0i32
 }
+
+/// One inner scope whose child waits on the inner token, so the inner hub is linked under `outer`.
+@inline(never)
+priv fn gl_inner_scope(outer: CancelToken, woke: std.sync.Atomic<u64>) needs { Tasks } {
+    let inner = Tasks.scope_enter(outer, .None)
+    let tok = Tasks.token(inner)
+    task_forget(Tasks.fork(inner, || -> () {
+        if tok.wait_timeout(3_000_000_000u64) { let _ = woke.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    }))
+    let _ = std.rt.green_yield()
+    Tasks.scope_exit(inner)
+}
+
+test "GreenTasks: an inner scope leaves nothing on the outer scope's hub" {
+    if !green_tasks_supported() { return () }
+    let (st, msg) = green_test_child_report(|| -> () {
+        let woke = std.sync.Atomic.new<u64>(0u64)
+        provide { GreenTasks } {
+            let outer = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+            let tok = Tasks.token(outer)
+            let hub = cancel_hub_addrs(cancel_hub_slot_addr(outer.hub))
+            gl_inner_scope(tok, woke)
+            assert std.rt.atomic_load_at<u64>(hub.children_a, std.sync.Ordering.Acquire) == 0u64
+            gl_inner_scope(tok, woke)
+            assert std.rt.atomic_load_at<u64>(hub.children_a, std.sync.Ordering.Acquire) == 0u64
+            Tasks.cancel(tok)
+            Tasks.scope_exit(outer)
+        }
+        assert std.sync.Atomic.into_inner(move woke) == 2u64
+    })
+    let _ = dbg(msg)
+    assert st == 0i32
+}
