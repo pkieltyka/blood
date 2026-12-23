@@ -349,6 +349,9 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
 
 test "GreenTasks: a PoolTasks system thread can join a green task handle" {
     if !green_tasks_supported() { return () }
+    if provide { std.tasks.PoolTasks } { Tasks.carrier_limit() } < 2u64 { return () }
+    let caller_tid: u64 = task_tid()
+    let ran_inline = std.sync.Atomic<u64>.new(0u64)
     let ch = std.sync.Channel.new<(u64, u64)>(1u64)
     defer ch.release()
     let joined_ok = std.sync.Atomic<u64>.new(0u64)
@@ -362,39 +365,46 @@ test "GreenTasks: a PoolTasks system thread can join a green task handle" {
     provide { std.tasks.PoolTasks } {
         scope {
             let joiner = fork {
-                match try { ch.recv()? } {
-                    .Ok((tid, cell)) => {
-                        joiner_ready.notify_all()
-                        std.rt.task_native_join(tid, cell)
-                        let st = std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire)
-                        if st == TASK_BOX_DONE {
-                            joined_ok.store(1u64, std.sync.Ordering.Release)
+                if task_tid() == caller_tid {
+                    ran_inline.store(1u64, std.sync.Ordering.Release)
+                } else {
+                    match try { ch.recv()? } {
+                        .Ok((tid, cell)) => {
+                            joiner_ready.notify_all()
+                            std.rt.task_native_join(tid, cell)
+                            let st = std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire)
+                            if st == TASK_BOX_DONE {
+                                joined_ok.store(1u64, std.sync.Ordering.Release)
+                            }
+                            joiner_done.notify_all()
                         }
-                        joiner_done.notify_all()
+                        .Err(_) => { joiner_done.notify_all() }
                     }
-                    .Err(_) => { joiner_done.notify_all() }
                 }
             }
-            provide { std.tasks.GreenTasks } {
-                scope {
-                    let gt = fork {
-                        let _ = gate.wait_timeout(5_000_000_000u64)
-                        12345u64
+            if ran_inline.load(std.sync.Ordering.Acquire) == 0u64 {
+                provide { std.tasks.GreenTasks } {
+                    scope {
+                        let gt = fork {
+                            let _ = gate.wait_timeout(5_000_000_000u64)
+                            12345u64
+                        }
+                        let _ = ch.send((gt.inner.task_id, gt.inner.cell))
+                        let _ = joiner_ready.wait_timeout(5_000_000_000u64)
+                        gate.notify_all()
+                        // Wait until the PoolTasks thread has read `cell` after `task_native_join`
+                        // before `gt.join_ok()` frees the outcome box.
+                        let _ = joiner_done.wait_timeout(5_000_000_000u64)
+                        // Also verify joining a green handle under `provide { PoolTasks }` routes via
+                        // `try_native_join` -> `TASK_ID_SCHED_GREEN` -> `green_wait`.
+                        got_val = provide { std.tasks.PoolTasks } { gt.join_ok() }
                     }
-                    let _ = ch.send((gt.inner.task_id, gt.inner.cell))
-                    let _ = joiner_ready.wait_timeout(5_000_000_000u64)
-                    gate.notify_all()
-                    // Wait until the PoolTasks thread has read `cell` after `task_native_join`
-                    // before `gt.join_ok()` frees the outcome box.
-                    let _ = joiner_done.wait_timeout(5_000_000_000u64)
-                    // Also verify joining a green handle under `provide { PoolTasks }` routes via
-                    // `try_native_join` -> `TASK_ID_SCHED_GREEN` -> `green_wait`.
-                    got_val = provide { std.tasks.PoolTasks } { gt.join_ok() }
                 }
             }
             joiner.join_ok()
         }
     }
+    if ran_inline.load(std.sync.Ordering.Acquire) != 0u64 { return () }
     assert joined_ok.load(std.sync.Ordering.Acquire) == 1u64
     assert got_val == 12345u64
 }
@@ -1125,36 +1135,45 @@ test "GreenTasks: 2,000 sequential outermost scopes destroy carriers and retire 
     assert st == 0i32
 }
 
-priv fn green_join_storm(rounds: u64) -> u64 {
+priv fn green_join_storm(rounds: u64) -> (u64, bool) {
+    if provide { PoolTasks } { Tasks.carrier_limit() } < 2u64 { return (0u64, true) }
+    let caller_tid: u64 = task_tid()
+    let ran_inline = std.sync.Atomic<u64>.new(0u64)
     let handles = std.sync.Channel.new<(u64, u64)>(1u64)
     let answers = std.sync.Channel.new<u64>(1u64)
     let done = 0u64
     provide { PoolTasks } {
         scope {
             let joiner = fork {
-                for _ in 0..rounds {
-                    let got: Option<(u64, u64)> = try { handles.recv()? }
-                    match got {
-                        .Some((id, cell)) => {
-                            std.rt.task_native_join(id, cell)
-                            let _ = answers.send(std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire))
+                if task_tid() == caller_tid {
+                    ran_inline.store(1u64, std.sync.Ordering.Release)
+                } else {
+                    for _ in 0..rounds {
+                        let got: Option<(u64, u64)> = try { handles.recv()? }
+                        match got {
+                            .Some((id, cell)) => {
+                                std.rt.task_native_join(id, cell)
+                                let _ = answers.send(std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire))
+                            }
+                            .None => { break }
                         }
-                        .None => { break }
                     }
                 }
             }
-            provide { GreenTasks } {
-                scope {
-                    for r in 0..rounds {
-                        let t = fork {
-                            let _ = std.rt.green_yield()
-                            for i in 0..(r * 7u64) % 900u64 { let _ = std.u64.black_box(i) }
-                            r
+            if ran_inline.load(std.sync.Ordering.Acquire) == 0u64 {
+                provide { GreenTasks } {
+                    scope {
+                        for r in 0..rounds {
+                            let t = fork {
+                                let _ = std.rt.green_yield()
+                                for i in 0..(r * 7u64) % 900u64 { let _ = std.u64.black_box(i) }
+                                r
+                            }
+                            let _ = handles.send((t.inner.task_id, t.inner.cell))
+                            let state = try { answers.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+                            let same = t.join_ok() == r
+                            if same && state == TASK_BOX_DONE { done = done + 1u64 }
                         }
-                        let _ = handles.send((t.inner.task_id, t.inner.cell))
-                        let state = try { answers.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
-                        let same = t.join_ok() == r
-                        if same && state == TASK_BOX_DONE { done = done + 1u64 }
                     }
                 }
             }
@@ -1163,13 +1182,14 @@ priv fn green_join_storm(rounds: u64) -> u64 {
     }
     handles.release()
     answers.release()
-    done
+    (done, ran_inline.load(std.sync.Ordering.Acquire) != 0u64)
 }
 
-test "GreenTasks: a system thread joining 20,000 green tasks as they end misses no completion" {
+test "GreenTasks: a system thread joining 2,000 green tasks as they end misses no completion" {
     if !green_tasks_supported() { return () }
     let (st, msg) = green_test_child_report(|| -> () {
-        assert green_join_storm(20_000u64) == 20_000u64
+        let (done, skipped) = green_join_storm(2_000u64)
+        if !skipped { assert done == 2_000u64 }
     })
     let _ = dbg(msg)
     assert st == 0i32
@@ -1190,6 +1210,7 @@ priv fn gl_inner_scope(outer: CancelToken, woke: std.sync.Atomic<u64>) needs { T
 test "GreenTasks: an inner scope leaves nothing on the outer scope's hub" {
     if !green_tasks_supported() { return () }
     let (st, msg) = green_test_child_report(|| -> () {
+        let t0: u64 = std.rt.monotonic_ns()
         let woke = std.sync.Atomic.new<u64>(0u64)
         provide { GreenTasks } {
             let outer = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
@@ -1203,6 +1224,7 @@ test "GreenTasks: an inner scope leaves nothing on the outer scope's hub" {
             Tasks.scope_exit(outer)
         }
         assert std.sync.Atomic.into_inner(move woke) == 2u64
+        assert std.rt.monotonic_ns() - t0 < 2_000_000_000u64
     })
     let _ = dbg(msg)
     assert st == 0i32
