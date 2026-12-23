@@ -158,6 +158,8 @@ priv const GSCHED_SLAB_COUNT: u64 = 344u64;
 priv const GSCHED_FREE_STACKS: u64 = 352u64;
 priv const GSCHED_FREE_COUNT: u64 = 360u64;
 priv const GSCHED_STEPS: u64 = 368u64;
+/// Non-zero while `green_sched_run_all` is active on this scheduler (prevents re-entry from its own tasks).
+priv const GSCHED_RUNNING: u64 = 376u64;
 priv const GSCHED_ROOT_STATE: u64 = 384u64;
 priv const GSCHED_SCHED_STATE: u64 = 384u64 + GREEN_STATE_BYTES;
 priv const GSCHED_UCONTEXT: u64 = 384u64 + GREEN_STATE_BYTES + GREEN_STATE_BYTES;
@@ -216,9 +218,18 @@ priv fn green_shstk_scan_finish(line_st: u64, tok_st: u64, found: bool) -> bool 
     found || (line_st == 20u64 && tok_st == 5u64)
 }
 
+/// Decides whether a `/proc/thread-self/status` scan proved shadow stack is off. Fails closed
+/// (`false`) on I/O error, empty file, incomplete read (`!eof`, e.g. file longer than the 64 KiB
+/// scan cap), or when `shstk` was seen on `x86_Thread_features:`.
+priv fn green_shstk_scan_ok(line_st: u64, tok_st: u64, found: bool, eof: bool, io_ok: bool, total: u64) -> bool {
+    if !io_ok || total == 0u64 || !eof { return false }
+    !green_shstk_scan_finish(line_st, tok_st, found)
+}
+
 /// Checks whether the current thread has x86-64 shadow stack disabled by reading
-/// `/proc/thread-self/status`. Fails closed (`false`) if the file cannot be opened or read, or if
-/// `x86_Thread_features:` lists `shstk`. Called per carrier because shadow stack is per thread.
+/// `/proc/thread-self/status`. Fails closed (`false`) if the file cannot be opened or read to EOF,
+/// exceeds [[GREEN_PROC_STATUS_MAX_BYTES]], or if `x86_Thread_features:` lists `shstk`. Called per
+/// carrier because shadow stack is per thread.
 @overflow(trap)
 priv fn green_thread_shstk_ok() -> bool {
     if !std.os.linux() { return false }
@@ -233,6 +244,7 @@ priv fn green_thread_shstk_ok() -> bool {
     let total: u64 = 0u64;
     let eintr: u64 = 0u64;
     let io_ok: bool = true;
+    let eof: bool = false;
     while total < GREEN_PROC_STATUS_MAX_BYTES {
         let n: i64 = provide { GreenSys } { GreenSys.read_buf(fd, mut buf, 512u64) };
         if n > 512i64 {
@@ -253,6 +265,7 @@ priv fn green_thread_shstk_ok() -> bool {
             total = total + got;
             eintr = 0u64
         } else if n == 0i64 {
+            eof = true;
             break
         } else if rt_posix_errno(0i32) == std.os.EINTR && eintr < GREEN_PROC_EINTR_MAX {
             eintr = eintr + 1u64
@@ -262,8 +275,7 @@ priv fn green_thread_shstk_ok() -> bool {
         }
     }
     let _ = provide { GreenSys } { GreenSys.close_fd(fd) };
-    if !io_ok || total == 0u64 { return false }
-    !green_shstk_scan_finish(line_st, tok_st, found)
+    green_shstk_scan_ok(line_st, tok_st, found, eof, io_ok, total)
 }
 
 /// Parses an unsigned decimal integer from the first token of `buf[0..len]`, returning `0` on
@@ -698,11 +710,6 @@ pub fn green_yield() -> u64 {
     det_sched_dispatch(POOL_HOOK_GREEN, sched + GSCHED_SLOT_FP, hook_code, GREEN_OP_YIELD, 0u64)
 }
 
-/// Alias retained for the step-1 spike tests.
-pub fn green_spike_yield() -> u64 {
-    green_yield()
-}
-
 /// Switches from the carrier's scheduler stack (with `sched_state` active and `TLS_FLAG_GREEN`
 /// clear) into `task` (entering via `getcontext` + `setcontext` on first run, or `_longjmp` on
 /// subsequent resumes). Returns once `task` yields or finishes, with `sched_state` active again.
@@ -792,6 +799,7 @@ pub fn green_sched_new() -> u64 {
     rt_store_u64(sched, GSCHED_FREE_STACKS, 0u64);
     rt_store_u64(sched, GSCHED_FREE_COUNT, 0u64);
     rt_store_u64(sched, GSCHED_STEPS, 0u64);
+    rt_store_u64(sched, GSCHED_RUNNING, 0u64);
     green_state_init_fresh(sched + GSCHED_ROOT_STATE);
     green_state_init_fresh(sched + GSCHED_SCHED_STATE);
     sched
@@ -834,8 +842,10 @@ priv fn green_task_dispose(sched: u64, task: u64) {
 }
 
 /// Spawns `job` onto `sched`'s FIFO ready queue on a 256 KiB guarded stack from `sched`'s slab
-/// pool. Copies closure captures into an owned packet so caller-stack captures stay valid across
-/// waits. Returns `false` if no guarded stack or task record can be allocated.
+/// pool. Only the flat capture packet (`pay` bytes) is copied so loop-reused closure slots stay
+/// distinct; any addresses or references inside the captures are not deep-copied, so the spawning
+/// frame and everything captured must outlive the task. Returns `false` if no guarded stack or
+/// task record can be allocated.
 @overflow(trap)
 pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
     if sched == 0u64 { return false }
@@ -886,10 +896,17 @@ pub fn green_sched_spawn_or_trap(sched: u64, job: || -> ()) {
 
 /// Runs all ready tasks on `sched` in FIFO cooperative order until the ready queue empties.
 /// Swaps the caller's root state out for `sched_state` across the scheduler loop so root,
-/// scheduler, and every task remain isolated. Returns `(ok, steps)`.
+/// scheduler, and every task remain isolated. Traps with [[TRAP_REQUIRES_VIOLATION]] if called
+/// re-entrantly on the same `sched` while it is already running (a different scheduler nested
+/// inside a task is allowed). Returns `(ok, steps)`.
 @overflow(trap)
 pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
     if sched == 0u64 { return (false, 0u64) }
+    if rt_load_u64(sched, GSCHED_RUNNING) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    rt_store_u64(sched, GSCHED_RUNNING, 1u64);
+    defer rt_store_u64(sched, GSCHED_RUNNING, 0u64);
     let prev_green_flag: u64 = tls_get(TLS_FLAGS) & TLS_FLAG_GREEN;
     let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
     let prev_task: u64 = tls_get(TLS_GREEN_TASK);
@@ -941,14 +958,17 @@ pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
 
 /// Destroys `sched`, unmapping all owned stack slabs and refunding their VMA mapping budget.
 ///
-/// Callers must run a scheduler to completion before destroying it (a `GreenTasks` scope in 3c-1
-/// never destroys a scheduler while tasks remain parked). Disposing parked tasks here frees their
-/// stack slots, env packets, saved arena blocks, and arena overflow chains, but does not unwind
-/// their stacks — any heap values still owned by abandoned parked tasks leak because their
-/// destructors do not run.
+/// Traps with [[TRAP_REQUIRES_VIOLATION]] if `sched` is currently running. Callers must run a
+/// scheduler to completion before destroying it (a `GreenTasks` scope in 3c-1 never destroys a
+/// scheduler while tasks remain parked). Disposing parked tasks here frees their stack slots, env
+/// packets, saved arena blocks, and arena overflow chains, but does not unwind their stacks — any
+/// heap values still owned by abandoned parked tasks leak because their destructors do not run.
 @overflow(trap)
 pub fn green_sched_destroy(sched: u64) {
     if sched == 0u64 { return () }
+    if rt_load_u64(sched, GSCHED_RUNNING) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
     while true {
         let task: u64 = green_ready_pop(sched);
         if task == 0u64 { break }
