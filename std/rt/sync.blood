@@ -6185,6 +6185,7 @@ priv fn pool_worker_recover(slot: u64, ctx_a: u64, step_trap: u8) {
 @overflow(wrap)
 priv fn pool_green_helper_entry(page: u64) -> u64 {
     provide { ThreadSys } { ThreadSys.thread_init() };
+    rt_prof_mark_managed();
     if page != 0u64 {
         let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
         if code != 0u64 {

@@ -1499,7 +1499,9 @@ priv fn rt_sanitize_init() -> u64 {
     // Also catch pending registrations when an earlier claimant trapped after committing
     // `ROOT_PROF_CTL` / `ROOT_LOCKDEP_STATE` (or after publishing `ROOT_SAN_ONCE`); both helpers
     // are idempotent (`PROF_CTL_EXIT_REG` / `LD_HOOK_ATFORK_REG`).
-    if std.os.target_os() < 2u8 && (cur & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0u64 {
+    if std.os.target_os() < 2u8
+        && (cur & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0u64
+        && (tls_get(TLS_PROF_STATE) & PROF_TLS_MANAGED) == 0u64 {
         let pctl0: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Acquire);
         if (pctl0 & PROF_CTL_FD_MASK) != 0u64 && (pctl0 & PROF_CTL_EXIT_REG) == 0u64 {
             reg_prof_exit = true;
@@ -1516,7 +1518,7 @@ priv fn rt_sanitize_init() -> u64 {
     } else { 0u64 };
     let prof_on: bool = (prof_ctl & PROF_CTL_ACTIVE_MASK) != 0u64;
     if prof_on
-        && (tls_get(TLS_PROF_STATE) & PROF_TLS_OWNER) == 0u64
+        && (tls_get(TLS_PROF_STATE) & (PROF_TLS_OWNER | PROF_TLS_MANAGED)) == 0u64
         && (cur & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0u64 {
         prof_mark_incomplete();
     }
@@ -3337,7 +3339,17 @@ priv const PROF_EMIT_DONE: u64 = 1u64;
 priv const PROF_EMIT_INCOMPLETE: u64 = 2u64;
 priv const PROF_EMIT_PID_SHIFT: u64 = 32u64;
 priv const PROF_TLS_OWNER: u64 = 1u64;
-priv const PROF_TLS_DEPTH_STEP: u64 = 2u64;
+priv const PROF_TLS_MANAGED: u64 = 2u64;
+priv const PROF_TLS_DEPTH_SHIFT: u64 = 2u64;
+priv const PROF_TLS_DEPTH_STEP: u64 = 4u64;
+
+/// Marks the calling runtime-managed thread (such as a green helper carrier) so `rt_sanitize_init`
+/// does not treat its first allocation as an unmanaged foreign thread and permanently flag a live
+/// profile incomplete. Does not grant `PROF_TLS_OWNER` snapshot/exit privileges.
+@inline
+priv fn rt_prof_mark_managed() {
+    tls_set(TLS_PROF_STATE, tls_get(TLS_PROF_STATE) | PROF_TLS_MANAGED)
+}
 priv const PROF_LOCK_TIMEOUT: u8 = 0u8;
 priv const PROF_LOCK_ACQUIRED: u8 = 1u8;
 priv const PROF_LOCK_FROZEN: u8 = 2u8;
@@ -4309,7 +4321,7 @@ pub fn rt_prof_snapshot_allocs() -> std.Option<(u64, u64)> {
     let bytes: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_BYTES), std.sync.Ordering.Acquire);
     let inflight: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst);
     let emitted: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_EMITTED), std.sync.Ordering.Acquire);
-    let complete: bool = inflight <= (tls_st >> 1u64) && (emitted & PROF_EMIT_INCOMPLETE) == 0u64;
+    let complete: bool = inflight <= (tls_st >> PROF_TLS_DEPTH_SHIFT) && (emitted & PROF_EMIT_INCOMPLETE) == 0u64;
     rt_prof_unlock(0u32);
     if complete { .Some((allocs, bytes)) } else { .None }
 }
@@ -4775,7 +4787,7 @@ priv fn prof_emit_exit_to_fd(fd: i32, ctl: u64, max_spins: u64) {
             }
         }
         let tls_st: u64 = tls_get(TLS_PROF_STATE);
-        let my_depth: u64 = tls_st >> 1u64;
+        let my_depth: u64 = tls_st >> PROF_TLS_DEPTH_SHIFT;
         let inflight: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst);
         if (tls_st & PROF_TLS_OWNER) == 0u64
             || (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) != 0u64
