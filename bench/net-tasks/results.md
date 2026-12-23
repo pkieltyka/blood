@@ -93,12 +93,13 @@ Where the user cycles of one echo go in `GreenTasks`, from a local program that 
 
 | Part | User cycles |
 |---|---|
-| The wait for the socket | 2,620 to 2,670 |
-| Two reads and a send with the data there | 1,130 to 1,240 |
+| The wait for the socket, on top of a switch to another task | 2,600 to 2,680 |
+| Two reads and a send with the data there | 1,090 to 1,240 |
 | The switch to another task | 290 to 300 |
 | The bytes themselves | 13 |
 
-The wait contains a failed read and the look at the socket's mode, about 520 cycles, and then the timeout, two
+The parts were measured one by one and overlap a little, so they do not add up to the server's number.
+The wait contains a failed read and the look at the socket's mode, 500 to 525 cycles, and then the timeout, two
 `epoll_ctl` calls, one `epoll_wait` and the scheduler's own work. In the server up to 64 waits share an `epoll_wait`.
 
 ## The standard library before and after, under PoolTasks
