@@ -1,0 +1,1087 @@
+/// Cooperative green-thread runtime behind `std.tasks.GreenTasks` (Linux x86-64).
+///
+/// Tasks run on guarded fixed stacks on one carrier OS thread and switch only at waits:
+/// first entry uses `getcontext` + `setcontext` (resolved via `dlsym` so musl/non-Linux links
+/// carry no undefined references) entering the bare hidden `blood_rt_pool_hook` (`POOL_HOOK_GREEN`),
+/// and every subsequent switch uses `_setjmp` / `_longjmp`.
+namespace std.rt;
+
+/// 512-byte stack buffer for Linux `/proc` reads (`open`/`read`/`close` via [[GreenSys]]).
+@repr(C)
+priv struct GreenReadBuf {
+    bytes: [u8; 512],
+}
+
+/// Linux-only libc/syscall bindings needed exclusively by the green-thread runtime (kept out of
+/// [[RtSys]] so non-green targets and programs carry no extra symbols).
+@target(os: "linux")
+priv shareable extern service GreenSys {
+    fn setjmp(buf: u64) -> i32 = "_setjmp";
+    fn longjmp(buf: u64, val: i32) = "_longjmp";
+    @indirect fn call_getcontext(fp: u64, ucp: u64) -> i32;
+    @indirect fn call_setcontext(fp: u64, ucp: u64) -> i32;
+    fn open_ro(path: str, flags: i32, ...mode: u32) -> i32 = "open";
+    fn read_buf(fd: i32, mut buf: GreenReadBuf, len: u64) -> i64 = "read";
+    fn close_fd(fd: i32) -> i32 = "close";
+    fn syscall2(nr: i64, ...a0: i64, a1: i64) -> i64 = "syscall";
+}
+
+/// Fixed per-task stack span (256 KiB total: 16 KiB low guard + 240 KiB usable body).
+pub const GREEN_STACK_BYTES: u64 = 262144u64;
+/// Low-end guard size per stack (16 KiB; Blood probes frames every 4 KiB).
+pub const GREEN_GUARD_BYTES: u64 = 16384u64;
+/// Number of stacks carved from one contiguous `mmap` slab (`64 * 256 KiB = 16 MiB`).
+pub const GREEN_SLAB_STACKS: u64 = 64u64;
+/// Total virtual span of one stack slab (`16 MiB`).
+pub const GREEN_SLAB_BYTES: u64 = GREEN_SLAB_STACKS * GREEN_STACK_BYTES;
+/// Free stacks retained hot per carrier before releasing bodies with `MADV_DONTNEED`.
+priv const GREEN_FREE_KEEP_MAX: u64 = 64u64;
+/// Fallback `vm.max_map_count` when `/proc/sys/vm/max_map_count` is unreadable.
+priv const GREEN_DEFAULT_MAX_MAP_COUNT: u64 = 65530u64;
+/// Linux `MADV_GUARD_INSTALL` (since Linux 6.13): guard pages with zero extra VMAs.
+priv const GREEN_MADV_GUARD_INSTALL: i32 = 102i32;
+/// VMA budget charge per slab with `MADV_GUARD_INSTALL` vs. `mprotect(PROT_NONE)`.
+priv const GREEN_SLAB_COST_GUARD_MADV: u64 = 1u64;
+priv const GREEN_SLAB_COST_MPROTECT: u64 = 128u64;
+
+/// Linux `O_RDONLY | O_CLOEXEC` and x86-64 `SYS_membarrier` constants.
+priv const GREEN_O_RDONLY_CLOEXEC: i32 = 524288i32;
+priv const GREEN_SYS_MEMBARRIER_X64: i64 = 324i64;
+priv const GREEN_MEMBARRIER_CMD_QUERY: i64 = 0i64;
+priv const GREEN_MEMBARRIER_CMD_GLOBAL: i64 = 1i64;
+priv const GREEN_PROC_EINTR_MAX: u64 = 16u64;
+priv const GREEN_PROC_STATUS_MAX_BYTES: u64 = 65536u64;
+
+/// Pool-page green line (`POOL_HOOK_OFF + 1024 = 48128`, within `POOL_PAGE_BYTES = 49152`).
+/// Untouched by pool startup; holds process-wide green publication words (line 0), stack-slab
+/// probes & VMA mapping budget (line 1), and test-only fault-injection knobs (line 2).
+pub const GREEN_LINE_OFF: u64 = POOL_HOOK_OFF + 1024u64;
+priv const GREEN_GUARD_MODE_OFF: u64 = GREEN_LINE_OFF + 64u64;
+priv const GREEN_MAP_LIMIT_OFF: u64 = GREEN_LINE_OFF + 72u64;
+priv const GREEN_MAP_USED_OFF: u64 = GREEN_LINE_OFF + 80u64;
+priv const GREEN_MEMBARRIER_OFF: u64 = GREEN_LINE_OFF + 88u64;
+priv const GREEN_FAULT_GUARD_OFF: u64 = GREEN_LINE_OFF + 128u64;
+priv const GREEN_FAULT_GETCTX_OFF: u64 = GREEN_LINE_OFF + 136u64;
+priv const GREEN_FAULT_SETCTX_OFF: u64 = GREEN_LINE_OFF + 144u64;
+priv const GREEN_FAULT_MAP_LIMIT_OFF: u64 = GREEN_LINE_OFF + 152u64;
+priv const GREEN_FAULT_NO_GUARD_MADV_OFF: u64 = GREEN_LINE_OFF + 160u64;
+
+/// Scratch `ucontext_t` storage used in place on first task dispatch (1024 bytes).
+priv const GREEN_UCONTEXT_BYTES: u64 = 1024u64;
+
+/// Linux x86-64 `ucontext_t` (`uc_mcontext.gregs`, starting at byte 40) register byte offsets.
+priv const UC_REG_R8: u64 = 40u64;
+priv const UC_REG_RDI: u64 = 104u64;
+priv const UC_REG_RSI: u64 = 112u64;
+priv const UC_REG_RBP: u64 = 120u64;
+priv const UC_REG_RDX: u64 = 136u64;
+priv const UC_REG_RCX: u64 = 152u64;
+priv const UC_REG_RSP: u64 = 160u64;
+priv const UC_REG_RIP: u64 = 168u64;
+
+/// Green hook operations dispatched through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, req)`.
+priv const GREEN_OP_YIELD: u64 = 1u64;
+
+/// Task lifecycle states.
+priv const GREEN_TASK_NEW: u64 = 0u64;
+priv const GREEN_TASK_RUNNING: u64 = 1u64;
+priv const GREEN_TASK_READY: u64 = 2u64;
+priv const GREEN_TASK_DONE: u64 = 3u64;
+
+/// Out-of-band stack slab metadata (`GreenSlab`: 32-byte header + 64 16-byte `GreenStackSlot`s).
+/// Storing free-list links out of band lets `MADV_DONTNEED` zero stack bodies without clobbering links.
+priv const GSLAB_BASE: u64 = 0u64;
+priv const GSLAB_COST: u64 = 8u64;
+priv const GSLAB_NEXT: u64 = 16u64;
+priv const GSLAB_HDR_BYTES: u64 = 32u64;
+priv const GSSLOT_BASE: u64 = 0u64;
+priv const GSSLOT_NEXT: u64 = 8u64;
+priv const GSSLOT_BYTES: u64 = 16u64;
+priv const GSLAB_META_BYTES: u64 = GSLAB_HDR_BYTES + GREEN_SLAB_STACKS * GSSLOT_BYTES;
+
+/// Per-context saved runtime state (`GreenState`, 22 words = 176 bytes, 16-byte aligned).
+/// Every context (root, scheduler loop, and each green task) owns one record swapped on switch.
+priv const GSTATE_ARENA_BASE: u64 = 0u64;
+priv const GSTATE_ARENA_WM: u64 = 8u64;
+priv const GSTATE_ARENA_DROPS: u64 = 16u64;
+priv const GSTATE_ACTIVE_SCOPE: u64 = 24u64;
+priv const GSTATE_HEAP_ALLOCS: u64 = 32u64;
+priv const GSTATE_HEAP_BYTES: u64 = 40u64;
+priv const GSTATE_BUFFER_COPIES: u64 = 48u64;
+priv const GSTATE_HEAP_DEADLINE: u64 = 56u64;
+priv const GSTATE_COPY_DEADLINE: u64 = 64u64;
+priv const GSTATE_CANCEL_CELL: u64 = 72u64;
+priv const GSTATE_CANCEL_HUB: u64 = 80u64;
+priv const GSTATE_CANCEL_WAIT: u64 = 88u64;
+priv const GSTATE_PENDING_BOX: u64 = 96u64;
+priv const GSTATE_PENDING_DROP: u64 = 104u64;
+priv const GSTATE_NATIVE_JOIN_LIVE: u64 = 112u64;
+priv const GSTATE_NATIVE_JOIN_CELL: u64 = 120u64;
+priv const GSTATE_MASK_DEPTH: u64 = 128u64;
+priv const GSTATE_CONT_STATE: u64 = 136u64;
+priv const GSTATE_JOB_ID: u64 = 144u64;
+priv const GSTATE_PROF_FLUSHED_ALLOCS: u64 = 152u64;
+priv const GSTATE_PROF_FLUSHED_BYTES: u64 = 160u64;
+priv const GSTATE_PROF_FLUSHED_COPIES: u64 = 168u64;
+priv const GREEN_STATE_BYTES: u64 = 176u64;
+
+/// `GreenTask` byte layout (16-byte aligned; `jmp_buf` sits at offset 0).
+priv const GTASK_JMP: u64 = 0u64;
+priv const GTASK_SCHED: u64 = 256u64;
+priv const GTASK_STACK_SLOT: u64 = 264u64;
+priv const GTASK_STACK_BASE: u64 = 272u64;
+priv const GTASK_STACK_TOP: u64 = 280u64;
+priv const GTASK_CODE: u64 = 288u64;
+priv const GTASK_ENV: u64 = 296u64;
+priv const GTASK_ENV_OWNED: u64 = 304u64;
+priv const GTASK_STATE: u64 = 312u64;
+priv const GTASK_NEXT: u64 = 320u64;
+priv const GTASK_ARENA_FREE: u64 = 328u64;
+priv const GTASK_SAVED: u64 = 336u64;
+priv const GTASK_BYTES: u64 = 336u64 + GREEN_STATE_BYTES;
+
+/// `GreenSched` byte layout (16-byte aligned; scheduler `jmp_buf` sits at offset 0).
+priv const GSCHED_JMP: u64 = 0u64;
+priv const GSCHED_PAGE: u64 = 256u64;
+priv const GSCHED_GETCTX: u64 = 264u64;
+priv const GSCHED_SETCTX: u64 = 272u64;
+priv const GSCHED_POOL_HOOK: u64 = 280u64;
+priv const GSCHED_ENTRY_CODE: u64 = 288u64;
+priv const GSCHED_HOOK_CODE: u64 = 296u64;
+/// Dispatch slot (`{ hook_fp, rt_ptr }`) passed to `det_sched_dispatch`.
+priv const GSCHED_SLOT_FP: u64 = 304u64;
+priv const GSCHED_SLOT_RT: u64 = 312u64;
+priv const GSCHED_READY_HEAD: u64 = 320u64;
+priv const GSCHED_READY_TAIL: u64 = 328u64;
+priv const GSCHED_SLABS_HEAD: u64 = 336u64;
+priv const GSCHED_SLAB_COUNT: u64 = 344u64;
+priv const GSCHED_FREE_STACKS: u64 = 352u64;
+priv const GSCHED_FREE_COUNT: u64 = 360u64;
+priv const GSCHED_STEPS: u64 = 368u64;
+/// Non-zero while `green_sched_run_all` is active on this scheduler (prevents re-entry from its own tasks).
+priv const GSCHED_RUNNING: u64 = 376u64;
+priv const GSCHED_ROOT_STATE: u64 = 384u64;
+priv const GSCHED_SCHED_STATE: u64 = 384u64 + GREEN_STATE_BYTES;
+priv const GSCHED_UCONTEXT: u64 = 384u64 + GREEN_STATE_BYTES + GREEN_STATE_BYTES;
+priv const GSCHED_BYTES: u64 = GSCHED_UCONTEXT + GREEN_UCONTEXT_BYTES;
+
+/// Byte `i` of `"x86_Thread_features:"` (length 20), used by [[green_shstk_scan_step]].
+priv fn green_shstk_prefix_byte(i: u64) -> u8 {
+    match i {
+        0u64 => 'x', 1u64 => '8', 2u64 => '6', 3u64 => '_',
+        4u64 => 'T', 5u64 => 'h', 6u64 => 'r', 7u64 => 'e',
+        8u64 => 'a', 9u64 => 'd', 10u64 => '_', 11u64 => 'f',
+        12u64 => 'e', 13u64 => 'a', 14u64 => 't', 15u64 => 'u',
+        16u64 => 'r', 17u64 => 'e', 18u64 => 's', 19u64 => ':',
+        _ => 0u8,
+    }
+}
+
+/// Byte `i` of `"shstk"` (length 5), used by [[green_shstk_scan_step]].
+priv fn green_shstk_tok_byte(i: u64) -> u8 {
+    match i {
+        0u64 => 's', 1u64 => 'h', 2u64 => 's', 3u64 => 't', 4u64 => 'k',
+        _ => 0u8,
+    }
+}
+
+/// Streaming byte-by-byte scanner for `/proc/thread-self/status` that detects token `"shstk"` on
+/// the exact `"x86_Thread_features:"` line (ignoring `"x86_Thread_features_locked:"` and prefix
+/// lookalikes) across arbitrary read chunk boundaries.
+/// State encoding: `(line_st, tok_st, found)` where `line_st` is `0..20` prefix match, `20` value
+/// scan, `255` skip line; `tok_st` is `0..5` token match, `9` skip token.
+@overflow(trap)
+priv fn green_shstk_scan_step(line_st: u64, tok_st: u64, found: bool, b: u8) -> (u64, u64, bool) {
+    if found { return (line_st, tok_st, true) }
+    if line_st == 20u64 {
+        let is_ws: bool = b == ' ' || b == '\t' || b == '\r';
+        if b == '\n' {
+            return (0u64, 0u64, tok_st == 5u64)
+        }
+        if is_ws {
+            return (20u64, 0u64, tok_st == 5u64)
+        }
+        if tok_st < 5u64 && b == green_shstk_tok_byte(tok_st) {
+            return (20u64, tok_st + 1u64, false)
+        }
+        return (20u64, 9u64, false)
+    }
+    if b == '\n' { return (0u64, 0u64, false) }
+    if line_st < 20u64 && b == green_shstk_prefix_byte(line_st) {
+        return (line_st + 1u64, 0u64, false)
+    }
+    (255u64, 0u64, false)
+}
+
+/// Finalizes [[green_shstk_scan_step]] at EOF (handles a status file missing a trailing newline).
+priv fn green_shstk_scan_finish(line_st: u64, tok_st: u64, found: bool) -> bool {
+    found || (line_st == 20u64 && tok_st == 5u64)
+}
+
+/// Decides whether a `/proc/thread-self/status` scan proved shadow stack is off. Fails closed
+/// (`false`) on I/O error, empty file, incomplete read (`!eof`, e.g. file longer than the 64 KiB
+/// scan cap), or when `shstk` was seen on `x86_Thread_features:`.
+priv fn green_shstk_scan_ok(line_st: u64, tok_st: u64, found: bool, eof: bool, io_ok: bool, total: u64) -> bool {
+    if !io_ok || total == 0u64 || !eof { return false }
+    !green_shstk_scan_finish(line_st, tok_st, found)
+}
+
+/// Checks whether the current thread has x86-64 shadow stack disabled by reading
+/// `/proc/thread-self/status` up to `max_bytes`. Fails closed (`false`) if the file cannot be
+/// opened or read to EOF within `max_bytes`, or if `x86_Thread_features:` lists `shstk`.
+@overflow(trap)
+priv fn green_thread_shstk_ok_capped(max_bytes: u64) -> bool {
+    if !std.os.linux() || max_bytes == 0u64 { return false }
+    let fd: i32 = provide { GreenSys } {
+        GreenSys.open_ro("/proc/thread-self/status", GREEN_O_RDONLY_CLOEXEC, 0u32)
+    };
+    if fd < 0i32 { return false }
+    let buf = GreenReadBuf { bytes: [0u8; 512] };
+    let line_st: u64 = 0u64;
+    let tok_st: u64 = 0u64;
+    let found: bool = false;
+    let total: u64 = 0u64;
+    let eintr: u64 = 0u64;
+    let io_ok: bool = true;
+    let eof: bool = false;
+    while total < max_bytes {
+        let rem: u64 = max_bytes - total;
+        let want: u64 = if rem < 512u64 { rem } else { 512u64 };
+        let n: i64 = provide { GreenSys } { GreenSys.read_buf(fd, mut buf, want) };
+        if n > want.to_i64() {
+            io_ok = false;
+            break
+        } else if n > 0i64 {
+            let got: u64 = n.to_u64();
+            let i: u64 = 0u64;
+            while i < got {
+                let (nl, nt, nf) = green_shstk_scan_step(line_st, tok_st, found, buf.bytes[i]);
+                line_st = nl;
+                tok_st = nt;
+                found = nf;
+                if found { break }
+                i = i + 1u64
+            }
+            if found { break }
+            total = total + got;
+            eintr = 0u64
+        } else if n == 0i64 {
+            eof = true;
+            break
+        } else if rt_posix_errno(0i32) == std.os.EINTR && eintr < GREEN_PROC_EINTR_MAX {
+            eintr = eintr + 1u64
+        } else {
+            io_ok = false;
+            break
+        }
+    }
+    let _ = provide { GreenSys } { GreenSys.close_fd(fd) };
+    green_shstk_scan_ok(line_st, tok_st, found, eof, io_ok, total)
+}
+
+/// Checks whether the current thread has x86-64 shadow stack disabled by reading
+/// `/proc/thread-self/status` up to [[GREEN_PROC_STATUS_MAX_BYTES]]. Called per carrier because
+/// shadow stack is per thread.
+priv fn green_thread_shstk_ok() -> bool {
+    green_thread_shstk_ok_capped(GREEN_PROC_STATUS_MAX_BYTES)
+}
+
+/// Parses an unsigned decimal integer from the first token of `buf[0..len]`, returning `0` on
+/// empty, invalid, or overflowing input.
+@overflow(trap)
+priv fn green_parse_u64_bytes(buf: GreenReadBuf, len: u64) -> u64 {
+    let i: u64 = 0u64;
+    while i < len && (buf.bytes[i] == ' ' || buf.bytes[i] == '\t' || buf.bytes[i] == '\n' || buf.bytes[i] == '\r') {
+        i = i + 1u64
+    }
+    let val: u64 = 0u64;
+    let digits: u64 = 0u64;
+    while i < len {
+        let b: u8 = buf.bytes[i];
+        if b == '\n' || b == '\r' || b == ' ' || b == '\t' { break }
+        if b < '0' || b > '9' { return 0u64 }
+        let d: u64 = (b - '0').to_u64();
+        if val > (std.u64.MAX - d) / 10u64 { return 0u64 }
+        val = val * 10u64 + d;
+        digits = digits + 1u64;
+        i = i + 1u64
+    }
+    if digits == 0u64 { 0u64 } else { val }
+}
+
+/// Reads `/proc/sys/vm/max_map_count` once and caches half of it on `page + GREEN_MAP_LIMIT_OFF`,
+/// falling back to `GREEN_DEFAULT_MAX_MAP_COUNT / 2` (32765) if unreadable or invalid.
+@overflow(trap)
+priv fn green_map_limit(page: u64) -> u64 {
+    let fault_lim: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, std.sync.Ordering.Acquire);
+    if fault_lim != 0u64 { return fault_lim - 1u64 }
+    let cached: u64 = std.rt.atomic_load_at<u64>(page + GREEN_MAP_LIMIT_OFF, std.sync.Ordering.Acquire);
+    if cached != 0u64 { return cached }
+    let raw: u64 = if std.os.linux() {
+        let fd: i32 = provide { GreenSys } {
+            GreenSys.open_ro("/proc/sys/vm/max_map_count", GREEN_O_RDONLY_CLOEXEC, 0u32)
+        };
+        if fd < 0i32 {
+            0u64
+        } else {
+            let buf = GreenReadBuf { bytes: [0u8; 512] };
+            let n: i64 = provide { GreenSys } { GreenSys.read_buf(fd, mut buf, 64u64) };
+            let _ = provide { GreenSys } { GreenSys.close_fd(fd) };
+            if n > 0i64 && n <= 64i64 { green_parse_u64_bytes(buf, n.to_u64()) } else { 0u64 }
+        }
+    } else {
+        0u64
+    };
+    let eff: u64 = if raw >= 2u64 { raw / 2u64 } else { GREEN_DEFAULT_MAX_MAP_COUNT / 2u64 };
+    std.rt.atomic_store_at<u64>(page + GREEN_MAP_LIMIT_OFF, eff, std.sync.Ordering.Release);
+    eff
+}
+
+/// Probes `MADV_GUARD_INSTALL` once via `madvise(0, 0, 102) == 0` and caches the result on `page`.
+@overflow(trap)
+priv fn green_guard_uses_madv(page: u64) -> bool {
+    if std.rt.atomic_load_at<u64>(page + GREEN_FAULT_NO_GUARD_MADV_OFF, std.sync.Ordering.Acquire) != 0u64 {
+        return false
+    }
+    let mode: u64 = std.rt.atomic_load_at<u64>(page + GREEN_GUARD_MODE_OFF, std.sync.Ordering.Acquire);
+    if mode != 0u64 { return mode == 1u64 }
+    let ok: bool = if std.os.linux() {
+        provide { RtSys } { RtSys.madvise(0u64, 0u64, GREEN_MADV_GUARD_INSTALL) == 0i32 }
+    } else {
+        false
+    };
+    std.rt.atomic_store_at<u64>(page + GREEN_GUARD_MODE_OFF, if ok { 1u64 } else { 2u64 }, std.sync.Ordering.Release);
+    ok
+}
+
+/// Probes `membarrier(MEMBARRIER_CMD_QUERY, 0)` once on Linux x86-64 and caches whether
+/// `MEMBARRIER_CMD_GLOBAL` is supported.
+@overflow(trap)
+priv fn green_membarrier_ok(page: u64) -> bool {
+    let st: u64 = std.rt.atomic_load_at<u64>(page + GREEN_MEMBARRIER_OFF, std.sync.Ordering.Acquire);
+    if st != 0u64 { return st == 1u64 }
+    let ok: bool = if std.os.linux() && std.os.host_arch_raw() == .Some(.X86_64) {
+        let mask: i64 = provide { GreenSys } {
+            GreenSys.syscall2(GREEN_SYS_MEMBARRIER_X64, GREEN_MEMBARRIER_CMD_QUERY, 0i64)
+        };
+        mask > 0i64 && (mask & GREEN_MEMBARRIER_CMD_GLOBAL) != 0i64
+    } else {
+        false
+    };
+    std.rt.atomic_store_at<u64>(page + GREEN_MEMBARRIER_OFF, if ok { 1u64 } else { 2u64 }, std.sync.Ordering.Release);
+    ok
+}
+
+/// Whether lockdep is completely off (neither active nor lazily armed from `BLOOD_RT_LOCKDEP`).
+priv fn green_lockdep_off() -> bool {
+    if lockdep_active() || lockdep_active_tls() { return false }
+    let st: u32 = std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) & LD_TAG_MASK;
+    st != LD_STATE_READY && st != LD_STATE_PENDING_ON && st != LD_STATE_PENDING_STRICT && st != LD_STATE_BUSY
+}
+
+/// Atomically reserves `cost` mappings against the process-wide VMA mapping budget on `page`.
+@overflow(trap)
+priv fn green_budget_reserve(page: u64, cost: u64) -> bool {
+    let lim: u64 = green_map_limit(page);
+    let slot: u64 = page + GREEN_MAP_USED_OFF;
+    while true {
+        let cur: u64 = std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.Acquire);
+        if cost > lim || cur > lim - cost { return false }
+        let (_, ok) = std.rt.atomic_cas_at<u64>(
+            slot, cur, cur + cost, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        );
+        if ok { return true }
+    }
+    false
+}
+
+/// Releases `cost` mappings back to the process-wide VMA mapping budget on `page`.
+priv fn green_budget_release(page: u64, cost: u64) {
+    let _ = std.rt.atomic_fetch_sub_at<u64>(page + GREEN_MAP_USED_OFF, cost, std.sync.Ordering.AcqRel)
+}
+
+/// Initializes a fresh `GreenState` record: all fields zero except heap and copy deadlines, which
+/// start at `std.u64.MAX` (matching `@__blood_heap_deadline` / `@__blood_copy_deadline` initializers;
+/// zero would trap on the first allocation or copy).
+@overflow(wrap)
+priv fn green_state_init_fresh(dst: u64) {
+    let off: u64 = 0u64;
+    while off < GREEN_STATE_BYTES {
+        rt_store_u64(dst, off, 0u64);
+        off = off + 8u64
+    }
+    rt_store_u64(dst, GSTATE_HEAP_DEADLINE, std.u64.MAX);
+    rt_store_u64(dst, GSTATE_COPY_DEADLINE, std.u64.MAX)
+}
+
+/// Saves the thread's per-task `rt_state` cells and `RtTls` words into `from`, then loads `to`.
+priv fn green_swap_state(from: u64, to: u64) {
+    if from == to { return () }
+    let tls: u64 = rt_tls_addr<RtTls>();
+
+    // Save current `rt_state` cells into `from`.
+    rt_store_u64(from, GSTATE_ARENA_BASE, rt_state_get(STATE_ARENA_BASE));
+    rt_store_u64(from, GSTATE_ARENA_WM, rt_state_get(STATE_ARENA_WM));
+    rt_store_u64(from, GSTATE_ARENA_DROPS, rt_state_get(STATE_ARENA_DROPS));
+    rt_store_u64(from, GSTATE_ACTIVE_SCOPE, rt_state_get(STATE_ACTIVE_SCOPE));
+    rt_store_u64(from, GSTATE_HEAP_ALLOCS, rt_state_get(STATE_HEAP_ALLOCS));
+    rt_store_u64(from, GSTATE_HEAP_BYTES, rt_state_get(STATE_HEAP_BYTES));
+    rt_store_u64(from, GSTATE_BUFFER_COPIES, rt_state_get(STATE_BUFFER_COPIES));
+    rt_store_u64(from, GSTATE_HEAP_DEADLINE, rt_state_get(STATE_HEAP_DEADLINE));
+    rt_store_u64(from, GSTATE_COPY_DEADLINE, rt_state_get(STATE_COPY_DEADLINE));
+
+    // Save current per-task `RtTls` words into `from`.
+    rt_store_u64(from, GSTATE_CANCEL_CELL, rt_load_u64(tls, TLS_CANCEL_CELL));
+    rt_store_u64(from, GSTATE_CANCEL_HUB, rt_load_u64(tls, TLS_CANCEL_HUB));
+    rt_store_u64(from, GSTATE_CANCEL_WAIT, rt_load_u64(tls, TLS_CANCEL_WAIT));
+    rt_store_u64(from, GSTATE_PENDING_BOX, rt_load_u64(tls, TLS_PENDING_BOX));
+    rt_store_u64(from, GSTATE_PENDING_DROP, rt_load_u64(tls, TLS_PENDING_DROP));
+    rt_store_u64(from, GSTATE_NATIVE_JOIN_LIVE, rt_load_u64(tls, TLS_NATIVE_JOIN_LIVE));
+    rt_store_u64(from, GSTATE_NATIVE_JOIN_CELL, rt_load_u64(tls, TLS_NATIVE_JOIN_CELL));
+    rt_store_u64(from, GSTATE_MASK_DEPTH, rt_load_u64(tls, TLS_MASK_DEPTH));
+    rt_store_u64(from, GSTATE_CONT_STATE, rt_load_u64(tls, TLS_CONT_STATE));
+    rt_store_u64(from, GSTATE_JOB_ID, rt_load_u64(tls, TLS_JOB_ID));
+    rt_store_u64(from, GSTATE_PROF_FLUSHED_ALLOCS, rt_load_u64(tls, TLS_PROF_FLUSHED_ALLOCS));
+    rt_store_u64(from, GSTATE_PROF_FLUSHED_BYTES, rt_load_u64(tls, TLS_PROF_FLUSHED_BYTES));
+    rt_store_u64(from, GSTATE_PROF_FLUSHED_COPIES, rt_load_u64(tls, TLS_PROF_FLUSHED_COPIES));
+
+    // Load `to`'s `rt_state` cells.
+    rt_state_set(STATE_ARENA_BASE, rt_load_u64(to, GSTATE_ARENA_BASE));
+    rt_state_set(STATE_ARENA_WM, rt_load_u64(to, GSTATE_ARENA_WM));
+    rt_state_set(STATE_ARENA_DROPS, rt_load_u64(to, GSTATE_ARENA_DROPS));
+    rt_state_set(STATE_ACTIVE_SCOPE, rt_load_u64(to, GSTATE_ACTIVE_SCOPE));
+    rt_state_set(STATE_HEAP_ALLOCS, rt_load_u64(to, GSTATE_HEAP_ALLOCS));
+    rt_state_set(STATE_HEAP_BYTES, rt_load_u64(to, GSTATE_HEAP_BYTES));
+    rt_state_set(STATE_BUFFER_COPIES, rt_load_u64(to, GSTATE_BUFFER_COPIES));
+    rt_state_set(STATE_HEAP_DEADLINE, rt_load_u64(to, GSTATE_HEAP_DEADLINE));
+    rt_state_set(STATE_COPY_DEADLINE, rt_load_u64(to, GSTATE_COPY_DEADLINE));
+
+    // Load `to`'s per-task `RtTls` words.
+    rt_store_u64(tls, TLS_CANCEL_CELL, rt_load_u64(to, GSTATE_CANCEL_CELL));
+    rt_store_u64(tls, TLS_CANCEL_HUB, rt_load_u64(to, GSTATE_CANCEL_HUB));
+    rt_store_u64(tls, TLS_CANCEL_WAIT, rt_load_u64(to, GSTATE_CANCEL_WAIT));
+    rt_store_u64(tls, TLS_PENDING_BOX, rt_load_u64(to, GSTATE_PENDING_BOX));
+    rt_store_u64(tls, TLS_PENDING_DROP, rt_load_u64(to, GSTATE_PENDING_DROP));
+    rt_store_u64(tls, TLS_NATIVE_JOIN_LIVE, rt_load_u64(to, GSTATE_NATIVE_JOIN_LIVE));
+    rt_store_u64(tls, TLS_NATIVE_JOIN_CELL, rt_load_u64(to, GSTATE_NATIVE_JOIN_CELL));
+    rt_store_u64(tls, TLS_MASK_DEPTH, rt_load_u64(to, GSTATE_MASK_DEPTH));
+    rt_store_u64(tls, TLS_CONT_STATE, rt_load_u64(to, GSTATE_CONT_STATE));
+    rt_store_u64(tls, TLS_JOB_ID, rt_load_u64(to, GSTATE_JOB_ID));
+    rt_store_u64(tls, TLS_PROF_FLUSHED_ALLOCS, rt_load_u64(to, GSTATE_PROF_FLUSHED_ALLOCS));
+    rt_store_u64(tls, TLS_PROF_FLUSHED_BYTES, rt_load_u64(to, GSTATE_PROF_FLUSHED_BYTES));
+    rt_store_u64(tls, TLS_PROF_FLUSHED_COPIES, rt_load_u64(to, GSTATE_PROF_FLUSHED_COPIES))
+}
+
+/// Resolves `(getcontext, setcontext)` via `dlsym(RTLD_DEFAULT, ...)` on Linux x86-64.
+@overflow(trap)
+priv fn green_resolve_context_fns() -> (u64, u64) {
+    if !std.os.linux() { return (0u64, 0u64) }
+    if std.os.host_arch_raw() != .Some(.X86_64) { return (0u64, 0u64) }
+    provide { RtSys } {
+        let g: u64 = RtSys.dlsym(LINUX_RTLD_DEFAULT, "getcontext");
+        let s: u64 = RtSys.dlsym(LINUX_RTLD_DEFAULT, "setcontext");
+        (g, s)
+    }
+}
+
+/// Whether this host and carrier thread satisfy every precondition for green-thread switching:
+/// Linux x86-64, native (not VM), 512-byte TLS block, program build (`STATE_ARGV != 0`),
+/// zero export depth, lockdep off, deterministic scheduler off, `getcontext`/`setcontext` resolved,
+/// `membarrier(MEMBARRIER_CMD_GLOBAL)` supported, and per-thread shadow stack off.
+@overflow(trap)
+pub fn green_platform_ok() -> bool {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return false }
+    if std.os.host_arch_raw() != .Some(.X86_64) { return false }
+    if !rt_tls_has_ext512() { return false }
+    if rt_state_get(STATE_ARGV) == 0u64 { return false }
+    if tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64 { return false }
+    if det_sched_slot() != 0u64 { return false }
+    let _ = rt_sanitize_flags();
+    if !green_lockdep_off() { return false }
+    let (g, s) = green_resolve_context_fns();
+    if g == 0u64 || s == 0u64 { return false }
+    if !green_thread_shstk_ok() { return false }
+    let page: u64 = pool_page();
+    if page == 0u64 { return false }
+    green_membarrier_ok(page)
+}
+
+/// Maps one 16 MiB slab of 64 stacks, installs 16 KiB low guards on every stack (via
+/// `MADV_GUARD_INSTALL` when supported, else `mprotect(PROT_NONE)`), and pushes all 64 slots onto
+/// `sched`'s free list. Unmaps and refunds the VMA budget on any failure: no stack is ever used
+/// unguarded.
+@overflow(trap)
+priv fn green_slab_alloc(sched: u64) -> bool {
+    if !std.os.linux() { return false }
+    let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+    let use_madv: bool = green_guard_uses_madv(page);
+    let cost: u64 = if use_madv { GREEN_SLAB_COST_GUARD_MADV } else { GREEN_SLAB_COST_MPROTECT };
+    if !green_budget_reserve(page, cost) { return false }
+    let base: u64 = provide { RtSys } {
+        RtSys.mmap(0u64, GREEN_SLAB_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0u64)
+    };
+    if base == 0u64 || base == MAP_FAILED {
+        green_budget_release(page, cost);
+        return false
+    }
+    let i: u64 = 0u64;
+    while i < GREEN_SLAB_STACKS {
+        let guard_addr: u64 = base + i * GREEN_STACK_BYTES;
+        let injected: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_GUARD_OFF, 0u64, std.sync.Ordering.AcqRel);
+        let rc: i32 = if injected != 0u64 {
+            -1i32
+        } else if use_madv {
+            provide { RtSys } { RtSys.madvise(guard_addr, GREEN_GUARD_BYTES, GREEN_MADV_GUARD_INSTALL) }
+        } else {
+            provide { RtSys } { RtSys.mprotect(guard_addr, GREEN_GUARD_BYTES, PROT_NONE) }
+        };
+        if rc != 0i32 {
+            let _ = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) };
+            green_budget_release(page, cost);
+            return false
+        }
+        i = i + 1u64
+    }
+    let meta: u64 = rt_alloc(GSLAB_META_BYTES);
+    if meta == 0u64 {
+        let _ = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) };
+        green_budget_release(page, cost);
+        return false
+    }
+    rt_store_u64(meta, GSLAB_BASE, base);
+    rt_store_u64(meta, GSLAB_COST, cost);
+    rt_store_u64(meta, GSLAB_NEXT, rt_load_u64(sched, GSCHED_SLABS_HEAD));
+    rt_store_u64(sched, GSCHED_SLABS_HEAD, meta);
+    rt_store_u64(sched, GSCHED_SLAB_COUNT, rt_load_u64(sched, GSCHED_SLAB_COUNT) + 1u64);
+
+    // Link all 64 out-of-band stack slots onto the carrier's free list.
+    let head: u64 = rt_load_u64(sched, GSCHED_FREE_STACKS);
+    let j: u64 = GREEN_SLAB_STACKS;
+    while j > 0u64 {
+        j = j - 1u64;
+        let slot: u64 = meta + GSLAB_HDR_BYTES + j * GSSLOT_BYTES;
+        rt_store_u64(slot, GSSLOT_BASE, base + j * GREEN_STACK_BYTES);
+        rt_store_u64(slot, GSSLOT_NEXT, head);
+        head = slot
+    }
+    rt_store_u64(sched, GSCHED_FREE_STACKS, head);
+    rt_store_u64(sched, GSCHED_FREE_COUNT, rt_load_u64(sched, GSCHED_FREE_COUNT) + GREEN_SLAB_STACKS);
+    true
+}
+
+/// Pops one guarded stack slot from `sched`'s free list, mapping a fresh 64-stack slab if empty.
+/// Returns `0` on allocation, guard, or VMA-budget failure.
+@overflow(trap)
+priv fn green_stack_acquire(sched: u64) -> u64 {
+    let head: u64 = rt_load_u64(sched, GSCHED_FREE_STACKS);
+    if head == 0u64 {
+        if !green_slab_alloc(sched) { return 0u64 }
+        head = rt_load_u64(sched, GSCHED_FREE_STACKS);
+        if head == 0u64 { return 0u64 }
+    }
+    rt_store_u64(sched, GSCHED_FREE_STACKS, rt_load_u64(head, GSSLOT_NEXT));
+    rt_store_u64(head, GSSLOT_NEXT, 0u64);
+    rt_store_u64(sched, GSCHED_FREE_COUNT, rt_load_u64(sched, GSCHED_FREE_COUNT) - 1u64);
+    head
+}
+
+/// Returns a task's stack slot to `sched`'s free list (always called on the scheduler stack).
+/// Releases the usable body pages via `MADV_DONTNEED` whenever free stacks exceed 64.
+@overflow(trap)
+priv fn green_stack_release(sched: u64, slot: u64) {
+    if slot == 0u64 { return () }
+    let count: u64 = rt_load_u64(sched, GSCHED_FREE_COUNT) + 1u64;
+    if count > GREEN_FREE_KEEP_MAX && std.os.linux() {
+        let base: u64 = rt_load_u64(slot, GSSLOT_BASE);
+        let _ = provide { RtSys } {
+            RtSys.madvise(base + GREEN_GUARD_BYTES, GREEN_STACK_BYTES - GREEN_GUARD_BYTES, SLAB_MADV_RELEASE)
+        }
+    }
+    rt_store_u64(slot, GSSLOT_NEXT, rt_load_u64(sched, GSCHED_FREE_STACKS));
+    rt_store_u64(sched, GSCHED_FREE_STACKS, slot);
+    rt_store_u64(sched, GSCHED_FREE_COUNT, count)
+}
+
+/// Enqueues `task` onto the tail of `sched`'s FIFO ready queue.
+priv fn green_ready_push(sched: u64, task: u64) {
+    rt_store_u64(task, GTASK_NEXT, 0u64);
+    let tail: u64 = rt_load_u64(sched, GSCHED_READY_TAIL);
+    if tail == 0u64 {
+        rt_store_u64(sched, GSCHED_READY_HEAD, task);
+        rt_store_u64(sched, GSCHED_READY_TAIL, task)
+    } else {
+        rt_store_u64(tail, GTASK_NEXT, task);
+        rt_store_u64(sched, GSCHED_READY_TAIL, task)
+    }
+}
+
+/// Pops the next ready task from `sched`'s FIFO ready queue, or returns `0` if empty.
+priv fn green_ready_pop(sched: u64) -> u64 {
+    let head: u64 = rt_load_u64(sched, GSCHED_READY_HEAD);
+    if head == 0u64 { return 0u64 }
+    let next: u64 = rt_load_u64(head, GTASK_NEXT);
+    rt_store_u64(head, GTASK_NEXT, 0u64);
+    rt_store_u64(sched, GSCHED_READY_HEAD, next);
+    if next == 0u64 {
+        rt_store_u64(sched, GSCHED_READY_TAIL, 0u64)
+    }
+    head
+}
+
+/// First Blood frame on every task's stack, invoked through `blood_rt_pool_hook` (`POOL_HOOK_GREEN`).
+/// Entered with `task`'s saved state already loaded and `TLS_FLAG_GREEN` set. Never returns: finishes
+/// by tearing down task-local arena/profiler state, swapping back to scheduler state, and `_longjmp`.
+@overflow(wrap)
+priv fn green_entry_run() {
+    let task: u64 = tls_get(TLS_GREEN_ARG0);
+    let sched: u64 = rt_load_u64(task, GTASK_SCHED);
+    let code: u64 = rt_load_u64(task, GTASK_CODE);
+    let env: u64 = rt_load_u64(task, GTASK_ENV);
+    let env_owned: u64 = rt_load_u64(task, GTASK_ENV_OWNED);
+    provide { JobSys } { JobSys.run(code, env) };
+    if env_owned != 0u64 && env != 0u64 {
+        rt_store_u64(task, GTASK_ENV, 0u64);
+        rt_store_u64(task, GTASK_ENV_OWNED, 0u64);
+        rt_free(env)
+    }
+    // Release arena overflow and flush profiler deltas (under ROOT_PROF_LOCK) while task state is live.
+    arena_release();
+    rt_prof_flush_thread(false);
+    let arena_base: u64 = rt_state_get(STATE_ARENA_BASE);
+    rt_store_u64(task, GTASK_ARENA_FREE, arena_base);
+    rt_state_set(STATE_ARENA_BASE, 0u64);
+    rt_state_set(STATE_ARENA_WM, 0u64);
+    rt_state_set(STATE_ARENA_DROPS, 0u64);
+    rt_store_u64(task, GTASK_STATE, GREEN_TASK_DONE);
+    // Clear TLS_FLAG_GREEN and swap back to scheduler state before jumping to the scheduler stack.
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
+    tls_set(TLS_GREEN_TASK, 0u64);
+    if std.os.linux() {
+        provide { GreenSys } { GreenSys.longjmp(sched + GSCHED_JMP, 1i32) }
+    }
+    rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+}
+
+/// Entry job code pointer (0-capture closure) passed to `blood_rt_pool_hook`.
+priv fn green_entry_job_code() -> u64 {
+    let (code, _, _) = rt_job_parts_fn(|| -> () { green_entry_run() });
+    code
+}
+
+/// Suspends the current task and switches back to the carrier's scheduler loop.
+/// Kept non-inlined so its `_setjmp` frame stays live on the task's stack while paused.
+@cold
+@overflow(wrap)
+priv fn green_task_switch_to_sched() {
+    let task: u64 = tls_get(TLS_GREEN_TASK);
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    if task == 0u64 || sched == 0u64 || !std.os.linux() { return () }
+    let resumed: i32 = provide { GreenSys } { GreenSys.setjmp(task + GTASK_JMP) };
+    if resumed == 0i32 {
+        // Flush any unflushed profiler deltas while the task's state is still current so an exit
+        // while this task is paused never loses its counts. No-op (one load) when profiling is off.
+        rt_prof_flush_thread(false);
+        rt_store_u64(task, GTASK_STATE, GREEN_TASK_READY);
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+        green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
+        tls_set(TLS_GREEN_TASK, 0u64);
+        provide { GreenSys } { GreenSys.longjmp(sched + GSCHED_JMP, 1i32) }
+    }
+    // Resumed by the scheduler, which already swapped `sched -> task` and set `TLS_FLAG_GREEN`.
+}
+
+/// Shared hook job invoked through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, req)`.
+priv fn green_hook_run() {
+    let op: u64 = tls_get(TLS_GREEN_ARG0);
+    let _req: u64 = tls_get(TLS_GREEN_ARG1);
+    let res: u64 = if op == GREEN_OP_YIELD {
+        green_task_switch_to_sched();
+        1u64
+    } else {
+        0u64
+    };
+    tls_set(TLS_GREEN_ARG0, res)
+}
+
+/// Hook job code pointer (0-capture closure) passed through `det_sched_dispatch`.
+priv fn green_hook_job_code() -> u64 {
+    let (code, _, _) = rt_job_parts_fn(|| -> () { green_hook_run() });
+    code
+}
+
+/// Yields the running green task through the real `det_sched_dispatch` -> `blood_rt_pool_hook` path.
+@overflow(wrap)
+pub fn green_yield() -> u64 {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return 0u64 }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    if sched == 0u64 { return 0u64 }
+    let hook_code: u64 = rt_load_u64(sched, GSCHED_HOOK_CODE);
+    det_sched_dispatch(POOL_HOOK_GREEN, sched + GSCHED_SLOT_FP, hook_code, GREEN_OP_YIELD, 0u64)
+}
+
+/// Switches from the carrier's scheduler stack (with `sched_state` active and `TLS_FLAG_GREEN`
+/// clear) into `task` (entering via `getcontext` + `setcontext` on first run, or `_longjmp` on
+/// subsequent resumes). Returns once `task` yields or finishes, with `sched_state` active again.
+/// Returns `true` on normal return from the task, `false` if `getcontext` or `setcontext` failed.
+@cold
+@overflow(wrap)
+priv fn green_sched_step_task(sched: u64, task: u64) -> bool {
+    if !std.os.linux() { return false }
+    let st: u64 = rt_load_u64(task, GTASK_STATE);
+    if st == GREEN_TASK_DONE { return true }
+    let back: i32 = provide { GreenSys } { GreenSys.setjmp(sched + GSCHED_JMP) };
+    if back != 0i32 {
+        return true
+    }
+    if st == GREEN_TASK_NEW {
+        let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+        let gfp: u64 = rt_load_u64(sched, GSCHED_GETCTX);
+        let sfp: u64 = rt_load_u64(sched, GSCHED_SETCTX);
+        let ucp: u64 = sched + GSCHED_UCONTEXT;
+        let injected_g: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_GETCTX_OFF, 0u64, std.sync.Ordering.AcqRel);
+        let rc: i32 = if injected_g != 0u64 {
+            -1i32
+        } else {
+            provide { GreenSys } { GreenSys.call_getcontext(gfp, ucp) }
+        };
+        if rc != 0i32 { return false }
+        let top: u64 = rt_load_u64(task, GTASK_STACK_TOP);
+        // System V AMD64 ABI requires RSP % 16 == 8 at function entry (as after a CALL).
+        let rsp: u64 = (top & (15u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)) - 8u64;
+        rt_store_u64(rsp, 0u64, 0u64);
+        rt_store_u64(ucp, UC_REG_RIP, rt_load_u64(sched, GSCHED_POOL_HOOK));
+        rt_store_u64(ucp, UC_REG_RDI, POOL_HOOK_GREEN);
+        rt_store_u64(ucp, UC_REG_RSI, page);
+        rt_store_u64(ucp, UC_REG_RDX, rt_load_u64(sched, GSCHED_ENTRY_CODE));
+        rt_store_u64(ucp, UC_REG_RCX, task);
+        rt_store_u64(ucp, UC_REG_R8, 0u64);
+        rt_store_u64(ucp, UC_REG_RBP, 0u64);
+        rt_store_u64(ucp, UC_REG_RSP, rsp);
+        rt_store_u64(task, GTASK_STATE, GREEN_TASK_RUNNING);
+        tls_set(TLS_GREEN_SCHED, sched);
+        tls_set(TLS_GREEN_TASK, task);
+        green_swap_state(sched + GSCHED_SCHED_STATE, task + GTASK_SAVED);
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
+        let injected_s: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_SETCTX_OFF, 0u64, std.sync.Ordering.AcqRel);
+        if injected_s == 0u64 {
+            let _ = provide { GreenSys } { GreenSys.call_setcontext(sfp, ucp) }
+        }
+        // setcontext only returns on error; roll back task state to scheduler state cleanly.
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+        green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
+        tls_set(TLS_GREEN_TASK, 0u64);
+        rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
+        return false
+    }
+    rt_store_u64(task, GTASK_STATE, GREEN_TASK_RUNNING);
+    tls_set(TLS_GREEN_SCHED, sched);
+    tls_set(TLS_GREEN_TASK, task);
+    green_swap_state(sched + GSCHED_SCHED_STATE, task + GTASK_SAVED);
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
+    provide { GreenSys } { GreenSys.longjmp(task + GTASK_JMP, 1i32) };
+    false
+}
+
+/// Allocates and initializes a single-carrier `GreenSched`, or returns `0` if unsupported/OOM.
+/// Installs the calling thread's alternate signal stack via [[ThreadSys.thread_init]] (idempotent)
+/// so green stack overflows produce the standard crash report even on threads not started by Blood's pool.
+@overflow(trap)
+pub fn green_sched_new() -> u64 {
+    if !green_platform_ok() { return 0u64 }
+    provide { ThreadSys } { ThreadSys.thread_init() };
+    let page: u64 = pool_page();
+    let hook_fp: u64 = pool_hook_addr();
+    if page == 0u64 || hook_fp == 0u64 { return 0u64 }
+    let (gfp, sfp) = green_resolve_context_fns();
+    if gfp == 0u64 || sfp == 0u64 { return 0u64 }
+    let sched: u64 = rt_alloc(GSCHED_BYTES);
+    if sched == 0u64 { return 0u64 }
+    rt_store_u64(sched, GSCHED_PAGE, page);
+    rt_store_u64(sched, GSCHED_GETCTX, gfp);
+    rt_store_u64(sched, GSCHED_SETCTX, sfp);
+    rt_store_u64(sched, GSCHED_POOL_HOOK, hook_fp);
+    rt_store_u64(sched, GSCHED_ENTRY_CODE, green_entry_job_code());
+    rt_store_u64(sched, GSCHED_HOOK_CODE, green_hook_job_code());
+    rt_store_u64(sched, GSCHED_SLOT_FP, hook_fp);
+    rt_store_u64(sched, GSCHED_SLOT_RT, page);
+    rt_store_u64(sched, GSCHED_READY_HEAD, 0u64);
+    rt_store_u64(sched, GSCHED_READY_TAIL, 0u64);
+    rt_store_u64(sched, GSCHED_SLABS_HEAD, 0u64);
+    rt_store_u64(sched, GSCHED_SLAB_COUNT, 0u64);
+    rt_store_u64(sched, GSCHED_FREE_STACKS, 0u64);
+    rt_store_u64(sched, GSCHED_FREE_COUNT, 0u64);
+    rt_store_u64(sched, GSCHED_STEPS, 0u64);
+    rt_store_u64(sched, GSCHED_RUNNING, 0u64);
+    green_state_init_fresh(sched + GSCHED_ROOT_STATE);
+    green_state_init_fresh(sched + GSCHED_SCHED_STATE);
+    sched
+}
+
+/// Frees a finished or aborted task record on the scheduler stack (or during `green_sched_destroy`),
+/// releasing its arena block (and any overflow chain if the task was still parked) and returning its
+/// guarded stack slot to `sched`'s free list.
+@overflow(trap)
+priv fn green_task_dispose(sched: u64, task: u64) {
+    let arena_base: u64 = rt_load_u64(task, GTASK_ARENA_FREE);
+    if arena_base != 0u64 {
+        rt_store_u64(task, GTASK_ARENA_FREE, 0u64);
+        arena_block_free(arena_base)
+    } else {
+        let saved_base: u64 = rt_load_u64(task + GTASK_SAVED, GSTATE_ARENA_BASE);
+        if saved_base != 0u64 {
+            rt_store_u64(task + GTASK_SAVED, GSTATE_ARENA_BASE, 0u64);
+            let cur_base: u64 = rt_state_get(STATE_ARENA_BASE);
+            rt_state_set(STATE_ARENA_BASE, saved_base);
+            arena_release();
+            rt_state_set(STATE_ARENA_BASE, cur_base);
+            arena_block_free(saved_base)
+        }
+    }
+    let env_owned: u64 = rt_load_u64(task, GTASK_ENV_OWNED);
+    let env: u64 = rt_load_u64(task, GTASK_ENV);
+    if env_owned != 0u64 && env != 0u64 {
+        rt_store_u64(task, GTASK_ENV, 0u64);
+        rt_store_u64(task, GTASK_ENV_OWNED, 0u64);
+        rt_free(env)
+    }
+    let slot: u64 = rt_load_u64(task, GTASK_STACK_SLOT);
+    if slot != 0u64 {
+        rt_store_u64(task, GTASK_STACK_SLOT, 0u64);
+        rt_store_u64(task, GTASK_STACK_BASE, 0u64);
+        green_stack_release(sched, slot)
+    }
+    rt_free(task)
+}
+
+/// Spawns `job` onto `sched`'s FIFO ready queue on a 256 KiB guarded stack from `sched`'s slab
+/// pool. Only the flat capture packet (`pay` bytes) is copied so loop-reused closure slots stay
+/// distinct; any addresses or references inside the captures are not deep-copied, so the spawning
+/// frame and everything captured must outlive the task. Returns `false` if no guarded stack or
+/// task record can be allocated.
+@overflow(trap)
+pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
+    if sched == 0u64 { return false }
+    let slot: u64 = green_stack_acquire(sched);
+    if slot == 0u64 { return false }
+    let stack_base: u64 = rt_load_u64(slot, GSSLOT_BASE);
+    let task: u64 = rt_alloc(GTASK_BYTES);
+    if task == 0u64 {
+        green_stack_release(sched, slot);
+        return false
+    }
+    let (code, raw_env, pay) = rt_job_parts_fn(job);
+    let env: u64 = if pay > 0u64 {
+        let pkt: u64 = rt_alloc(pay);
+        if pkt == 0u64 {
+            rt_free(task);
+            green_stack_release(sched, slot);
+            return false
+        }
+        rt_memcpy(pkt, 0u64, raw_env, 0u64, pay);
+        pkt
+    } else {
+        0u64
+    };
+    rt_store_u64(task, GTASK_SCHED, sched);
+    rt_store_u64(task, GTASK_STACK_SLOT, slot);
+    rt_store_u64(task, GTASK_STACK_BASE, stack_base);
+    rt_store_u64(task, GTASK_STACK_TOP, stack_base + GREEN_STACK_BYTES);
+    rt_store_u64(task, GTASK_CODE, code);
+    rt_store_u64(task, GTASK_ENV, env);
+    rt_store_u64(task, GTASK_ENV_OWNED, if pay > 0u64 { 1u64 } else { 0u64 });
+    rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
+    rt_store_u64(task, GTASK_NEXT, 0u64);
+    rt_store_u64(task, GTASK_ARENA_FREE, 0u64);
+    green_state_init_fresh(task + GTASK_SAVED);
+    green_ready_push(sched, task);
+    true
+}
+
+/// Spawns `job` onto `sched`, trapping with [[TRAP_ARENA_OUT_OF_MEMORY]] when no guarded stack or
+/// task record can be allocated (matching Plan §4's `fork` out-of-memory policy).
+@overflow(trap)
+pub fn green_sched_spawn_or_trap(sched: u64, job: || -> ()) {
+    if !green_sched_spawn(sched, job) {
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
+    }
+}
+
+/// Runs all ready tasks on `sched` in FIFO cooperative order until the ready queue empties.
+/// Swaps the caller's root state out for `sched_state` across the scheduler loop so root,
+/// scheduler, and every task remain isolated. Traps with [[TRAP_REQUIRES_VIOLATION]] if called
+/// re-entrantly on the same `sched` while it is already running (a different scheduler nested
+/// inside a task is allowed). Returns `(ok, steps)`.
+@overflow(trap)
+pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
+    if sched == 0u64 { return (false, 0u64) }
+    if rt_load_u64(sched, GSCHED_RUNNING) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    rt_store_u64(sched, GSCHED_RUNNING, 1u64);
+    defer rt_store_u64(sched, GSCHED_RUNNING, 0u64);
+    let prev_green_flag: u64 = tls_get(TLS_FLAGS) & TLS_FLAG_GREEN;
+    let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let prev_task: u64 = tls_get(TLS_GREEN_TASK);
+
+    // Flush the root's profiler deltas before hiding root state so an exit while root is paused
+    // never drops its counts. No-op (one load) when profiling is off.
+    rt_prof_flush_thread(false);
+    // Enter scheduler context: save root state, load scheduler state, clear TLS_FLAG_GREEN.
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
+    tls_set(TLS_GREEN_SCHED, sched);
+    tls_set(TLS_GREEN_TASK, 0u64);
+
+    let ok: bool = true;
+    let steps: u64 = 0u64;
+    while true {
+        let task: u64 = green_ready_pop(sched);
+        if task == 0u64 { break }
+        steps = steps + 1u64;
+        if !green_sched_step_task(sched, task) {
+            green_task_dispose(sched, task);
+            ok = false;
+            break
+        }
+        let st: u64 = rt_load_u64(task, GTASK_STATE);
+        if st == GREEN_TASK_READY {
+            green_ready_push(sched, task)
+        } else {
+            green_task_dispose(sched, task)
+        }
+    }
+    rt_store_u64(sched, GSCHED_STEPS, rt_load_u64(sched, GSCHED_STEPS) + steps);
+
+    // Flush any profiler deltas (under ROOT_PROF_LOCK) and release any arena the scheduler touched.
+    arena_release();
+    rt_prof_flush_thread(false);
+    let sched_arena: u64 = rt_state_get(STATE_ARENA_BASE);
+    if sched_arena != 0u64 {
+        rt_state_set(STATE_ARENA_BASE, 0u64);
+        rt_state_set(STATE_ARENA_WM, 0u64);
+        rt_state_set(STATE_ARENA_DROPS, 0u64);
+        arena_block_free(sched_arena)
+    }
+
+    // Restore root context.
+    green_swap_state(sched + GSCHED_SCHED_STATE, sched + GSCHED_ROOT_STATE);
+    tls_set(TLS_GREEN_SCHED, prev_sched);
+    tls_set(TLS_GREEN_TASK, prev_task);
+    tls_set(TLS_FLAGS, (tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | prev_green_flag);
+    (ok, steps)
+}
+
+/// Destroys `sched`, unmapping all owned stack slabs and refunding their VMA mapping budget.
+///
+/// Traps with [[TRAP_REQUIRES_VIOLATION]] if `sched` is currently running. Callers must run a
+/// scheduler to completion before destroying it (a `GreenTasks` scope in 3c-1 never destroys a
+/// scheduler while tasks remain parked). Disposing parked tasks here frees their stack slots, env
+/// packets, saved arena blocks, and arena overflow chains, but does not unwind their stacks — any
+/// heap values still owned by abandoned parked tasks leak because their destructors do not run.
+@overflow(trap)
+pub fn green_sched_destroy(sched: u64) {
+    if sched == 0u64 { return () }
+    if rt_load_u64(sched, GSCHED_RUNNING) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    while true {
+        let task: u64 = green_ready_pop(sched);
+        if task == 0u64 { break }
+        green_task_dispose(sched, task)
+    }
+    let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+    let slab: u64 = rt_load_u64(sched, GSCHED_SLABS_HEAD);
+    rt_store_u64(sched, GSCHED_SLABS_HEAD, 0u64);
+    rt_store_u64(sched, GSCHED_SLAB_COUNT, 0u64);
+    rt_store_u64(sched, GSCHED_FREE_STACKS, 0u64);
+    rt_store_u64(sched, GSCHED_FREE_COUNT, 0u64);
+    while slab != 0u64 {
+        let next: u64 = rt_load_u64(slab, GSLAB_NEXT);
+        let base: u64 = rt_load_u64(slab, GSLAB_BASE);
+        let cost: u64 = rt_load_u64(slab, GSLAB_COST);
+        if base != 0u64 && std.os.linux() {
+            let _ = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) }
+        }
+        if page != 0u64 && cost != 0u64 {
+            green_budget_release(page, cost)
+        }
+        rt_free(slab);
+        slab = next
+    }
+    rt_free(sched)
+}
+
+/// Runs `job` to completion on its own 256 KiB guarded stack on the calling thread through the real
+/// `blood_rt_pool_hook` entry and `det_sched_dispatch` hook. Returns `(ok, steps)`.
+@overflow(trap)
+pub fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
+    let sched: u64 = green_sched_new();
+    if sched == 0u64 { return (false, 0u64) }
+    if !green_sched_spawn(sched, job) {
+        green_sched_destroy(sched);
+        return (false, 0u64)
+    }
+    let (ok, steps) = green_sched_run_all(sched);
+    green_sched_destroy(sched);
+    (ok, steps)
+}
+
+/// Returns the running task's `(stack_base, stack_top)` on a carrier, or `(0, 0)`.
+pub fn green_current_stack_bounds() -> (u64, u64) {
+    if !rt_tls_has_ext512() { return (0u64, 0u64) }
+    let task: u64 = tls_get(TLS_GREEN_TASK);
+    if task == 0u64 { return (0u64, 0u64) }
+    (rt_load_u64(task, GTASK_STACK_BASE), rt_load_u64(task, GTASK_STACK_TOP))
+}
+
+/// Returns the number of 16 MiB stack slabs currently mapped by `sched`.
+priv fn green_sched_slab_count(sched: u64) -> u64 {
+    if sched == 0u64 { 0u64 } else { rt_load_u64(sched, GSCHED_SLAB_COUNT) }
+}
+
+/// Returns the number of free stacks currently held on `sched`'s free list.
+priv fn green_sched_free_count(sched: u64) -> u64 {
+    if sched == 0u64 { 0u64 } else { rt_load_u64(sched, GSCHED_FREE_COUNT) }
+}
+
+/// Returns the current process-wide VMA mapping count charged to live green stack slabs.
+priv fn green_map_used() -> u64 {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire) }
+}
+
+/// Counts mapping lines in `/proc/self/maps` on Linux (returns `0` on non-Linux or read error).
+@overflow(trap)
+priv fn green_count_proc_maps() -> u64 {
+    if !std.os.linux() { return 0u64 }
+    let fd: i32 = provide { GreenSys } {
+        GreenSys.open_ro("/proc/self/maps", GREEN_O_RDONLY_CLOEXEC, 0u32)
+    };
+    if fd < 0i32 { return 0u64 }
+    let buf = GreenReadBuf { bytes: [0u8; 512] };
+    let lines: u64 = 0u64;
+    let eintr: u64 = 0u64;
+    while true {
+        let n: i64 = provide { GreenSys } { GreenSys.read_buf(fd, mut buf, 512u64) };
+        if n > 0i64 && n <= 512i64 {
+            let got: u64 = n.to_u64();
+            let i: u64 = 0u64;
+            while i < got {
+                if buf.bytes[i] == '\n' { lines = lines + 1u64 }
+                i = i + 1u64
+            }
+            eintr = 0u64
+        } else if n == 0i64 {
+            break
+        } else if rt_posix_errno(0i32) == std.os.EINTR && eintr < GREEN_PROC_EINTR_MAX {
+            eintr = eintr + 1u64
+        } else {
+            lines = 0u64;
+            break
+        }
+    }
+    let _ = provide { GreenSys } { GreenSys.close_fd(fd) };
+    lines
+}

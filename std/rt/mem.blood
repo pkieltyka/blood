@@ -331,13 +331,17 @@ pub const TLS_BYTES: u64 = 512u64;
 /// - bit 39: [[TLS_FLAG_PREEMPT_ACTIVE]] (reentrancy guard for [[pool_preempt_poll]])
 /// - bit 40: [[PROF_TLS_ACTIVE]] (reentrancy guard for profiler hooks, in `std/rt/buf.blood`)
 /// - bit 41: [[DEDICATED_THREAD_BIT]] (thread is a managed `std.sys.Thread` OS thread)
-/// - bits 42..63: unused (zero)
+/// - bit 42: [[TLS_FLAG_GREEN]] (carrier is running its root or a green task; clear in the scheduler loop)
+/// - bits 43..63: unused (zero)
 pub const TLS_FLAGS: u64 = 0u64;
 // compat: expires: 2027-01-20 (#4205) delete once .github/release/seed.json includes compiler-side TLS_FLAG_EXT_512 removal (seed > v0.0.22)
 /// Bit 32 of [[TLS_FLAGS]]: legacy 512-byte [[RtTls]] marker, strictly outside
 /// [[CACHE_ALLOC_FAST_MASK]] and the low-32-bit sanitizer/worker partition. Kept only while the
 /// pinned `v0.0.22` seed still sets and reads bit 32 (#4205).
 priv const TLS_FLAG_EXT_512: u64 = 0x1_0000_0000
+/// Bit 42 of [[TLS_FLAGS]]: set while a `GreenTasks` carrier runs its root or a green task, and
+/// cleared while the carrier's scheduler loop runs so scheduler waits stay ordinary OS waits.
+pub const TLS_FLAG_GREEN: u64 = 1u64 << 42u64;
 /// Bits 34..37 of [[TLS_FLAGS]]: bitmask of runtime pool, injector, scope-meta, and blocking locks
 /// already held by this thread on entry to an enclosing `rt_try_run` frame so nested
 /// `unwind_recover_self_locks` leaves them for the outer unlock (leaving bit 33 reserved).
@@ -378,7 +382,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..43; words 44..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..43 and 60..63; words 44..59 are free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -392,6 +396,10 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 41 (`328u64`): [[TLS_BOX_DEPTH_16]]
 /// - word 42 (`336u64`): [[TLS_CONT_END]]
 /// - word 43 (`344u64`): [[TLS_PREEMPT_PTR]]
+/// - word 60 (`480u64`): [[TLS_GREEN_SCHED]]
+/// - word 61 (`488u64`): [[TLS_GREEN_TASK]]
+/// - word 62 (`496u64`): [[TLS_GREEN_ARG0]]
+/// - word 63 (`504u64`): [[TLS_GREEN_ARG1]]
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].
@@ -441,6 +449,14 @@ pub const TLS_CONT_END: u64 = 336u64;
 /// (`ST_PREEMPT`) on the global root pool page (word 43), or `0` when not attached to a global
 /// pool slot.
 pub const TLS_PREEMPT_PTR: u64 = 344u64;
+/// Active `GreenSched` carrier pointer on this OS thread (word 60, requires [[rt_tls_has_ext512]]).
+pub const TLS_GREEN_SCHED: u64 = 480u64;
+/// Currently running `GreenTask` record pointer (or root record) on this carrier (word 61, requires [[rt_tls_has_ext512]]).
+pub const TLS_GREEN_TASK: u64 = 488u64;
+/// First argument / return word for `POOL_HOOK_GREEN` dispatch through `blood_rt_pool_hook` (word 62, requires [[rt_tls_has_ext512]]).
+pub const TLS_GREEN_ARG0: u64 = 496u64;
+/// Second argument word for `POOL_HOOK_GREEN` dispatch through `blood_rt_pool_hook` (word 63, requires [[rt_tls_has_ext512]]).
+pub const TLS_GREEN_ARG1: u64 = 504u64;
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.
@@ -781,9 +797,11 @@ pub fn det_sched_slot() -> u64 {
     rt_load_u64(base, TLS_DET_SCHED)
 }
 
-/// Sends `op` to the deterministic runtime behind `slot_a` ([[det_sched_slot]]) and returns its
-/// answer, or `0` with no slot or hook, under the BIR VM, and on WASM. The indirect call keeps the
-/// scheduler out of every binary that never starts a deterministic run.
+/// Sends `op` to the runtime hook behind `slot_a` (`{ hook_fp, rt_ptr }`, used by the deterministic
+/// runtime via [[det_sched_slot]] and by `GreenTasks` via `POOL_HOOK_GREEN`) and returns its
+/// answer, or `0` with no slot or hook, under the BIR VM, and on WASM. The indirect call and
+/// `RT_PROCESS_BOUNDARIES` registration keep both runtimes out of every binary that never enables
+/// them while preserving VM fiber test tiers.
 @cold
 pub fn det_sched_dispatch(op: u64, slot_a: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
