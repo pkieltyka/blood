@@ -1282,7 +1282,11 @@ test "green io: Net program without GreenTasks emits zero green runtime definiti
         let main_src: str = std.text.join([
             "namespace app;",
             "pub fn main() {",
-            "    provide { std.sys.Net.Live } {",
+            "    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {",
+            "        scope {",
+            "            let h: std.tasks.Task<u64, std.tasks.NoError> = fork { 1u64 + 2u64 };",
+            "            let _: u64 = std.tasks.Task.join_ok(move h)",
+            "        }",
             "        let _ = try {",
             "            let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?;",
             "            std.sys.Net.close(move l)?",
@@ -1326,6 +1330,11 @@ test "green io: Net program without GreenTasks emits zero green runtime definiti
                 assert !ir.contains("green_poller_ensure")
                 assert !ir.contains("green_io_wait_impl")
                 assert !ir.contains("green_io_close_begin_hook")
+                assert !ir.contains("green_helpers_ensure")
+                assert !ir.contains("green_helper_spawn")
+                assert !ir.contains("green_helper_main")
+                assert !ir.contains("green_width")
+                assert !ir.contains("green_task_adopt")
                 checked_files = checked_files + 1u64
             }
         }

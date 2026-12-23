@@ -886,6 +886,21 @@ pub const GTBL_RECYCLE_OFF: u64 = GTBL_COMP_OFF + GREEN_COMP_SLOTS * GREEN_COMP_
 /// inherited `GreenSched` pollers and copied parked waiters from the parent are detected as stale
 /// before any registration, poll, unlink, or eventfd write).
 pub const GTBL_PROCESS_EPOCH_OFF: u64 = GTBL_RECYCLE_OFF + 64u64;
+/// Process-wide helper-carrier publication fields inside the `MADV_WIPEONFORK` recycle page
+/// (`+128..+176`, well before `GTBL_FD_DIR_OFF = +4096`). All-zero is the valid empty state so a
+/// forked child sees no helpers and an uncached width:
+/// - `STATE` (`u32`): `0` = none, `1` = starting, `2` = done (raw futex wait/wake word)
+/// - `BOOT` (`u32`): count of spawned helpers that have reported boot or startup failure
+/// - `COUNT` (`u64`): number of published helper carriers
+/// - `WIDTH` (`u64`): cached configured width (`>= 1`, `0` = not yet computed)
+/// - `SPIN` (`u32`): leaf spinlock protecting array publication during boot
+/// - `ARR` (`u64`): pointer to heap array of published helper `GreenSched` addresses
+priv const GTBL_HELPERS_STATE_OFF: u64 = GTBL_RECYCLE_OFF + 128u64;
+priv const GTBL_HELPERS_BOOT_OFF: u64 = GTBL_RECYCLE_OFF + 136u64;
+priv const GTBL_HELPERS_COUNT_OFF: u64 = GTBL_RECYCLE_OFF + 144u64;
+priv const GTBL_HELPERS_WIDTH_OFF: u64 = GTBL_RECYCLE_OFF + 152u64;
+priv const GTBL_HELPERS_SPIN_OFF: u64 = GTBL_RECYCLE_OFF + 160u64;
+priv const GTBL_HELPERS_ARR_OFF: u64 = GTBL_RECYCLE_OFF + 168u64;
 /// Page-aligned 1,024-slot directory of per-fd chunk pointers (`1024 * 8 = 8192` bytes = 2 pages;
 /// all zeros means no chunks allocated; wiped on `fork()`).
 pub const GTBL_FD_DIR_OFF: u64 = GTBL_RECYCLE_OFF + 4096u64;
@@ -908,6 +923,7 @@ pub const GREEN_OP_IO_CLOSE_BEGIN: u64 = 8u64;
 pub const GREEN_OP_IO_CLOSE_END: u64 = 9u64;
 pub const GREEN_OP_IO_TICK: u64 = 10u64;
 pub const GREEN_OP_YIELD_SECOND: u64 = 11u64;
+pub const GREEN_OP_HELPER_MAIN: u64 = 12u64;
 
 /// Direction flags and result codes for [[green_io_wait]].
 pub const GREEN_IO_READ: u32 = 1u32;

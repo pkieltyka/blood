@@ -4,8 +4,9 @@ namespace blood.drive;
 
 /// Direct parks, raw wakes and native WaitLine operations, respectively.
 priv fn green_wait_sites(path: str) -> (u64, u64, u64) {
-    // The carrier's idle word uses a raw wake. Task completion must reach green waiters.
-    if path.ends_with("/rt/green.blood") { return (1, 1, 0) }
+    // The carrier's idle word and one-time helper boot/state words use raw waits and wakes.
+    // Task completion reaches green waiters.
+    if path.ends_with("/rt/green.blood") { return (3, 3, 0) }
     // Pool control words, worker idle waits and park_point's system fallback.
     if path.ends_with("/rt/sync.blood") { return (14, 4, 0) }
     if path.ends_with("/rt/blocking.blood") { return (1, 0, 0) }
