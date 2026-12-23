@@ -802,12 +802,18 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
     fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear();
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
+        if std.os.linux() { std.rt.green_io_tick() }
         let blocks: bool = match timeout_ns {
             std.Option.Some { value: ns } => ns != 0u64,
             std.Option.None {} => true,
         };
         provide { std.os.EpollSys, std.os.KqueueSys } {
             if blocks {
+                if std.os.linux() && std.rt.green_on_carrier() {
+                    if system_wait_green(mut p, mut out, timeout_ns)? is std.Option.Some { value } {
+                        return value
+                    }
+                }
                 let tok = std.rt.enter_blocking(.Syscall);
                 defer std.rt.exit_blocking(tok);
                 system_wait_rescued(mut p, mut out, timeout_ns)?

@@ -160,7 +160,8 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// to `addr`, leaving `fd` open on failure (`std.os.connect_fd`). Completes `EINTR` via `poll`
     /// / `WSAPoll` and `SO_ERROR`; on a non-blocking socket, an in-progress handshake fails
     /// `EINPROGRESS` (POSIX) or `EAGAIN` (Windows `WSAEWOULDBLOCK`). After a failed or timed-out
-    /// `connect_fd`, close the socket and open a new one rather than retrying on the same
+    /// `connect_fd` (not an in-progress non-blocking `EINPROGRESS` that the caller polls for
+    /// completion), close the socket and open a new one rather than retrying on the same
     /// descriptor, and do not change its blocking mode while a task is connecting on it. Layers
     /// that do not override this op fail `std.os.ENOTSUP`; WASM fails `std.os.ENOSYS`.
     fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {

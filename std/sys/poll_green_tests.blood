@@ -1,0 +1,614 @@
+/// Tests for `std.sys.Poll.Live.wait` and `std.sync.wait_any` on `std.tasks.GreenTasks` (Issue #4 step 4c, Linux).
+namespace std.sys;
+
+@target(os: "linux")
+priv shareable extern service PollGreenSys {
+    fn gettid(nr: i64) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+priv fn pg_os_tid() -> i64 {
+    if !std.os.linux() { return 0i64 }
+    let nr: i64 = if std.os.host_cpu() is .Aarch64 { 178i64 } else { 186i64 };
+    try { provide { PollGreenSys } { PollGreenSys.gettid(nr)? } } catch { std.os.Errno { .. } => -1i64 }
+}
+
+priv fn pg_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn pg_tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 };
+    let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?;
+    defer std.sys.Net.close_quiet(move l)
+    let port: u16 = std.sys.Net.local_port(l)?;
+    let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?;
+    let s_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(l)?)
+    } catch {
+        e => Result.Err(e),
+    };
+    match move s_res {
+        .Ok(s) => (move s, move c),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move c);
+            fail e
+        },
+    }
+}
+
+test "poll green: Poll.Live.wait switches tasks for descriptor readiness, Waker, and timeout" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Poll = std.sys.Poll.Live,
+        std.sys.Net = std.sys.Net.Live,
+        std.sys.Clock = std.sys.Clock.Live,
+    } {
+        let root_tid: i64 = pg_os_tid();
+        let (srv, cli) = pg_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move srv)
+        defer std.sys.Net.close_quiet(move cli)
+
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        let sock_tok = std.sys.Token { raw: 42u64 };
+        std.sys.Poll.register(mut p, srv.borrow().raw_fd(), sock_tok, std.sys.Interest.of(.Readable))?;
+        let waker: std.sys.Waker = p.waker(std.sys.WAKE_TOKEN)?;
+        defer std.sys.Waker.release(move waker)
+
+        let ticks = std.sync.Atomic.new<u64>(0u64);
+        let stage = std.sync.Atomic.new<u64>(0u64);
+        let done = std.sync.Atomic.new<u64>(0u64);
+
+        let all_ok: bool = scope {
+            let driver = fork {
+                pg_sleep_ms(15u64);
+                let _ = try std.sys.Net.send(cli, b"x");
+                while stage.load(std.sync.Ordering.Acquire) < 1u64 { pg_sleep_ms(2u64) }
+                pg_sleep_ms(15u64);
+                waker.wake();
+                pg_os_tid() == root_tid
+            };
+            let ticker = fork {
+                while done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    pg_sleep_ms(2u64);
+                }
+                pg_os_tid() == root_tid
+            };
+
+            let out: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+            // 1. Wait for socket readiness while sibling ticks.
+            let n1: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.Some(2_000_000_000u64))? } catch { std.sys.IoError { .. } => 99u64 };
+            let ok1: bool = n1 == 1u64 && out[0u64].token == sock_tok && out[0u64].readable && pg_os_tid() == root_tid;
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+            let _ = try std.sys.Net.recv(srv, mut rx);
+            stage.store(1u64, std.sync.Ordering.Release);
+
+            // 2. Wait for Waker.wake() while sibling ticks.
+            let n2: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.Some(2_000_000_000u64))? } catch { std.sys.IoError { .. } => 99u64 };
+            let ok2: bool = n2 == 1u64 && out[0u64].token == std.sys.WAKE_TOKEN && pg_os_tid() == root_tid;
+            stage.store(2u64, std.sync.Ordering.Release);
+
+            // 3. Finite timeout (30 ms) with nothing ready returns 0 while sibling ticks.
+            let t0: u64 = std.rt.monotonic_ns();
+            let n3: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.Some(30_000_000u64))? } catch { std.sys.IoError { .. } => 99u64 };
+            let el: u64 = std.rt.monotonic_ns() - t0;
+            let ok3: bool = n3 == 0u64 && el >= 20_000_000u64 && pg_os_tid() == root_tid;
+            done.store(1u64, std.sync.Ordering.Release);
+
+            let d_ok = driver.join_ok();
+            let t_ok = ticker.join_ok();
+            ok1 && ok2 && ok3 && d_ok && t_ok
+        };
+        std.sys.Poll.close(mut p)?;
+        assert all_ok
+        assert ticks.load(std.sync.Ordering.Acquire) >= 6u64
+        let _ = std.sync.Atomic.into_inner(move ticks);
+        let _ = std.sync.Atomic.into_inner(move stage);
+        let _ = std.sync.Atomic.into_inner(move done);
+    }
+}
+
+priv fn pg_wait_any_worker(
+    ch: std.sync.Channel<u64>,
+    srv: std.os.Fd,
+    phase: std.sync.Atomic<u64>,
+    done: std.sync.Atomic<u64>,
+    root_tid: i64,
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    ch.with_receiver(|rx_ch| {
+        let slot = std.sync.IoSlot.new();
+        let io_res: Result<std.sync.WaitSource, std.sys.IoError> = try {
+            Result.Ok(slot.io(srv.borrow(), std.sys.Interest.of(.Readable))?)
+        } catch {
+            e => Result.Err(e),
+        };
+        match io_res {
+            .Err(_) => {
+                let _ = try std.sync.IoSlot.close(move slot);
+                done.store(1u64, std.sync.Ordering.Release);
+                false
+            },
+            .Ok(io_src) => {
+                let c_src = slot.chan(rx_ch);
+                let srcs: Vec<std.sync.WaitSource> = [io_src, c_src.source()];
+
+                // 1. Socket becomes ready first.
+                let r1: u64 = try {
+                    match std.sync.wait_any(mut slot, srcs.view_of(), Option.None)? {
+                        .Some(idx) => idx.to_u64(),
+                        .None => 100u64,
+                    }
+                } catch {
+                    std.tasks.Cancelled {} => 200u64,
+                    std.sys.IoError { .. } => 300u64,
+                };
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+                let _ = try std.sys.Net.recv(srv, mut buf);
+                phase.store(1u64, std.sync.Ordering.Release);
+
+                // 2. Channel becomes ready next (via IoSlot's Waker).
+                let r2: u64 = try {
+                    match std.sync.wait_any(mut slot, srcs.view_of(), Option.None)? {
+                        .Some(idx) => idx.to_u64(),
+                        .None => 100u64,
+                    }
+                } catch {
+                    std.tasks.Cancelled {} => 200u64,
+                    std.sys.IoError { .. } => 300u64,
+                };
+                let got_val: u64 = match slot.chan_recv(c_src) {
+                    .Ok(v) => v,
+                    .Err(_) => 0u64,
+                };
+                phase.store(2u64, std.sync.Ordering.Release);
+
+                // 3. Deadline expires with neither ready.
+                let dl: u64 = std.rt.monotonic_ns() + 25_000_000u64;
+                let r3: u64 = try {
+                    match std.sync.wait_any(mut slot, srcs.view_of(), Option.Some(dl))? {
+                        .Some(idx) => idx.to_u64(),
+                        .None => 100u64,
+                    }
+                } catch {
+                    std.tasks.Cancelled {} => 200u64,
+                    std.sys.IoError { .. } => 300u64,
+                };
+                done.store(1u64, std.sync.Ordering.Release);
+
+                let _ = slot.remove_chan(move c_src);
+                let _ = try slot.remove(io_src);
+                let closed_ok: bool = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false };
+                closed_ok && r1 == 0u64 && r2 == 1u64 && got_val == 777u64 && r3 == 100u64 && pg_os_tid() == root_tid
+            },
+        }
+    })
+}
+
+test "poll green: wait_any over a socket and a channel switches tasks and wakes on either or cancel" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Poll = std.sys.Poll.Live,
+        std.sys.Net = std.sys.Net.Live,
+        std.sys.Clock = std.sys.Clock.Live,
+    } {
+        let root_tid: i64 = pg_os_tid();
+        let (srv, cli) = pg_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move srv)
+        defer std.sys.Net.close_quiet(move cli)
+
+        let ch: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>();
+        defer std.sync.Channel.release<u64>(move ch)
+
+        let ticks = std.sync.Atomic.new<u64>(0u64);
+        let phase = std.sync.Atomic.new<u64>(0u64);
+        let done = std.sync.Atomic.new<u64>(0u64);
+
+        let ok: bool = scope {
+            let waiter = fork { pg_wait_any_worker(ch, srv, phase, done, root_tid) };
+            let driver = fork {
+                pg_sleep_ms(15u64);
+                let _ = try std.sys.Net.send(cli, b"k");
+                while phase.load(std.sync.Ordering.Acquire) < 1u64 { pg_sleep_ms(2u64) }
+                pg_sleep_ms(15u64);
+                let _ = ch.try_send(777u64);
+                pg_os_tid() == root_tid
+            };
+            let ticker = fork {
+                while done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    pg_sleep_ms(2u64);
+                }
+                pg_os_tid() == root_tid
+            };
+            let a = waiter.join_ok();
+            let b = driver.join_ok();
+            let c = ticker.join_ok();
+            a && b && c
+        };
+        assert ok && ticks.load(std.sync.Ordering.Acquire) >= 6u64
+
+        // 4. Scope cancellation ends wait_any over a socket with Cancelled promptly.
+        let cancelled_ok: bool = scope {
+            let tok = std.tasks.scope_token();
+            let w = fork {
+                let slot = std.sync.IoSlot.new();
+                let io_res: Result<std.sync.WaitSource, std.sys.IoError> = try {
+                    Result.Ok(slot.io(srv.borrow(), std.sys.Interest.of(.Readable))?)
+                } catch {
+                    e => Result.Err(e),
+                };
+                match io_res {
+                    .Err(_) => {
+                        let _ = try std.sync.IoSlot.close(move slot);
+                        false
+                    },
+                    .Ok(io_src) => {
+                        let srcs: Vec<std.sync.WaitSource> = [io_src];
+                        let got_cancel: bool = try {
+                            let _ = std.sync.wait_any(mut slot, srcs.view_of(), Option.None)?;
+                            false
+                        } catch {
+                            std.tasks.Cancelled {} => true,
+                            std.sys.IoError { .. } => false,
+                        };
+                        let _ = try slot.remove(io_src);
+                        let _ = try std.sync.IoSlot.close(move slot);
+                        got_cancel
+                    },
+                }
+            };
+            let killer = fork {
+                pg_sleep_ms(15u64);
+                tok.cancel();
+            };
+            killer.join_ok();
+            w.join_ok()
+        };
+        assert cancelled_ok
+        let _ = std.sync.Atomic.into_inner(move ticks);
+        let _ = std.sync.Atomic.into_inner(move phase);
+        let _ = std.sync.Atomic.into_inner(move done);
+    }
+}
+
+test "poll green: mid-wait cancel returns at once while already-cancelled wait throttles up to 20 ms and still reports ready events" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Poll = std.sys.Poll.Live,
+        std.sys.Net = std.sys.Net.Live,
+        std.sys.Clock = std.sys.Clock.Live,
+    } {
+        let (srv, cli) = pg_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move srv)
+        defer std.sys.Net.close_quiet(move cli)
+        let sock_tok = std.sys.Token { raw: 99u64 };
+
+        // 1. Cancel during a live wait returns immediately (well under 20 ms after cancel).
+        let cancel_at = std.sync.Atomic.new<u64>(0u64);
+        let (mid_n, mid_after_cancel_ns): (u64, u64) = scope {
+            let tok = std.tasks.scope_token();
+            let w = fork {
+                let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
+                match p_res {
+                    .Err(_) => (99u64, 0u64),
+                    .Ok(p) => {
+                        let _ = try std.sys.Poll.register(mut p, srv.borrow().raw_fd(), sock_tok, std.sys.Interest.of(.Readable));
+                        let out: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                        let n: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.None)? } catch { std.sys.IoError { .. } => 99u64 };
+                        let ret_ns: u64 = std.rt.monotonic_ns();
+                        let c_ns: u64 = cancel_at.load(std.sync.Ordering.Acquire);
+                        let lag: u64 = if c_ns != 0u64 && ret_ns >= c_ns { ret_ns - c_ns } else { 0u64 };
+                        let _ = try std.sys.Poll.close(mut p);
+                        (n, lag)
+                    },
+                }
+            };
+            let killer = fork {
+                pg_sleep_ms(15u64);
+                cancel_at.store(std.rt.monotonic_ns(), std.sync.Ordering.Release);
+                tok.cancel();
+            };
+            killer.join_ok();
+            w.join_ok()
+        };
+        assert mid_n == 0u64 && mid_after_cancel_ns < 15_000_000u64
+
+        // 2. Wait entered in an already-cancelled scope sleeps green up to 20 ms (letting sibling tick),
+        // clamps shorter timeouts, and still reports ready events.
+        let sib_ticks = std.sync.Atomic.new<u64>(0u64);
+        let wait_done = std.sync.Atomic.new<u64>(0u64);
+        let (c_none_n, c_none_el, c_short_n, c_short_el, c_ready_n, c_ready_el): (u64, u64, u64, u64, u64, u64) = scope {
+            std.tasks.scope_token().cancel();
+            let w = fork {
+                let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
+                match p_res {
+                    .Err(_) => {
+                        wait_done.store(1u64, std.sync.Ordering.Release);
+                        (99u64, 0u64, 99u64, 0u64, 99u64, 0u64)
+                    },
+                    .Ok(p) => {
+                        let _ = try std.sys.Poll.register(mut p, srv.borrow().raw_fd(), sock_tok, std.sys.Interest.of(.Readable));
+                        let out: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                        // 2a: untimed wait in cancelled scope throttles ~20 ms.
+                        let t0: u64 = std.rt.monotonic_ns();
+                        let n0: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.None)? } catch { std.sys.IoError { .. } => 99u64 };
+                        let e0: u64 = std.rt.monotonic_ns() - t0;
+                        wait_done.store(1u64, std.sync.Ordering.Release);
+
+                        // 2b: 5 ms timeout in cancelled scope sleeps ~5 ms, not 20 ms.
+                        let t1: u64 = std.rt.monotonic_ns();
+                        let n1: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.Some(5_000_000u64))? } catch { std.sys.IoError { .. } => 99u64 };
+                        let e1: u64 = std.rt.monotonic_ns() - t1;
+
+                        // 2c: already-ready descriptor in cancelled scope returns immediately with the event.
+                        let _ = try std.sys.Net.send(cli, b"r");
+                        let t2: u64 = std.rt.monotonic_ns();
+                        let n2: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.None)? } catch { std.sys.IoError { .. } => 99u64 };
+                        let e2: u64 = std.rt.monotonic_ns() - t2;
+                        let matched: u64 = if n2 == 1u64 && out[0u64].token == sock_tok { 1u64 } else { 99u64 };
+                        let _ = try std.sys.Poll.close(mut p);
+                        (n0, e0, n1, e1, matched, e2)
+                    },
+                }
+            };
+            let sib = fork {
+                while wait_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = sib_ticks.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    let _ = std.rt.green_sleep_ns(2_000_000u64);
+                }
+            };
+            let res = w.join_ok();
+            sib.join_ok();
+            res
+        };
+        assert c_none_n == 0u64 && c_none_el >= 15_000_000u64
+        assert sib_ticks.load(std.sync.Ordering.Acquire) >= 2u64
+        assert c_short_n == 0u64 && c_short_el >= 3_000_000u64 && c_short_el < 18_000_000u64
+        assert c_ready_n == 1u64 && c_ready_el < 10_000_000u64
+        let _ = std.sync.Atomic.into_inner(move cancel_at);
+        let _ = std.sync.Atomic.into_inner(move sib_ticks);
+        let _ = std.sync.Atomic.into_inner(move wait_done);
+    }
+}
+
+test "poll green: close from sibling wakes Poll.Live.wait with EBADF and zero-timeout matches non-carrier" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Poll = std.sys.Poll.Live,
+        std.sys.Net = std.sys.Net.Live,
+        std.sys.Clock = std.sys.Clock.Live,
+    } {
+        let (srv, cli) = pg_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move srv)
+        defer std.sys.Net.close_quiet(move cli)
+
+        // 1. Zero-timeout wait on a carrier matches non-carrier (0 when empty, 1 when ready).
+        let p0: std.sys.Poller = std.sys.Poll.open()?;
+        let tok0 = std.sys.Token { raw: 7u64 };
+        std.sys.Poll.register(mut p0, srv.borrow().raw_fd(), tok0, std.sys.Interest.of(.Readable))?;
+        let out0: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+        let off_empty: u64 = std.sys.Poll.wait(mut p0, mut out0, Option.Some(0u64))?;
+        std.sys.Poll.close(mut p0)?;
+        assert off_empty == 0u64
+
+        let (on_empty, on_ready, on_tok_ok): (u64, u64, bool) = scope {
+            let t = fork {
+                let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
+                match p_res {
+                    .Err(_) => (99u64, 99u64, false),
+                    .Ok(p) => {
+                        let _ = try std.sys.Poll.register(mut p, srv.borrow().raw_fd(), tok0, std.sys.Interest.of(.Readable));
+                        let o: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                        let n_empty: u64 = try { std.sys.Poll.wait(mut p, mut o, Option.Some(0u64))? } catch { std.sys.IoError { .. } => 99u64 };
+                        let _ = try std.sys.Net.send(cli, b"q");
+                        let n_ready: u64 = try { std.sys.Poll.wait(mut p, mut o, Option.Some(0u64))? } catch { std.sys.IoError { .. } => 99u64 };
+                        let tok_ok: bool = n_ready == 1u64 && o[0u64].token == tok0 && o[0u64].readable;
+                        let _ = try std.sys.Poll.close(mut p);
+                        (n_empty, n_ready, tok_ok)
+                    },
+                }
+            };
+            t.join_ok()
+        };
+        assert on_empty == 0u64 && on_ready == 1u64 && on_tok_ok
+
+        // 2. Sibling closing the poller's fd through std.os.close wakes Poll.Live.wait with EBADF.
+        let ep_fd_atom = std.sync.Atomic.new<u64>(0u64);
+        let closed_code: i32 = scope {
+            let waiter = fork {
+                let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
+                match p_res {
+                    .Err(_) => -2i32,
+                    .Ok(p1) => {
+                        let raw_ep: i32 = p1.fd;
+                        ep_fd_atom.store(raw_ep.to_u64() + 1u64, std.sync.Ordering.Release);
+                        let o: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                        let code: i32 = try {
+                            let _ = std.sys.Poll.wait(mut p1, mut o, Option.None)?;
+                            0i32
+                        } catch {
+                            std.sys.IoError { kind, .. } => match kind {
+                                std.sys.IoKind.Other { code } => code,
+                                _ => -1i32,
+                            },
+                        };
+                        p1.fd = std.sys.CLOSED_QUEUE;
+                        let _ = try std.sys.Poll.close(mut p1);
+                        code
+                    },
+                }
+            };
+            let closer = fork {
+                while ep_fd_atom.load(std.sync.Ordering.Acquire) == 0u64 { pg_sleep_ms(1u64) }
+                pg_sleep_ms(15u64);
+                let raw_ep: i32 = (ep_fd_atom.load(std.sync.Ordering.Acquire) - 1u64).to_i32();
+                provide { std.os.Libc } {
+                    let _ = try std.os.close(move std.os.from_raw(raw_ep))
+                }
+            };
+            closer.join_ok();
+            waiter.join_ok()
+        };
+        assert closed_code == std.os.EBADF
+        let _ = std.sync.Atomic.into_inner(move ep_fd_atom);
+    }
+}
+
+test "poll green: 16-call green_io_tick yields zero-timeout and always-ready Poll.Live.wait loops and wakes quiet descriptors within 32 calls" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Poll = std.sys.Poll.Live,
+        std.sys.Net = std.sys.Net.Live,
+        std.sys.Clock = std.sys.Clock.Live,
+    } {
+        let n_calls: u64 = 300u64;
+        let (ready_s, ready_c) = pg_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move ready_s)
+        defer std.sys.Net.close_quiet(move ready_c)
+        std.sys.Net.send(ready_c, b"R")?;
+
+        // Part 1: 300 zero-timeout Poll.Live.wait calls on a ready queue yield to a sibling >= 16 times.
+        let call_count = std.sync.Atomic.new<u64>(0u64);
+        let loop_done = std.sync.Atomic.new<u64>(0u64);
+        let sib_runs = std.sync.Atomic.new<u64>(0u64);
+        let tok_r = std.sys.Token { raw: 55u64 };
+
+        scope {
+            let poller_t = fork {
+                let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
+                match p_res {
+                    .Err(_) => {
+                        loop_done.store(1u64, std.sync.Ordering.Release);
+                        false
+                    },
+                    .Ok(p) => {
+                        let _ = try std.sys.Poll.register(mut p, ready_s.borrow().raw_fd(), tok_r, std.sys.Interest.of(.Readable));
+                        let o: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                        let got: u64 = 0u64;
+                        for i in 0u64..n_calls {
+                            call_count.store(i + 1u64, std.sync.Ordering.Release);
+                            let n: u64 = try { std.sys.Poll.wait(mut p, mut o, Option.Some(0u64))? } catch { std.sys.IoError { .. } => 0u64 };
+                            got = got + n;
+                        }
+                        let _ = try std.sys.Poll.close(mut p);
+                        loop_done.store(1u64, std.sync.Ordering.Release);
+                        got == n_calls
+                    },
+                }
+            };
+            let sibling = fork {
+                while loop_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    if call_count.load(std.sync.Ordering.Acquire) > 0u64 {
+                        let _ = sib_runs.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    }
+                    let _ = std.rt.green_yield();
+                }
+                true
+            };
+            assert poller_t.join_ok()
+            assert sibling.join_ok()
+        };
+        assert sib_runs.load(std.sync.Ordering.Acquire) >= 16u64
+
+        // Part 2: ONLY the zero-timeout polling loop is runnable beside a parked quiet descriptor
+        // waiter (no yielding sibling). The quiet waiter must run within 32 calls (+1 in progress).
+        let (quiet_s, quiet_c) = pg_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move quiet_s)
+        defer std.sys.Net.close_quiet(move quiet_c)
+        call_count.store(0u64, std.sync.Ordering.Release);
+        let quiet_saw_at = std.sync.Atomic.new<u64>(9999u64);
+        let quiet_parked = std.sync.Atomic.new<u64>(0u64);
+
+        scope {
+            let quiet = fork {
+                quiet_parked.store(1u64, std.sync.Ordering.Release);
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64);
+                let n: u64 = try { std.sys.Net.recv_upto(quiet_s, mut rx, 1u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                if n == 1u64 {
+                    quiet_saw_at.store(call_count.load(std.sync.Ordering.Acquire), std.sync.Ordering.Release);
+                }
+                n == 1u64
+            };
+            let poller_t = fork {
+                while quiet_parked.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = std.rt.green_yield();
+                }
+                let _ = std.rt.green_yield();
+                let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
+                match p_res {
+                    .Err(_) => false,
+                    .Ok(p) => {
+                        let _ = try std.sys.Poll.register(mut p, ready_s.borrow().raw_fd(), tok_r, std.sys.Interest.of(.Readable));
+                        let _ = try std.sys.Net.send(quiet_c, b"Q");
+                        let o: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                        let got: u64 = 0u64;
+                        for i in 0u64..n_calls {
+                            call_count.store(i + 1u64, std.sync.Ordering.Release);
+                            let n: u64 = try { std.sys.Poll.wait(mut p, mut o, Option.Some(0u64))? } catch { std.sys.IoError { .. } => 0u64 };
+                            got = got + n;
+                        }
+                        let _ = try std.sys.Poll.close(mut p);
+                        got == n_calls
+                    },
+                }
+            };
+            assert quiet.join_ok()
+            assert poller_t.join_ok()
+        };
+        assert quiet_saw_at.load(std.sync.Ordering.Acquire) <= 33u64
+
+        // Part 3: 300 blocking-timeout Poll.Live.wait calls on an already-ready queue (returning on
+        // the first zero-timeout try) also yield to a sibling >= 16 times.
+        call_count.store(0u64, std.sync.Ordering.Release);
+        loop_done.store(0u64, std.sync.Ordering.Release);
+        sib_runs.store(0u64, std.sync.Ordering.Release);
+
+        scope {
+            let poller_t = fork {
+                let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
+                match p_res {
+                    .Err(_) => {
+                        loop_done.store(1u64, std.sync.Ordering.Release);
+                        false
+                    },
+                    .Ok(p) => {
+                        let _ = try std.sys.Poll.register(mut p, ready_s.borrow().raw_fd(), tok_r, std.sys.Interest.of(.Readable));
+                        let o: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                        let got: u64 = 0u64;
+                        for i in 0u64..n_calls {
+                            call_count.store(i + 1u64, std.sync.Ordering.Release);
+                            let n: u64 = try { std.sys.Poll.wait(mut p, mut o, Option.Some(1_000_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 };
+                            got = got + n;
+                        }
+                        let _ = try std.sys.Poll.close(mut p);
+                        loop_done.store(1u64, std.sync.Ordering.Release);
+                        got == n_calls
+                    },
+                }
+            };
+            let sibling = fork {
+                while loop_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    if call_count.load(std.sync.Ordering.Acquire) > 0u64 {
+                        let _ = sib_runs.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    }
+                    let _ = std.rt.green_yield();
+                }
+                true
+            };
+            assert poller_t.join_ok()
+            assert sibling.join_ok()
+        };
+        assert sib_runs.load(std.sync.Ordering.Acquire) >= 16u64
+
+        let _ = std.sync.Atomic.into_inner(move call_count);
+        let _ = std.sync.Atomic.into_inner(move loop_done);
+        let _ = std.sync.Atomic.into_inner(move sib_runs);
+        let _ = std.sync.Atomic.into_inner(move quiet_saw_at);
+        let _ = std.sync.Atomic.into_inner(move quiet_parked);
+    }
+}
