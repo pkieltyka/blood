@@ -44,6 +44,7 @@ priv shareable extern service GreenTestThreadSym {
     @c_symbol("green_test_publish_race_entry") fn publish_race_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_prof_peer_carrier_entry") fn prof_peer_carrier_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_ensure_race_entry") fn ensure_race_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_remote_spawn_entry") fn remote_spawn_entry() -> std.ffi.CFn<u64>;
 }
 
 /// Test-only binding to libc `exit` so the helper-carrier exit test exercises the full process
@@ -4000,4 +4001,398 @@ test "green helpers: idle helper stays asleep when compute and blocking pools ar
         assert w1 >= w0 && (w1 - w0) <= 5u64
     })
     assert st == 0i32
+}
+
+/// Waits until a scope `live` word reaches `0` (checking `green_completion_word` so remote
+/// completions wake promptly without spinning).
+priv fn green_test_wait_live_zero(live_a: u64) {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64)
+    let cw: u64 = if page != 0u64 { green_completion_word(page, live_a) } else { 0u64 }
+    while std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.Acquire) != 0u64 {
+        if cw != 0u64 {
+            let seq: u32 = std.rt.atomic_load_at<u32>(cw, std.sync.Ordering.SeqCst)
+            if std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.Acquire) == 0u64 { break }
+            park_u32_timeout_raw(cw, seq, 10_000_000u64)
+        } else {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+    }
+}
+
+/// Reserves one on `live_a` and starts `job` on helper `k`, rolling back `live_a` on `false`.
+priv fn green_test_spawn_on_helper(k: u64, live_a: u64, job: || -> ()) -> bool {
+    let (code, raw_env, pay) = rt_job_parts_fn(job)
+    let _ = std.rt.atomic_fetch_add_at<u64>(live_a, 1u64, std.sync.Ordering.SeqCst)
+    let ok: bool = green_helper_spawn(k, live_a, code, raw_env, pay)
+    let _ = std.u64.black_box(raw_env)
+    if !ok {
+        let _ = std.rt.atomic_fetch_add_at<u64>(live_a, LIVE_DONE, std.sync.Ordering.SeqCst)
+    }
+    ok
+}
+
+/// Non-carrier OS thread entry that reserves `1` on `live_a`, spawns a remote task onto helper
+/// `k` that records its thread ID into `ran_tid_a`, and stores `1` into `ok_a` when `green_helper_spawn`
+/// returns `true`.
+/// Layout (`u64` words): `+0 k`, `+8 live_a`, `+16 ran_tid_a`, `+24 ok_a`, `+32 was_noncarrier_a`.
+@c_fn("green_test_remote_spawn_entry")
+priv fn green_test_remote_spawn_entry(ctx: u64) -> u64 {
+    if ctx == 0u64 || !std.os.linux() { return 0u64 }
+    let k: u64 = rt_load_u64(ctx, 0u64)
+    let live_a: u64 = rt_load_u64(ctx, 8u64)
+    let ran_tid_a: u64 = rt_load_u64(ctx, 16u64)
+    let ok_a: u64 = rt_load_u64(ctx, 24u64)
+    let nc_a: u64 = rt_load_u64(ctx, 32u64)
+    let non_carrier: bool = (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64
+    std.rt.atomic_store_at<u64>(nc_a, if non_carrier { 1u64 } else { 0u64 }, std.sync.Ordering.Release)
+    let ok: bool = green_test_spawn_on_helper(k, live_a, || -> () {
+        std.rt.atomic_store_at<u64>(ran_tid_a, pool_tid(), std.sync.Ordering.Release)
+    })
+    std.rt.atomic_store_at<u64>(ok_a, if ok { 1u64 } else { 2u64 }, std.sync.Ordering.Release)
+    0u64
+}
+
+test "green helpers: 10,000 remote starts spread over three helpers run on helper threads and return live to zero" {
+    if !green_tests_ready("helper_remote_10k") { return }
+    let (st, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        assert green_helpers_ensure() == 3u64
+        let tids: [u64; 3] = [
+            rt_load_u64(green_test_helper_sched(0u64), GSCHED_OWNER_TID),
+            rt_load_u64(green_test_helper_sched(1u64), GSCHED_OWNER_TID),
+            rt_load_u64(green_test_helper_sched(2u64), GSCHED_OWNER_TID),
+        ]
+        let live = SpikeProbe {}
+        let live_a: u64 = spike_probe_addr(live)
+        let bad = SpikeProbe {}
+        let bad_a: u64 = spike_probe_addr(bad)
+        let counts: u64 = rt_alloc(24u64)
+        for j in 0..3u64 {
+            std.rt.atomic_store_at<u64>(counts + j * 8u64, 0u64, std.sync.Ordering.Relaxed)
+        }
+        let total: u64 = 10_000u64
+        for i in 0..total {
+            let k: u64 = i % 3u64
+            let want_tid: u64 = tids[k]
+            let do_mem: bool = (i % 250u64) == 0u64
+            let ok: bool = green_test_spawn_on_helper(k, live_a, || -> () {
+                if pool_tid() != want_tid {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(bad_a, 1u64, std.sync.Ordering.AcqRel)
+                }
+                if do_mem {
+                    // Exercise stack slab + arena + heap alloc/free on the helper under SCRUB/NOCACHE.
+                    provide { std.mem.Arena } {
+                        let xs: [u64] = std.slice.new<u64>(16u64, i)
+                        let v: Vec<u64> = make_heap_vec(4u64, xs[0u64])
+                        if v[0u64] != i {
+                            let _ = std.rt.atomic_fetch_add_at<u64>(bad_a, 1u64, std.sync.Ordering.AcqRel)
+                        }
+                    }
+                }
+                let _ = std.rt.atomic_fetch_add_at<u64>(counts + k * 8u64, 1u64, std.sync.Ordering.AcqRel)
+            })
+            assert ok
+        }
+        green_test_wait_live_zero(live_a)
+        assert std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.Acquire) == 0u64
+        assert std.rt.atomic_load_at<u64>(bad_a, std.sync.Ordering.Acquire) == 0u64
+        let c0: u64 = std.rt.atomic_load_at<u64>(counts + 0u64, std.sync.Ordering.Acquire)
+        let c1: u64 = std.rt.atomic_load_at<u64>(counts + 8u64, std.sync.Ordering.Acquire)
+        let c2: u64 = std.rt.atomic_load_at<u64>(counts + 16u64, std.sync.Ordering.Acquire)
+        assert c0 == 3334u64 && c1 == 3333u64 && c2 == 3333u64
+        rt_free(counts)
+    })
+    assert st == 0i32
+}
+
+test "green helpers: remote start from a non-carrier thread runs on helper and wakes live" {
+    if !green_tests_ready("helper_noncarrier_start") { return }
+    let (st, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        assert green_helpers_ensure() == 1u64
+        let want_tid: u64 = rt_load_u64(green_test_helper_sched(0u64), GSCHED_OWNER_TID)
+        let live = SpikeProbe {}
+        let ran_tid = SpikeProbe {}
+        let ok_w = SpikeProbe {}
+        let nc_w = SpikeProbe {}
+        let ctx: u64 = rt_alloc(40u64)
+        rt_store_u64(ctx, 0u64, 0u64)
+        rt_store_u64(ctx, 8u64, spike_probe_addr(live))
+        rt_store_u64(ctx, 16u64, spike_probe_addr(ran_tid))
+        rt_store_u64(ctx, 24u64, spike_probe_addr(ok_w))
+        rt_store_u64(ctx, 32u64, spike_probe_addr(nc_w))
+        let fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.remote_spawn_entry()) }
+        let tid: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(fp), thread_ptr(ctx)) } == 0i32
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+        assert std.rt.atomic_load_at<u64>(spike_probe_addr(nc_w), std.sync.Ordering.Acquire) == 1u64
+        assert std.rt.atomic_load_at<u64>(spike_probe_addr(ok_w), std.sync.Ordering.Acquire) == 1u64
+        green_test_wait_live_zero(spike_probe_addr(live))
+        assert std.rt.atomic_load_at<u64>(spike_probe_addr(ran_tid), std.sync.Ordering.Acquire) == want_tid
+        rt_free(ctx)
+    })
+    assert st == 0i32
+}
+
+/// Runs one paused-spawn round on helper 0 with `GREEN_FAULT_SPAWN_HOOK_OFF` installed.
+/// `mode`: `0` = helper asleep in futex idle wait, `1` = helper asleep in epoll idle wait,
+/// `2` = helper busy running a yielding sibling so the task finishes before producer notifies.
+priv fn green_test_spawn_hook_round(mode: u64) {
+    let page: u64 = pool_page()
+    let h0: u64 = green_test_helper_sched(0u64)
+    let want_tid: u64 = rt_load_u64(h0, GSCHED_OWNER_TID)
+    let hook: u64 = rt_alloc(16u64)
+    for off in [0u64, 4u64, 8u64, 12u64] {
+        std.rt.atomic_store_at<u32>(hook + off, 0u32, std.sync.Ordering.Relaxed)
+    }
+
+    let bg_live = SpikeProbe {}
+    let bg_live_a: u64 = spike_probe_addr(bg_live)
+    let stop_spin = SpikeProbe {}
+    let stop_spin_a: u64 = spike_probe_addr(stop_spin)
+    let spin_ready = SpikeProbe {}
+    let spin_ready_a: u64 = spike_probe_addr(spin_ready)
+    let efd: i32 = -1i32
+
+    if mode == 0u64 {
+        green_test_wait_helper_idle(0u64, 1u64)
+    } else if mode == 1u64 {
+        efd = provide { GreenSys } { GreenSys.eventfd(0u32, GREEN_EFD_NONBLOCK_CLOEXEC) }
+        assert efd >= 0i32
+        let waits_target = SpikeProbe {}
+        let waits_target_a: u64 = spike_probe_addr(waits_target)
+        let efd_v: i32 = efd
+        assert green_test_spawn_on_helper(0u64, bg_live_a, || -> () {
+            let cur_w: u64 = std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
+            std.rt.atomic_store_at<u64>(waits_target_a, cur_w + 1u64, std.sync.Ordering.Release)
+            let _ = green_io_wait(efd_v, GREEN_IO_READ, 0u64)
+        })
+        while std.rt.atomic_load_at<u64>(waits_target_a, std.sync.Ordering.Acquire) == 0u64 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        let target_w: u64 = std.rt.atomic_load_at<u64>(waits_target_a, std.sync.Ordering.Acquire)
+        while std.rt.atomic_load_at<u64>(h0 + GSCHED_IO_WAITERS, std.sync.Ordering.Acquire) == 0u64
+            || std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire) < target_w
+        {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+    } else {
+        assert green_test_spawn_on_helper(0u64, bg_live_a, || -> () {
+            std.rt.atomic_store_at<u32>(spin_ready_a, 1u32, std.sync.Ordering.Release)
+            while std.rt.atomic_load_at<u32>(stop_spin_a, std.sync.Ordering.Acquire) == 0u32 {
+                let _ = green_yield()
+            }
+        })
+        while std.rt.atomic_load_at<u32>(spin_ready_a, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+    }
+
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_SPAWN_HOOK_OFF, hook, std.sync.Ordering.SeqCst)
+    let live = SpikeProbe {}
+    let live_a: u64 = spike_probe_addr(live)
+    let ran_tid = SpikeProbe {}
+    let ran_tid_a: u64 = spike_probe_addr(ran_tid)
+    let ok_w = SpikeProbe {}
+    let nc_w = SpikeProbe {}
+    let ctx: u64 = rt_alloc(40u64)
+    rt_store_u64(ctx, 0u64, 0u64)
+    rt_store_u64(ctx, 8u64, live_a)
+    rt_store_u64(ctx, 16u64, ran_tid_a)
+    rt_store_u64(ctx, 24u64, spike_probe_addr(ok_w))
+    rt_store_u64(ctx, 32u64, spike_probe_addr(nc_w))
+    let fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.remote_spawn_entry()) }
+    let tid: u64 = 0u64
+    assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(fp), thread_ptr(ctx)) } == 0i32
+
+    // Pause 1: after init, before inbox push. `live` must be 1 and task has not run.
+    while std.rt.atomic_load_at<u32>(hook + 0u64, std.sync.Ordering.Acquire) == 0u32 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    assert std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.Acquire) == 1u64
+    assert std.rt.atomic_load_at<u64>(ran_tid_a, std.sync.Ordering.Acquire) == 0u64
+    std.rt.atomic_store_at<u32>(hook + 4u64, 1u32, std.sync.Ordering.Release)
+
+    // Pause 2: after inbox push, before notify_carrier.
+    while std.rt.atomic_load_at<u32>(hook + 8u64, std.sync.Ordering.Acquire) == 0u32 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    if mode == 2u64 {
+        // Running helper drains inbox without needing notify: live reaches 0 before notify runs!
+        green_test_wait_live_zero(live_a)
+        assert std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.Acquire) == 0u64
+        assert std.rt.atomic_load_at<u64>(ran_tid_a, std.sync.Ordering.Acquire) == want_tid
+    } else {
+        let nap = SpikeProbe {}
+        park_u32_timeout_raw(spike_probe_addr(nap), 0u32, 5_000_000u64)
+    }
+    std.rt.atomic_store_at<u32>(hook + 12u64, 1u32, std.sync.Ordering.Release)
+    assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_SPAWN_HOOK_OFF, 0u64, std.sync.Ordering.SeqCst)
+    assert std.rt.atomic_load_at<u64>(spike_probe_addr(ok_w), std.sync.Ordering.Acquire) == 1u64
+    green_test_wait_live_zero(live_a)
+    assert std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.Acquire) == 0u64
+    assert std.rt.atomic_load_at<u64>(ran_tid_a, std.sync.Ordering.Acquire) == want_tid
+
+    if mode == 1u64 {
+        green_eventfd_signal(efd)
+        green_test_wait_live_zero(bg_live_a)
+        let _ = green_io_close_begin(efd)
+        let _ = provide { GreenSys } { GreenSys.close_fd(efd) }
+        green_io_close_end(efd)
+    } else if mode == 2u64 {
+        std.rt.atomic_store_at<u32>(stop_spin_a, 1u32, std.sync.Ordering.Release)
+        green_test_wait_live_zero(bg_live_a)
+    }
+    rt_free(ctx)
+    rt_free(hook)
+}
+
+test "green helpers: spawn hook pauses across futex, epoll, and running helper with live invariants" {
+    if !green_tests_ready("helper_spawn_hook") { return }
+    let (st, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        assert green_helpers_ensure() == 1u64
+        green_test_spawn_hook_round(0u64)
+        green_test_spawn_hook_round(1u64)
+        green_test_spawn_hook_round(2u64)
+    })
+    assert st == 0i32
+}
+
+test "green helpers: remote spawn alloc failure rolls back cleanly, invalid k traps, and helper OOM stack traps" {
+    if !green_tests_ready("helper_spawn_failures") { return }
+    // 1. Task record alloc failure (countdown=1) and capture copy alloc failure (countdown=2):
+    //    returns false, caller rolls live back to 0, inbox stays empty, task never runs.
+    let (st_alloc, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        assert green_helpers_ensure() == 1u64
+        let page: u64 = pool_page()
+        let h0: u64 = green_test_helper_sched(0u64)
+        let live = SpikeProbe {}
+        let live_a: u64 = spike_probe_addr(live)
+        let ran = SpikeProbe {}
+        let ran_a: u64 = spike_probe_addr(ran)
+        for countdown in [1u64, 2u64] {
+            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_HELPER_ALLOC_OFF, countdown, std.sync.Ordering.SeqCst)
+            let ok: bool = green_test_spawn_on_helper(0u64, live_a, || -> () {
+                std.rt.atomic_store_at<u64>(ran_a, 1u64, std.sync.Ordering.Release)
+            })
+            assert !ok
+            assert std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.Acquire) == 0u64
+            assert std.rt.atomic_load_at<u64>(h0 + GSCHED_INBOX_HEAD, std.sync.Ordering.Acquire) == 0u64
+            assert std.rt.atomic_load_at<u64>(ran_a, std.sync.Ordering.Acquire) == 0u64
+        }
+    })
+    assert st_alloc == 0i32
+
+    // 2. Uninitialized state traps requires_violation.
+    let (st_uninit, msg_uninit) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        let _ = rt_sanitize_flags()
+        let (code, raw_env, pay) = rt_job_parts_fn(|| -> () {})
+        let _ = green_helper_spawn(0u64, 0u64, code, raw_env, pay)
+        let _ = std.u64.black_box(raw_env)
+    })
+    assert (st_uninit & 127i32) == 0i32 && ((st_uninit >> 8i32) & 255i32) == 101i32
+    assert msg_uninit.contains("blood trap: requires_violation")
+
+    // 3. Out-of-range k >= published traps requires_violation.
+    let (st_oob, msg_oob) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        assert green_helpers_ensure() == 1u64
+        let (code, raw_env, pay) = rt_job_parts_fn(|| -> () {})
+        let _ = green_helper_spawn(1u64, 0u64, code, raw_env, pay)
+        let _ = std.u64.black_box(raw_env)
+    })
+    assert (st_oob & 127i32) == 0i32 && ((st_oob >> 8i32) & 255i32) == 101i32
+    assert msg_oob.contains("blood trap: requires_violation")
+
+    // 4. Stack that cannot be acquired on the helper traps arena_out_of_memory.
+    let (st_oom, msg_oom) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        assert green_helpers_ensure() == 1u64
+        let page: u64 = pool_page()
+        // Force the helper's first stack slab allocation in green_task_adopt to fail.
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_GUARD_OFF, 1u64, std.sync.Ordering.SeqCst)
+        let live = SpikeProbe {}
+        let live_a: u64 = spike_probe_addr(live)
+        assert green_test_spawn_on_helper(0u64, live_a, || -> () {})
+        green_test_wait_live_zero(live_a)
+    })
+    assert (st_oom & 127i32) == 0i32 && ((st_oom >> 8i32) & 255i32) == 101i32
+    assert msg_oom.contains("blood trap: arena_out_of_memory")
+}
+
+test "green helpers: fork wipes helpers, ample budget starts fresh helpers, exhausted budget falls back locally, remote trap reports" {
+    if !green_tests_ready("helper_fork_and_trap") { return }
+    // 1. Forked child sees wiped table (0 helpers), starts its own with ample budget, and runs a remote task.
+    let (st_ample, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        assert green_helpers_ensure() == 3u64
+        let (cst, _) = green_test_child(|| -> () {
+            let page: u64 = pool_page()
+            let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire)
+            assert table != 0u64
+            assert std.rt.atomic_load_at<u32>(table + GTBL_HELPERS_STATE_OFF, std.sync.Ordering.Acquire) == 0u32
+            assert std.rt.atomic_load_at<u64>(table + GTBL_HELPERS_COUNT_OFF, std.sync.Ordering.Acquire) == 0u64
+            assert green_helpers_ensure() == 3u64
+            let want_tid: u64 = rt_load_u64(green_test_helper_sched(0u64), GSCHED_OWNER_TID)
+            assert want_tid != 0u64 && want_tid != pool_tid()
+            let live = SpikeProbe {}
+            let live_a: u64 = spike_probe_addr(live)
+            let ran_tid = SpikeProbe {}
+            let ran_tid_a: u64 = spike_probe_addr(ran_tid)
+            assert green_test_spawn_on_helper(0u64, live_a, || -> () {
+                std.rt.atomic_store_at<u64>(ran_tid_a, pool_tid(), std.sync.Ordering.Release)
+            })
+            green_test_wait_live_zero(live_a)
+            assert std.rt.atomic_load_at<u64>(ran_tid_a, std.sync.Ordering.Acquire) == want_tid
+        })
+        assert cst == 0i32
+    })
+    assert st_ample == 0i32
+
+    // 2. Parent's helpers exhaust BLK_BUDGET_OFF -> forked child gets 0 helpers and runs job locally.
+    let (st_exhaust, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        let _ = rt_sanitize_flags()
+        let page: u64 = pool_page()
+        assert page != 0u64 && pool_state() == POOL_IDLE
+        // Budget 4 = slot 0 + 3 parent helpers; inherited BLK_BUDGET_USED_OFF == 3 leaves 0 room in child.
+        std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 4u64, std.sync.Ordering.SeqCst)
+        assert green_helpers_ensure() == 3u64
+        let (cst, _) = green_test_child(|| -> () {
+            assert green_helpers_ensure() == 0u64
+            // Fallback: caller runs the job locally on its own carrier.
+            let local_ran = SpikeProbe {}
+            let local_ran_a: u64 = spike_probe_addr(local_ran)
+            let sched: u64 = green_sched_new()
+            assert sched != 0u64
+            let me: u64 = pool_tid()
+            assert green_sched_spawn(sched, || -> () {
+                std.rt.atomic_store_at<u64>(local_ran_a, pool_tid(), std.sync.Ordering.Release)
+            })
+            let (ok, _) = green_sched_run_all(sched)
+            assert ok
+            green_sched_destroy(sched)
+            assert std.rt.atomic_load_at<u64>(local_ran_a, std.sync.Ordering.Acquire) == me
+        })
+        assert cst == 0i32
+    })
+    assert st_exhaust == 0i32
+
+    // 3. A trap inside a remotely started task terminates the process with the usual trap report.
+    let (st_trap, msg_trap) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        assert green_helpers_ensure() == 1u64
+        let live = SpikeProbe {}
+        let live_a: u64 = spike_probe_addr(live)
+        assert green_test_spawn_on_helper(0u64, live_a, || -> () {
+            rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+        })
+        green_test_wait_live_zero(live_a)
+    })
+    assert (st_trap & 127i32) == 0i32 && ((st_trap >> 8i32) & 255i32) == 101i32
+    assert msg_trap.contains("blood trap: requires_violation")
 }
