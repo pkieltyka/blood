@@ -50,21 +50,29 @@ priv fn green_child_empty_pool_scope(nested_ok: std.sync.Atomic<u64>) {
     }
 }
 
-priv fn green_child_pool_fork() {
-    provide { std.tasks.PoolTasks } {
+priv fn green_child_empty_offpool_scope(nested_ok: std.sync.Atomic<u64>) {
+    provide { std.rt.OffPoolTasks } {
         scope {
-            let p = fork { 1u64 }
-            let _ = p.join_ok()
+            nested_ok.store(1u64, std.sync.Ordering.Release)
         }
     }
 }
 
-priv fn green_child_offpool_fork() {
+priv fn green_child_pool_fork_only() {
+    provide { std.tasks.PoolTasks } {
+        let pf = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+        let t = Tasks.fork(pf, || -> () { () })
+        task_forget(move t)
+        // Deliberately skip `join` and `scope_exit(pf)` so ONLY the early fork trap passes.
+    }
+}
+
+priv fn green_child_offpool_fork_only() {
     provide { std.rt.OffPoolTasks } {
-        scope {
-            let p = fork { 1u64 }
-            let _ = p.join_ok()
-        }
+        let pf = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+        let t = Tasks.fork(pf, || -> () { () })
+        task_forget(move t)
+        // Deliberately skip `join` and `scope_exit(pf)` so ONLY the early fork trap passes.
     }
 }
 
@@ -197,7 +205,7 @@ test "GreenTasks: nested scopes, cap-1 child scope, width, and carrier_limit" {
     assert active.load(std.sync.Ordering.Acquire) == 0u64
 }
 
-test "GreenTasks: empty nested PoolTasks scope does not trap even with slot-0 hint set" {
+test "GreenTasks: empty nested PoolTasks and OffPoolTasks scopes do not trap even with slot-0 hint set" {
     if !green_tasks_supported() { return () }
     // First run a normal PoolTasks scope so slot-0 hint may be set on this thread.
     provide { std.tasks.PoolTasks } {
@@ -206,41 +214,40 @@ test "GreenTasks: empty nested PoolTasks scope does not trap even with slot-0 hi
             assert t.join_ok() == 1u64
         }
     }
-    // Empty nested PoolTasks scope inside a green task must NOT trap.
-    let nested_ok = std.sync.Atomic<u64>.new(0u64)
+    // Empty nested PoolTasks and OffPoolTasks scopes inside green tasks must NOT trap.
+    let pool_nested_ok = std.sync.Atomic<u64>.new(0u64)
+    let offpool_nested_ok = std.sync.Atomic<u64>.new(0u64)
     provide { std.tasks.GreenTasks } {
         scope {
-            let t = fork {
-                green_child_empty_pool_scope(nested_ok)
-            }
-            t.join_ok()
+            let t1 = fork { green_child_empty_pool_scope(pool_nested_ok) }
+            let t2 = fork { green_child_empty_offpool_scope(offpool_nested_ok) }
+            t1.join_ok()
+            t2.join_ok()
         }
     }
-    assert nested_ok.load(std.sync.Ordering.Acquire) == 1u64
+    assert pool_nested_ok.load(std.sync.Ordering.Acquire) == 1u64
+    assert offpool_nested_ok.load(std.sync.Ordering.Acquire) == 1u64
 }
 
-test "GreenTasks: PoolTasks/OffPoolTasks fork, pool joins, and wrong-layer Deterministic fork trap on carrier" {
+test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-layer Deterministic fork trap on carrier" {
     if !green_tasks_supported() { return () }
     provide { std.os.Libc, std.test.TrapChild } {
-        // Forking under nested PoolTasks inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Early fork check under nested PoolTasks inside a green carrier must trap at det_owner_check
+        // (without running join or scope_exit, so a later trap cannot satisfy the test).
+        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
             provide { std.tasks.GreenTasks } {
                 scope {
-                    let t = fork {
-                        green_child_pool_fork()
-                    }
+                    let t = fork { green_child_pool_fork_only() }
                     t.join_ok()
                 }
             }
         })
 
-        // Forking under nested OffPoolTasks inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Early fork check under nested OffPoolTasks inside a green carrier must trap at det_owner_check.
+        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
             provide { std.tasks.GreenTasks } {
                 scope {
-                    let t = fork {
-                        green_child_offpool_fork()
-                    }
+                    let t = fork { green_child_offpool_fork_only() }
                     t.join_ok()
                 }
             }
@@ -286,8 +293,48 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool joins, and wrong-layer Deter
             }
         })
 
-        // Wrong-layer provide { Tasks.Deterministic } forking on a green frame must trap.
+        // Joining a completed OffPoolTasks handle inside a green carrier must trap.
         std.test.expect_trap(|| -> () {
+            let done = std.sync.WaitFlag.new()
+            defer done.close()
+            provide { std.rt.OffPoolTasks } {
+                scope {
+                    let p = fork {
+                        done.notify_all()
+                        11u64
+                    }
+                    let _ = done.wait_timeout(5_000_000_000u64)
+                    provide { std.tasks.GreenTasks } {
+                        scope {
+                            let _ = p.join_ok()
+                        }
+                    }
+                }
+            }
+        })
+
+        // Joining a pending OffPoolTasks handle inside a green carrier must trap.
+        std.test.expect_trap(|| -> () {
+            let gate = std.sync.WaitFlag.new()
+            defer gate.close()
+            provide { std.rt.OffPoolTasks } {
+                scope {
+                    let p = fork {
+                        let _ = gate.wait_timeout(5_000_000_000u64)
+                        13u64
+                    }
+                    provide { std.tasks.GreenTasks } {
+                        scope {
+                            let _ = p.join_ok()
+                        }
+                    }
+                    gate.notify_all()
+                }
+            }
+        })
+
+        // Wrong-layer provide { Tasks.Deterministic } forking on a green frame must trap at det_owner_check.
+        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
             provide { std.tasks.GreenTasks } {
                 scope {
                     provide { std.tasks.Tasks.Deterministic } {
@@ -896,4 +943,234 @@ test "GreenTasks: all, race, and with_timeout work under GreenTasks" {
     let to_ms: u64 = (std.rt.monotonic_ns() - t1) / 1_000_000u64
     assert slow_timed_out
     assert to_ms < 1_000u64
+}
+
+priv fn green_test_child_report(run: || -> ()) -> (i32, str) {
+    provide { std.os.Libc, std.test.TrapChild } {
+        try { std.test.child_report(run)? } catch { std.os.Errno { .. } => (0i32 - 1i32, "harness") }
+    }
+}
+
+priv fn green_parse_u64_prefix(b: std.Vec<u8>, start: u64) -> (u64, u64) {
+    let i: u64 = start
+    while i < b.len() && b[i] == 32u8 { i = i + 1u64 }
+    let val: u64 = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        val = val * 10u64 + (b[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    (val, i)
+}
+
+priv fn green_proc_rss_and_maps() -> (u64, u64) {
+    let rss: u64 = provide { std.sys.SystemFs } {
+        match try { std.sys.Fs.read("/proc/self/statm")? } {
+            .Ok(b) => {
+                let (_, next) = green_parse_u64_prefix(b, 0u64)
+                let (pages, _) = green_parse_u64_prefix(b, next)
+                pages
+            }
+            .Err(_) => 0u64
+        }
+    }
+    let maps: u64 = provide { std.sys.SystemFs } {
+        match try { std.sys.Fs.read("/proc/self/maps")? } {
+            .Ok(b) => {
+                let n: u64 = 0u64
+                for i in 0..b.len() {
+                    if b[i] == 10u8 { n = n + 1u64 }
+                }
+                n
+            }
+            .Err(_) => 0u64
+        }
+    }
+    (rss, maps)
+}
+
+test "GreenTasks: leaving a Cancel scope cancels an unjoined child waiting on CancelToken" {
+    if !green_tasks_supported() { return () }
+    let (st, msg) = green_test_child_report(|| -> () {
+        let t0 = std.rt.monotonic_ns()
+        let woke = std.sync.Atomic.new<u64>(0u64)
+        provide { GreenTasks } {
+            let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+            let tok = Tasks.token(frame)
+            task_forget(Tasks.fork(frame, || -> () {
+                if tok.wait_timeout(3_000_000_000u64) {
+                    let _ = woke.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+            }))
+            task_forget(Tasks.fork(frame, || -> () {
+                if tok.is_cancelled() {
+                    let _ = woke.fetch_add(10u64, std.sync.Ordering.AcqRel)
+                }
+            }))
+            let _ = std.rt.green_yield()
+            // Both children have run: the first waits on the token, the second saw no cancel.
+            assert woke.load(std.sync.Ordering.Acquire) == 0u64
+            Tasks.scope_exit(frame)
+        }
+        assert std.sync.Atomic.into_inner(move woke) == 1u64
+        assert std.rt.monotonic_ns() - t0 < 2_000_000_000u64
+    })
+    let _ = dbg(msg)
+    assert st == 0i32
+}
+
+test "GreenTasks: wrong-layer scope_exit traps for Deterministic, PoolTasks, OffPoolTasks, and GreenTasks" {
+    if !green_tasks_supported() { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        // Deterministic scope_exit on a green frame (`frame.sched != 0`).
+        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
+            provide { std.tasks.GreenTasks } {
+                let gf = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+                provide { std.tasks.Tasks.Deterministic } { Tasks.scope_exit(gf) }
+            }
+        })
+
+        // PoolTasks scope_exit on a green frame (`frame.sched != 0`).
+        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
+            provide { std.tasks.GreenTasks } {
+                let gf = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+                provide { std.tasks.PoolTasks } { Tasks.scope_exit(gf) }
+            }
+        })
+
+        // OffPoolTasks scope_exit on a green frame (`frame.sched != 0`).
+        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
+            provide { std.tasks.GreenTasks } {
+                let gf = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+                provide { std.rt.OffPoolTasks } { Tasks.scope_exit(gf) }
+            }
+        })
+
+        // GreenTasks scope_exit on a pool frame (`frame.sched == 0`) while on a carrier.
+        std.test.expect_trap_msg("std.tasks.det_owner_check", || -> () {
+            provide { std.tasks.GreenTasks } {
+                let gf = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+                provide { std.tasks.PoolTasks } {
+                    let pf = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+                    provide { std.tasks.GreenTasks } { Tasks.scope_exit(pf) }
+                }
+                Tasks.scope_exit(gf)
+            }
+        })
+    }
+}
+
+test "GreenTasks: cap-1 scope admits a fork after cancel without deadlocking" {
+    if !green_tasks_supported() { return () }
+    // Closed cap-1 scope: child 1 holds the only slot and waits for child 2; once the scope
+    // is cancelled, owner's fork of child 2 must bypass the cap instead of deadlocking.
+    let child2_ran = std.sync.WaitFlag.new()
+    defer child2_ran.close()
+    let both_done = std.sync.Atomic.new<u64>(0u64)
+    provide { std.tasks.GreenTasks } {
+        let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .Some(1u64))
+        let tok = Tasks.token(frame)
+        task_forget(Tasks.fork(frame, || -> () {
+            let ok = child2_ran.wait_timeout(2_000_000_000u64)
+            if ok { let _ = both_done.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+        }))
+        let _ = std.rt.green_yield()
+        // Cancel the scope while child 1 still occupies slot 1/1.
+        Tasks.cancel(tok)
+        task_forget(Tasks.fork(frame, || -> () {
+            child2_ran.notify_all()
+            let _ = both_done.fetch_add(10u64, std.sync.Ordering.AcqRel)
+        }))
+        Tasks.scope_exit(frame)
+    }
+    assert both_done.load(std.sync.Ordering.Acquire) == 11u64
+}
+
+test "GreenTasks: 2,000 sequential outermost scopes destroy carriers and retire hubs with flat memory and mappings" {
+    if !green_tasks_supported() { return () }
+    let (st, msg) = green_test_child_report(|| -> () {
+        // Warm up once before measuring baseline RSS and /proc/self/maps line count.
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let _ = scope_token()
+                let t = fork {
+                    let tok = Tasks.scope_context(.None)
+                    if tok.is_cancelled() { 0u64 } else { 1u64 }
+                }
+                assert t.join_ok() == 1u64
+            }
+        }
+        assert !std.rt.green_on_carrier() && std.rt.green_active_sched() == 0u64
+        let (rss0, maps0) = green_proc_rss_and_maps()
+        for i in 0..2000u64 {
+            let got: u64 = provide { std.tasks.GreenTasks } {
+                scope {
+                    let _ = scope_token()
+                    let t = fork {
+                        let tok = Tasks.scope_context(.None)
+                        if tok.is_cancelled() { 0u64 } else { i + 1u64 }
+                    }
+                    t.join_ok()
+                }
+            }
+            assert got == i + 1u64
+        }
+        assert !std.rt.green_on_carrier() && std.rt.green_active_sched() == 0u64
+        let (rss1, maps1) = green_proc_rss_and_maps()
+        let rss_growth: u64 = if rss1 > rss0 { rss1 - rss0 } else { 0u64 }
+        let maps_growth: u64 = if maps1 > maps0 { maps1 - maps0 } else { 0u64 }
+        assert rss_growth < 1024u64
+        assert maps_growth < 32u64
+    })
+    let _ = dbg(msg)
+    assert st == 0i32
+}
+
+priv fn green_join_storm(rounds: u64) -> u64 {
+    let handles = std.sync.Channel.new<(u64, u64)>(1u64)
+    let answers = std.sync.Channel.new<u64>(1u64)
+    let done = 0u64
+    provide { PoolTasks } {
+        scope {
+            let joiner = fork {
+                for _ in 0..rounds {
+                    let got: Option<(u64, u64)> = try { handles.recv()? }
+                    match got {
+                        .Some((id, cell)) => {
+                            std.rt.task_native_join(id, cell)
+                            let _ = answers.send(std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire))
+                        }
+                        .None => { break }
+                    }
+                }
+            }
+            provide { GreenTasks } {
+                scope {
+                    for r in 0..rounds {
+                        let t = fork {
+                            let _ = std.rt.green_yield()
+                            for i in 0..(r * 7u64) % 900u64 { let _ = std.u64.black_box(i) }
+                            r
+                        }
+                        let _ = handles.send((t.inner.task_id, t.inner.cell))
+                        let state = try { answers.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+                        let same = t.join_ok() == r
+                        if same && state == TASK_BOX_DONE { done = done + 1u64 }
+                    }
+                }
+            }
+            joiner.join_ok()
+        }
+    }
+    handles.release()
+    answers.release()
+    done
+}
+
+test "GreenTasks: a system thread joining 20,000 green tasks as they end misses no completion" {
+    if !green_tasks_supported() { return () }
+    let (st, msg) = green_test_child_report(|| -> () {
+        assert green_join_storm(20_000u64) == 20_000u64
+    })
+    let _ = dbg(msg)
+    assert st == 0i32
 }
