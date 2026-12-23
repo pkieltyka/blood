@@ -1,0 +1,121 @@
+/// `std.tasks.spawn_each` when one of its tasks traps behind a real `@export` boundary. Only a
+/// `--cdylib` recovers from a trap (a program ends), so this builds one from this checkout's std
+/// and drives it from a C host. The trap must reach the caller and the library must stay usable.
+namespace blood.drive;
+
+priv const SPAWN_EACH_PROBE: str = """
+namespace std.tasks;
+
+/// Probe for `spawn_each` behind a real `@export` boundary.
+priv fn se_probe_check(ok: bool) { assert ok }
+
+/// Serves the items `1..=n` at a limit of 4 and returns their sum.
+@export("se_export_ok") fn se_export_ok(n: u64) -> u64 {
+    provide { PoolTasks } {
+        let at = std.sync.Atomic.new<u64>(0u64)
+        let sum = std.sync.Atomic.new<u64>(0u64)
+        spawn_each<u64>(4u64, || -> Option<u64> {
+            let id = at.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            if id <= n { .Some(id) } else { .None }
+        }, |move id: u64| -> () { let _ = sum.fetch_add(id, std.sync.Ordering.AcqRel) }, |_id: u64| -> () { })
+        sum.load(std.sync.Ordering.Acquire)
+    }
+}
+
+/// One item's task traps in `next` (0), `finish` (1) or `run` (2 to 5) while the first waits for a
+/// cancel. Meanwhile the loop waits for that task's answer (0), for a `next` that waits for a cancel
+/// (1, 2), or for a free place (3), or gets a new item every millisecond (4). In case 5 the limit
+/// is 1 and the first item itself traps after its answer.
+@export("se_export_trap") fn se_export_trap(at: u64) -> u64 {
+    provide { PoolTasks } {
+        let n = std.sync.Atomic.new<u64>(0u64)
+        let never = std.sync.WaitFlag.new()
+        let bad: u64 = if at == 5u64 { 1u64 } else { 2u64 }
+        let limit: u64 = if at == 3u64 { 2u64 } else if at == 4u64 { 64u64 } else if at == 5u64 { 1u64 } else { 4u64 }
+        spawn_each<u64>(limit, || -> Option<u64> {
+            let id = n.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            se_probe_check(at != 0u64 || id != bad)
+            if (at == 1u64 || at == 2u64) && id == 3u64 { let _ = never.wait_cancel(.Some(8_000_000_000u64)); return .None }
+            if at == 4u64 { let _ = never.wait_timeout(1_000_000u64) }
+            .Some(id)
+        }, |move id: u64| -> () { se_probe_check(at != 1u64 || id != bad) }, |id: u64| -> () {
+            se_probe_check(at < 2u64 || id != bad)
+            if id == 1u64 { let _ = never.wait_cancel(.Some(8_000_000_000u64)) }
+        })
+        1u64
+    }
+}
+"""
+
+/// The C host: each case 20 times, with a healthy call after each trap. The waiting tasks give up
+/// after 8 s, so a trap that does not cancel them, or a loop that misses it, is too late or hangs.
+priv const SPAWN_EACH_HOST: str = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+typedef uint64_t (*f1)(uint64_t);
+typedef const char *(*str_fn)(void);
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+int main(int argc, char **argv) {
+  if (argc < 2) return 1;
+  alarm(60);
+  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+  if (!h) { fprintf(stderr, "dlopen: %s\\n", dlerror()); return 2; }
+  f1 ok = (f1)dlsym(h, "se_export_ok"), trap = (f1)dlsym(h, "se_export_trap");
+  str_fn msg = (str_fn)dlsym(h, "blood_last_trap_msg");
+  if (!ok || !trap || !msg) return 3;
+  if (ok(1000) != 500500) return 4;
+  for (uint64_t at = 0; at < 6; at++) {
+    double worst = 0;
+    for (int i = 0; i < 20; i++) {
+      double t0 = now();
+      if (trap(at) != 0 || !strstr(msg(), "assertion_failed")) { fprintf(stderr, "case %d: no trap: %s\\n", (int)at, msg()); return 10 + (int)at; }
+      double ms = now() - t0;
+      if (ms > worst) worst = ms;
+      if (ok(100) != 5050) return 30 + (int)at;
+    }
+    printf("case %d worst_ms=%.1f\\n", (int)at, worst); fflush(stdout);
+    if (worst > 5000) return 20 + (int)at;
+  }
+  printf("OK spawn-each traps=120 host=alive\\n");
+  return 0;
+}
+"""
+
+test "cdylib: a task of spawn_each that traps ends the loop, raises the trap in the caller and leaves the library usable" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !std.os.linux() { return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        drive_copy_std(dir)?
+        hot_build_write("$dir/std/tasks_spawn_each_probe.blood", SPAWN_EACH_PROBE)?
+        hot_build_write("$dir/workspace.blood", "Workspace { members: [\".\", \"std\"] }\n")?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"spawn_each_export\"\n    src: \"src\"\n}\n")?
+        hot_build_write("$dir/src/lib.blood", "namespace spawn_each_export;\nfn unused() -> u64 { 0u64 }\n")?
+        let lib_path = "$dir/libspawn_each_export.so"
+        let inv = parse_args(["build", "--dev", "--cdylib", "std.tasks", "-o", lib_path.clone()], "$dir/db", blood.diag.RenderFormat.Compact)?
+        let rep = tgt_run(inv, dir)?
+        if rep.code != 0u8 { std.os.eprint(rep.text)? }
+        assert rep.code == 0u8
+        hot_build_write("$dir/host.c", SPAWN_EACH_HOST)?
+        let cc = std.sys.command(blood.drive_core.cc_program())
+        for arg in ["-std=c11", "-O2", "$dir/host.c", "-o", "$dir/host", "-ldl"] { std.sys.arg(mut cc, arg) }
+        let cc_out = std.sys.Process.run_status(cc)?
+        if !(cc_out.status is std.sys.Exit.Code { code: 0 }) { std.os.eprint(cc_out.stderr)? }
+        assert cc_out.status is std.sys.Exit.Code { code: 0 }
+        let run = std.sys.command("/usr/bin/env")
+        for arg in ["BLOOD_RT_NOCACHE=1", "BLOOD_RT_SCRUB=1", "$dir/host", lib_path] { std.sys.arg(mut run, arg) }
+        std.sys.timeout(mut run, 70_000_000_000u64)
+        let out = std.sys.Process.run_status(run)?
+        if !(out.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.eprint("spawn_each host exit ${blood.drive_core.exit_code(out.status)}\n${out.stdout}${out.stderr}\n") ?? ()
+        }
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert out.stdout.contains("OK spawn-each traps=120 host=alive")
+    }
+}

@@ -1,0 +1,284 @@
+/// Tests of [[spawn_each]] on [[GreenTasks]] and [[PoolTasks]]. `tasks_det_tests` runs it on VM fibers.
+namespace std.tasks;
+
+/// An item that must be finished exactly once, like a connection.
+priv linear struct SeItem { id: u64 }
+
+priv fn se_load(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
+priv fn se_add(a: std.sync.Atomic<u64>, n: u64) -> u64 { a.fetch_add(n, std.sync.Ordering.AcqRel) }
+
+/// The clock, or 0 on VM fibers, which have a virtual one and cannot hang unseen.
+priv fn se_now() -> u64 { if std.rt.fibers_active() { 0u64 } else { std.rt.monotonic_ns() } }
+
+/// [[scope_cancelled]] is always false on the VM, so this asks the layer.
+priv fn se_is_cancelled() -> bool needs { Tasks } { Tasks.is_cancelled(Tasks.scope_context(.None)) }
+
+/// `next` for the items `0..n`.
+priv fn se_next(at: std.sync.Atomic<u64>, n: u64) -> Option<SeItem> {
+    let id = se_add(at, 1u64)
+    if id < n { .Some(SeItem { id }) } else { .None }
+}
+priv fn se_finish(move item: SeItem, ended: std.sync.Atomic<u64>) {
+    let SeItem { id } = item
+    let _ = se_add(ended, id + 1u64)
+}
+
+/// Every one of 200 items runs and finishes once, and at most `limit` run at a time. Returns the most seen at a time.
+priv fn se_counts(limit: u64) -> u64 needs { Tasks } {
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let now = std.sync.Atomic.new<u64>(0u64)
+    let peak = std.sync.Atomic.new<u64>(0u64)
+    let ran = std.sync.Atomic.new<u64>(0u64)
+    let ended = std.sync.Atomic.new<u64>(0u64)
+    spawn_each<SeItem>(limit, || -> Option<SeItem> { se_next(at, 200u64) }, |move item: SeItem| -> () { se_finish(move item, ended) }, |item: SeItem| -> () {
+        comb_enter(now, peak)
+        defer comb_leave(now)
+        let _ = try { sleep(std.time.nanos(50_000u64))? }
+        let _ = se_add(ran, item.id + 1u64)
+    })
+    assert se_load(ran) == 20100u64 && se_load(ended) == 20100u64
+    assert se_load(at) == 201u64 && se_load(now) == 0u64
+    assert se_load(peak) <= limit
+    se_load(peak)
+}
+
+/// At the limit `next` is not called; when one task ends, it is.
+priv fn se_limit_holds_next() needs { Tasks } {
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let ended = std.sync.Atomic.new<u64>(0u64)
+    let first = std.sync.WaitFlag.new()
+    let rest = std.sync.WaitFlag.new()
+    let full = std.sync.Latch.new(2u64)
+    scope {
+        let server = fork {
+            spawn_each<SeItem>(2u64, || -> Option<SeItem> { se_next(at, 3u64) }, |move item: SeItem| -> () { se_finish(move item, ended) }, |item: SeItem| -> () {
+                if item.id < 2u64 { full.count_down() }
+                let _ = if item.id == 0u64 { first.wait_timeout(5_000_000_000u64) } else { rest.wait_timeout(5_000_000_000u64) }
+            })
+        }
+        let filled = full.wait_timeout(std.time.seconds(5))
+        let _ = try { sleep(std.time.millis(20))? }
+        let at_limit = se_load(at)
+        first.notify_all()
+        let t0 = se_now()
+        while se_load(at) < 3u64 && se_now() - t0 < 5_000_000_000u64 { let _ = try { sleep(std.time.millis(1))? } }
+        let after = se_load(at)
+        rest.notify_all()
+        server.join_ok()
+        assert filled && at_limit == 2u64 && after == 3u64
+    }
+    assert se_load(ended) == 6u64
+}
+
+/// Cancels the enclosing scope while `next` waits (`at_limit` false) or while the loop waits for a place.
+/// Everything ends quickly, every item is finished, and `next` is not called again.
+priv fn se_cancel(at_limit: bool) needs { Tasks } {
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let ended = std.sync.Atomic.new<u64>(0u64)
+    let saw = std.sync.Atomic.new<u64>(0u64)
+    let never = std.sync.WaitFlag.new()
+    let up = std.sync.Latch.new(3u64)
+    let limit = if at_limit { 3u64 } else { 10u64 }
+    let t0 = se_now()
+    scope {
+        let tok = scope_token()
+        let canceller = fork {
+            let _ = up.wait_timeout(std.time.seconds(5))
+            // Time for the loop to reach its wait.
+            let _ = try { sleep(std.time.millis(20))? }
+            tok.cancel()
+        }
+        spawn_each<SeItem>(limit, || -> Option<SeItem> {
+            let id = se_add(at, 1u64)
+            if id < 3u64 { return .Some(SeItem { id }) }
+            let _ = never.wait_cancel(.Some(5_000_000_000u64))
+            .None
+        }, |move item: SeItem| -> () { se_finish(move item, ended) }, |_item: SeItem| -> () {
+            up.count_down()
+            let _ = never.wait_cancel(.Some(5_000_000_000u64))
+            if se_is_cancelled() { let _ = se_add(saw, 1u64) }
+        })
+        canceller.join_ok()
+    }
+    assert se_now() - t0 < 3_000_000_000u64
+    assert se_load(saw) == 3u64 && se_load(ended) == 6u64
+    assert se_load(at) == (if at_limit { 3u64 } else { 4u64 })
+}
+
+/// `.None` ends the loop, and the running tasks go on to their end without a cancel.
+priv fn se_stop_lets_run() needs { Tasks } {
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let ended = std.sync.Atomic.new<u64>(0u64)
+    let calm = std.sync.Atomic.new<u64>(0u64)
+    spawn_each<SeItem>(8u64, || -> Option<SeItem> { se_next(at, 4u64) }, |move item: SeItem| -> () { se_finish(move item, ended) }, |_item: SeItem| -> () {
+        let slept = try { sleep(std.time.millis(20))? }
+        if slept is .Ok(_) && !se_is_cancelled() { let _ = se_add(calm, 1u64) }
+    })
+    assert se_load(calm) == 4u64 && se_load(ended) == 10u64
+}
+
+/// A task that cancels its own scope, or forks into one, does not touch its siblings.
+priv fn se_own_scope() needs { Tasks } {
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let ended = std.sync.Atomic.new<u64>(0u64)
+    let sum = std.sync.Atomic.new<u64>(0u64)
+    spawn_each<SeItem>(4u64, || -> Option<SeItem> { se_next(at, 20u64) }, |move item: SeItem| -> () { se_finish(move item, ended) }, |item: SeItem| -> () {
+        let id = item.id
+        scope {
+            let a = fork { id }
+            let b = fork { 1u64 }
+            let _ = se_add(sum, a.join_ok() + b.join_ok())
+        }
+        Tasks.cancel(Tasks.scope_context(.None))
+    })
+    assert se_load(at) == 21u64 && se_load(ended) == 210u64 && se_load(sum) == 210u64
+}
+
+/// In a scope that is cancelled already, `next` is never called.
+priv fn se_cancelled_before() needs { Tasks } {
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let ended = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        scope_token().cancel()
+        spawn_each<SeItem>(4u64, || -> Option<SeItem> { se_next(at, 20u64) }, |move item: SeItem| -> () { se_finish(move item, ended) }, |_item: SeItem| -> () { })
+    }
+    assert se_load(at) == 0u64 && se_load(ended) == 0u64
+}
+
+/// Resident pages and mappings after 10% and 100% of `n` items, at a limit of 50.
+priv fn se_flat(n: u64) -> (u64, u64) needs { Tasks } {
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let ended = std.sync.Atomic.new<u64>(0u64)
+    let rss0 = std.sync.Atomic.new<u64>(0u64)
+    let maps0 = std.sync.Atomic.new<u64>(0u64)
+    spawn_each<SeItem>(50u64, || -> Option<SeItem> {
+        let got = se_next(at, n)
+        if se_load(at) == n / 10u64 {
+            let (r, m) = green_proc_rss_and_maps()
+            rss0.store(r, std.sync.Ordering.Release)
+            maps0.store(m, std.sync.Ordering.Release)
+        }
+        got
+    }, |move item: SeItem| -> () { se_finish(move item, ended) }, |item: SeItem| -> () {
+        if item.id % 7u64 == 0u64 { let _ = try { sleep(std.time.nanos(1_000u64))? } }
+    })
+    assert se_load(ended) == n * (n + 1u64) / 2u64
+    let (r1, m1) = green_proc_rss_and_maps()
+    let (r0, m0) = (se_load(rss0), se_load(maps0))
+    assert r0 > 0u64
+    (if r1 > r0 { r1 - r0 } else { 0u64 }, if m1 > m0 { m1 - m0 } else { 0u64 })
+}
+
+test "spawn_each on GreenTasks: every item once, up to the limit" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } { assert se_counts(5u64) == 5u64 && se_counts(1u64) == 1u64 }
+}
+test "spawn_each on PoolTasks: every item once, up to the limit" { provide { PoolTasks } { let _ = se_counts(5u64) + se_counts(1u64) } }
+
+test "spawn_each on GreenTasks: at the limit next waits for a place" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } { se_limit_holds_next() }
+}
+test "spawn_each on PoolTasks: at the limit next waits for a place" { provide { PoolTasks } { se_limit_holds_next() } }
+
+test "spawn_each on GreenTasks: a cancel ends a waiting next, a full limit and every task" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } { se_cancel(false); se_cancel(true); se_cancelled_before() }
+}
+test "spawn_each on PoolTasks: a cancel ends a waiting next, a full limit and every task" {
+    provide { PoolTasks } { se_cancel(false); se_cancel(true); se_cancelled_before() }
+}
+
+test "spawn_each on GreenTasks: None lets running tasks end, and each has its own scope" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } { se_stop_lets_run(); se_own_scope() }
+}
+test "spawn_each on PoolTasks: None lets running tasks end, and each has its own scope" { provide { PoolTasks } { se_stop_lets_run(); se_own_scope() } }
+
+/// The accept loop of [[spawn_each]]'s doc comment, for `n` connections: each gets its byte back.
+priv fn se_accept_loop(n: u64) -> u64 needs { Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 64 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let good = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        let clients = fork {
+            for i in 0..n {
+                let _ = try {
+                    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                    defer std.sys.Net.close_quiet(move c)
+                    std.sys.Net.send(c, [i.to_u8()])?
+                    let rx = std.bytes.Bytes.new()
+                    if std.sys.Net.recv(c, mut rx)? == 1u64 && rx.view_of().eq([i.to_u8()]) { let _ = se_add(good, 1u64) }
+                }
+            }
+        }
+        spawn_each<std.os.Fd>(4u64, || -> Option<std.os.Fd> {
+            if se_add(at, 1u64) >= n { return .None }
+            try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        }, |move conn: std.os.Fd| -> () {
+            std.sys.Net.close_quiet(move conn)
+        }, |conn: std.os.Fd| -> () {
+            let _ = try {
+                let rx = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv(conn, mut rx)?
+                std.sys.Net.send(conn, rx.view_of())?
+            }
+        })
+        clients.join_ok()
+    }
+    se_load(good)
+}
+test "spawn_each on PoolTasks: serves connections as an accept loop" {
+    provide { PoolTasks, std.sys.Net.Live } { assert se_accept_loop(20u64)? == 20u64 }
+}
+
+test "spawn_each on GreenTasks and PoolTasks: 100,000 items keep memory flat" {
+    if !green_tasks_supported() { return }
+    let (st, msg) = green_test_child_report(|| -> () {
+        let (pages, maps) = provide { GreenTasks } { se_flat(100_000u64) }
+        assert pages < 1024u64 && maps < 32u64
+        let (pool_pages, pool_maps) = provide { PoolTasks } { se_flat(100_000u64) }
+        assert pool_pages < 1024u64 && pool_maps < 32u64
+    })
+    let _ = dbg(msg)
+    assert st == 0i32
+}
+
+test "spawn_each: a trap in run, next or finish ends the program, and a limit of 0 is refused" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        for at in 0..3u64 {
+            if green_tasks_supported() { std.test.expect_trap_kind(std.test.TrapKind.AssertionFailed, || -> () { provide { GreenTasks } { se_trap(at) } }) }
+            std.test.expect_trap_kind(std.test.TrapKind.AssertionFailed, || -> () { provide { PoolTasks } { se_trap(at) } })
+        }
+        std.test.expect_trap_msg("requires_violation", || -> () {
+            provide { PoolTasks } { spawn_each<u64>(0u64, || -> Option<u64> { .None }, |move _i: u64| -> () { }, |_i: u64| -> () { }) }
+        })
+    }
+}
+priv fn se_trap(at: u64) needs { Tasks } {
+    let n = std.sync.Atomic.new<u64>(0u64)
+    let ended = std.sync.Atomic.new<u64>(0u64)
+    spawn_each<SeItem>(3u64, || -> Option<SeItem> { let got = se_next(n, 9u64); comb_assert(at != 0u64 || se_load(n) < 3u64); got }, |move item: SeItem| -> () {
+        let last = item.id == 2u64
+        se_finish(move item, ended)
+        comb_assert(at != 1u64 || !last)
+    }, |item: SeItem| -> () { comb_assert(at != 2u64 || item.id != 2u64) })
+}
+
+test "spawn_each inside a recoverable export: works, and a trapped task that never answers ends the loop" {
+    let saved = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+    defer std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, saved)
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    provide { PoolTasks } {
+        let _ = se_counts(5u64)
+        let more = std.sync.Channel.new<bool>(1u64)
+        let live = ScopeCell { cell: 1u64 | (3u64 << std.rt.LIVE_TRAP_SHIFT) }
+        scope {
+            assert !spawn_each_more(more, cell_addr(live), scope_token())
+            assert scope_cancelled()
+        }
+        std.sync.Channel.release(move more)
+    }
+}
