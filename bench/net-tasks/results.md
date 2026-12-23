@@ -65,6 +65,9 @@ server every 5 ms (local, not in this repository). It shows:
   of two runs at 60,000/s had a p99 of 10 ms, and one of two at 50,000/s 92 ms, when the second thread was busy
   for longer.
 
+The planned run with 38 ms stays unexplained: the second thread was only 1 % busy, and there is no record of
+that run. Work in the shared cache could have caused it, but that was not tested on its own.
+
 Pausing the server on purpose gave shorter stretches. After 30 ms (two runs each) the last late request was
 due 0.33 to 0.34 s after the first with `GreenTasks` and 0.6 to 0.7 s with Go, after 100 ms (one run
 each) 0.8 s and 1.3 s.
