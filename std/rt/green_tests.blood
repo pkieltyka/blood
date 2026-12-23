@@ -2334,3 +2334,140 @@ test "green fork: a forked child wakes a word cleanly even while another thread 
     let (st_off, _) = green_test_child(|| -> () { assert green_fork_wake_hammer_child(500u64, false) == 0i32 })
     assert st_pub == 0i32 && st_off == 0i32
 }
+
+priv fn green_root_yield_fairness_child(how: u64) {
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    let (pf, ps, pt) = green_carrier_enter(sched)
+    let done = SpikeProbe {}
+    let done_a: u64 = spike_probe_addr(done)
+    let word = SpikeProbe {}
+    let word_a: u64 = spike_probe_addr(word)
+    assert green_sched_spawn(sched, || -> () {
+        if how == 0u64 {
+            park_point(word_a, 0u32, .Some(1_000_000u64))
+        } else {
+            park_point(word_a, 0u32, .None)
+        }
+        std.rt.atomic_store_at<u64>(done_a, 1u64, std.sync.Ordering.Release)
+    })
+    if how == 2u64 {
+        assert green_sched_spawn(sched, || -> () {
+            while std.rt.atomic_load_at<u64>(done_a, std.sync.Ordering.Acquire) == 0u64 {
+                let _ = green_yield()
+            }
+        })
+    }
+    let _ = green_yield()
+    let wctx: u64 = rt_alloc(40u64)
+    let tid: u64 = 0u64
+    if how != 0u64 {
+        rt_store_u64(wctx, 0u64, word_a)
+        rt_store_u64(wctx, 8u64, 2_000_000u64)
+        rt_store_u64(wctx, 16u64, 0u64)
+        rt_store_u64(wctx, 24u64, 1u64)
+        rt_store_u64(wctx, 32u64, 0u64)
+        let waker_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.delayed_wake_entry()) }
+        assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(waker_fp), thread_ptr(wctx)) } == 0i32
+    }
+    let t0: u64 = std.rt.monotonic_ns()
+    while std.rt.atomic_load_at<u64>(done_a, std.sync.Ordering.Acquire) == 0u64
+        && std.rt.monotonic_ns() - t0 < 500_000_000u64
+    {
+        let _ = green_yield()
+    }
+    let served: bool = std.rt.atomic_load_at<u64>(done_a, std.sync.Ordering.Acquire) == 1u64
+    green_carrier_exit(sched, pf, ps, pt)
+    if tid != 0u64 {
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+    }
+    rt_free(wctx)
+    let (drain_ok, _) = green_sched_run_all(sched)
+    green_sched_destroy(sched)
+    assert served && drain_ok
+}
+
+test "green fairness: a root that only yields still serves timers and remote wakes" {
+    if !green_tests_ready("root_yield_fairness") { return }
+    for how in 0..3u64 {
+        let (st, _) = green_test_child(|| -> () { green_root_yield_fairness_child(how) })
+        assert st == 0i32
+    }
+}
+
+priv fn green_owed_blocking_worker_child(how: u64) {
+    // Fresh pool page with no rescue thread; a blocking worker exits before taking a queued job,
+    // so only a waiting thread calling `pool_block_hint()` after a wait slice can start its replacement.
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+    let page: u64 = pool_page()
+    assert page != 0u64 && pool_state() == POOL_IDLE
+    std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 8u64, std.sync.Ordering.SeqCst)
+    pool_st(page + BLK_CAP_OFF, 2u64)
+    let b: u64 = rt_alloc(320u64)
+    assert b != 0u64
+    for i in 0..40u64 { rt_store_u64(b, i * 8u64, 0u64) }
+    let lh: u64 = b
+    let lj: u64 = b + 64u64
+    let started: u64 = b + 128u64
+    let parked: u64 = b + 192u64
+    let word: u64 = b + 256u64
+    std.rt.atomic_store_at<u64>(lh, 1u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(lj, 1u64, std.sync.Ordering.SeqCst)
+    let (hc, he, hp) = rt_job_parts_fn(|| -> () {
+        std.rt.atomic_store_at<u32>(started, 1u32, std.sync.Ordering.SeqCst)
+        while std.rt.atomic_load_at<u32>(parked, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        let t0: u64 = std.rt.monotonic_ns()
+        while std.rt.monotonic_ns() - t0 < 30_000_000u64 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        pool_lock_no_hint(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+        pool_st(page + BLK_TOTAL_OFF, pool_ld(page + BLK_TOTAL_OFF) - 1u64)
+        blocking_spawn_fail_arm_locked(page)
+        std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+        while std.rt.atomic_load_at<u32>(word, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+    })
+    assert blocking_fork(lh, hc, he, hp) is .Ok(_)
+    while std.rt.atomic_load_at<u32>(started, std.sync.Ordering.Acquire) == 0u32 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    pool_lock_no_hint(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    pool_st(page + BLK_TOTAL_OFF, pool_ld(page + BLK_TOTAL_OFF) + 1u64)
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    let (jc, je, jp) = rt_job_parts_fn(|| -> () {
+        std.rt.atomic_store_at<u32>(word, 1u32, std.sync.Ordering.SeqCst)
+        std.rt.wake_all_u32(word)
+    })
+    assert blocking_fork(lj, jc, je, jp) is .Ok(_)
+
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    if how == 0u64 {
+        assert green_sched_spawn(sched, || -> () {
+            std.rt.atomic_store_at<u32>(parked, 1u32, std.sync.Ordering.SeqCst)
+            park_point(word, 0u32, .None)
+        })
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok
+    } else {
+        let (pf, ps, pt) = green_carrier_enter(sched)
+        std.rt.atomic_store_at<u32>(parked, 1u32, std.sync.Ordering.SeqCst)
+        park_point(word, 0u32, .None)
+        green_carrier_exit(sched, pf, ps, pt)
+    }
+    green_sched_destroy(sched)
+    let _ = std.u64.black_box(he)
+    let _ = std.u64.black_box(je)
+    assert std.rt.atomic_load_at<u32>(word, std.sync.Ordering.Acquire) == 1u32
+}
+
+test "green idle: an idle carrier slices waits and calls pool_block_hint to start owed blocking workers" {
+    if !green_tests_ready("idle_owed_blocking_worker") { return }
+    for how in 0..2u64 {
+        let (st, _) = green_test_child(|| -> () { green_owed_blocking_worker_child(how) })
+        assert st == 0i32
+    }
+}

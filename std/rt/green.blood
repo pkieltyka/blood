@@ -237,8 +237,10 @@ priv const GSCHED_TIMER_LEN: u64 = GSCHED_INBOX_HEAD + 56u64;
 priv const GSCHED_TIMER_CAP: u64 = GSCHED_INBOX_HEAD + 64u64;
 /// Head of the doubly-linked list of all live non-root tasks owned by this scheduler.
 priv const GSCHED_ALL_HEAD: u64 = GSCHED_INBOX_HEAD + 72u64;
+/// Persisted resume counter since last inbox/timer poll so root yield loops also poll every 64 resumes.
+priv const GSCHED_SINCE_POLL: u64 = GSCHED_INBOX_HEAD + 80u64;
 /// Embedded `GreenTask` record for the carrier's root waiter (16-byte aligned).
-priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 80u64;
+priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 96u64;
 priv const GSCHED_BYTES: u64 = GSCHED_ROOT_TASK + GTASK_BYTES;
 
 /// Byte `i` of `"x86_Thread_features:"` (length 20), used by [[green_shstk_scan_step]].
@@ -1261,7 +1263,7 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
     let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
     let ok: bool = true;
     let steps: u64 = 0u64;
-    let since_poll: u64 = 0u64;
+    let since_poll: u64 = rt_load_u64(sched, GSCHED_SINCE_POLL);
     while true {
         if since_poll >= 64u64 {
             let _ = green_inbox_drain(sched);
@@ -1296,12 +1298,34 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
             let _ = std.rt.atomic_fetch_add_at<u64>(sched + GSCHED_IDLE_WAITS, 1u64, std.sync.Ordering.Release);
             let next_dl: u64 = green_timer_peek_deadline(sched);
             let tok = enter_blocking(.Readiness);
+            // Re-read `pool_host_wait_slice_ns()` on every idle wait (changes as rescue threads
+            // start/stop), clamp to the smaller of the next timer and the slice, and call
+            // `pool_block_hint()` BEFORE `exit_blocking(tok)` when a non-zero slice times out: on a
+            // pool-worker carrier `pool_block_hint()` can hand off the worker's runnable token, so
+            // the blocking interval must still be open for `exit_blocking(tok)` to take it back
+            // before resuming tasks (not observable on a main-thread carrier). When `slice == 0`,
+            // sleep untimed without periodic wakeups.
+            let slice: u64 = pool_host_wait_slice_ns();
             if next_dl == 0u64 {
-                std.rt.park_u32_raw(sched + GSCHED_SLEEP_SEQ, seq)
+                if slice == 0u64 {
+                    std.rt.park_u32_raw(sched + GSCHED_SLEEP_SEQ, seq)
+                } else {
+                    park_u32_timeout_raw(sched + GSCHED_SLEEP_SEQ, seq, slice);
+                    if std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.Acquire) == seq {
+                        pool_block_hint()
+                    }
+                }
             } else {
                 let now: u64 = std.rt.monotonic_ns();
                 if next_dl > now {
-                    park_u32_timeout_raw(sched + GSCHED_SLEEP_SEQ, seq, next_dl - now)
+                    let rem: u64 = next_dl - now;
+                    let wait_ns: u64 = if slice != 0u64 && slice < rem { slice } else { rem };
+                    park_u32_timeout_raw(sched + GSCHED_SLEEP_SEQ, seq, wait_ns);
+                    if slice != 0u64
+                        && std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.Acquire) == seq
+                    {
+                        pool_block_hint()
+                    }
                 }
             }
             exit_blocking(tok);
@@ -1311,6 +1335,7 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
         // Always remove any armed timer before resuming `task` (or returning to root).
         green_timer_remove(sched, task);
         if wait_target != 0u64 && task == wait_target {
+            since_poll = since_poll + 1u64;
             break
         }
         steps = steps + 1u64;
@@ -1331,6 +1356,7 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
             green_ready_push(sched, task)
         }
     }
+    rt_store_u64(sched, GSCHED_SINCE_POLL, since_poll);
     rt_store_u64(sched, GSCHED_STEPS, rt_load_u64(sched, GSCHED_STEPS) + steps);
     (ok, steps)
 }
@@ -1622,6 +1648,7 @@ pub fn green_sched_new() -> u64 {
     rt_store_u64(sched, GSCHED_TIMER_LEN, 0u64);
     rt_store_u64(sched, GSCHED_TIMER_CAP, 0u64);
     rt_store_u64(sched, GSCHED_ALL_HEAD, 0u64);
+    rt_store_u64(sched, GSCHED_SINCE_POLL, 0u64);
     green_state_init_fresh(sched + GSCHED_ROOT_STATE);
     green_state_init_fresh(sched + GSCHED_SCHED_STATE);
     // Initialize embedded root waiter record.
