@@ -50,7 +50,7 @@ Write tasks so that these cannot happen:
 
 Two rare limits:
 - If C code gave the thread its own signal stack, it is kept. One below about 12 KiB, or one that its owner has freed or turned off, can lose the `possible stack overflow` text; the program still ends with `SIGSEGV`.
-- If the system clock stops or goes back, a sleep still ends on time when the thread goes idle, but it ends late while other tasks keep the thread busy.
+- If the system clock stops, a sleep still ends on time when the thread goes idle, but it ends late while other tasks keep the thread busy.
 
 ## Atomics, Mutex, Shared
 - `std.sync.Atomic<T>`: inline `Portable + Shareable` int/bool. `Atomic.new(move v)`, `a.load(o)`, `a.store(v, o)`, `Atomic.into_inner(move a)`; ints add `fetch_add(v, o)`; `a.compare_exchange(expected, desired, ok, fail) -> (T, bool)`; `std.sync.Ordering.{Relaxed,Acquire,Release,AcqRel,SeqCst}`. Borrow across scoped `fork`s; `Shared.new_atomic<u64>(0)` escapes.
