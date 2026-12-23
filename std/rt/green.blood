@@ -1,0 +1,289 @@
+/// Cooperative green-thread runtime behind `std.tasks.GreenTasks` (Linux x86-64).
+///
+/// Tasks run on guarded fixed stacks on one carrier OS thread and switch only at waits:
+/// first entry uses `getcontext` + `setcontext` (resolved via `dlsym` so musl/non-Linux links
+/// carry no undefined references) entering the bare hidden `blood_rt_pool_hook` (`POOL_HOOK_GREEN`),
+/// and every subsequent switch uses `_setjmp` / `_longjmp`.
+namespace std.rt;
+
+@target(os: "linux")
+priv shareable extern service GreenSys {
+    fn setjmp(buf: u64) -> i32 = "_setjmp";
+    fn longjmp(buf: u64, val: i32) = "_longjmp";
+    @indirect fn call_getcontext(fp: u64, ucp: u64) -> i32;
+    @indirect fn call_setcontext(fp: u64, ucp: u64) -> i32;
+}
+
+/// Fixed per-task stack span (256 KiB total: 16 KiB low guard + 240 KiB usable body).
+pub const GREEN_STACK_BYTES: u64 = 262144u64;
+/// Low-end guard size per stack (16 KiB; Blood probes frames every 4 KiB).
+pub const GREEN_GUARD_BYTES: u64 = 16384u64;
+
+/// 16-byte-aligned `jmp_buf` storage (256 bytes, matching compiler's own).
+priv const GREEN_JMP_BUF_BYTES: u64 = 256u64;
+/// Scratch `ucontext_t` storage used in place on first task dispatch (1024 bytes).
+priv const GREEN_UCONTEXT_BYTES: u64 = 1024u64;
+
+/// Linux x86-64 `ucontext_t` (`uc_mcontext.gregs`, starting at byte 40) register byte offsets.
+priv const UC_REG_R8: u64 = 40u64;
+priv const UC_REG_RDI: u64 = 104u64;
+priv const UC_REG_RSI: u64 = 112u64;
+priv const UC_REG_RBP: u64 = 120u64;
+priv const UC_REG_RDX: u64 = 136u64;
+priv const UC_REG_RCX: u64 = 152u64;
+priv const UC_REG_RSP: u64 = 160u64;
+priv const UC_REG_RIP: u64 = 168u64;
+
+/// Green hook operations dispatched through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, req)`.
+priv const GREEN_OP_YIELD: u64 = 1u64;
+
+/// Task lifecycle states.
+priv const GREEN_TASK_NEW: u64 = 0u64;
+priv const GREEN_TASK_RUNNING: u64 = 1u64;
+priv const GREEN_TASK_READY: u64 = 2u64;
+priv const GREEN_TASK_DONE: u64 = 3u64;
+
+/// `GreenTask` byte layout (16-byte aligned; `jmp_buf` sits at offset 0).
+priv const GTASK_JMP: u64 = 0u64;
+priv const GTASK_SCHED: u64 = 256u64;
+priv const GTASK_STACK_BASE: u64 = 264u64;
+priv const GTASK_STACK_TOP: u64 = 272u64;
+priv const GTASK_CODE: u64 = 280u64;
+priv const GTASK_ENV: u64 = 288u64;
+priv const GTASK_STATE: u64 = 296u64;
+priv const GTASK_NEXT: u64 = 304u64;
+priv const GTASK_BYTES: u64 = 320u64;
+
+/// `GreenSched` byte layout (16-byte aligned; scheduler `jmp_buf` sits at offset 0).
+priv const GSCHED_JMP: u64 = 0u64;
+priv const GSCHED_PAGE: u64 = 256u64;
+priv const GSCHED_GETCTX: u64 = 264u64;
+priv const GSCHED_SETCTX: u64 = 272u64;
+priv const GSCHED_POOL_HOOK: u64 = 280u64;
+priv const GSCHED_ENTRY_CODE: u64 = 288u64;
+priv const GSCHED_HOOK_CODE: u64 = 296u64;
+/// Dispatch slot (`{ hook_fp, rt_ptr }`) passed to `det_sched_dispatch`.
+priv const GSCHED_SLOT_FP: u64 = 304u64;
+priv const GSCHED_SLOT_RT: u64 = 312u64;
+priv const GSCHED_UCONTEXT: u64 = 320u64;
+priv const GSCHED_BYTES: u64 = 320u64 + GREEN_UCONTEXT_BYTES;
+
+/// Resolves `(getcontext, setcontext)` via `dlsym(RTLD_DEFAULT, ...)` on Linux x86-64.
+@overflow(trap)
+priv fn green_resolve_context_fns() -> (u64, u64) {
+    if !std.os.linux() { return (0u64, 0u64) }
+    if std.os.host_arch_raw() != .Some(.X86_64) { return (0u64, 0u64) }
+    provide { RtSys } {
+        let g: u64 = RtSys.dlsym(LINUX_RTLD_DEFAULT, "getcontext");
+        let s: u64 = RtSys.dlsym(LINUX_RTLD_DEFAULT, "setcontext");
+        (g, s)
+    }
+}
+
+/// Whether this host can run the Linux x86-64 green-thread switch spike.
+@overflow(trap)
+pub fn green_platform_ok() -> bool {
+    if !std.os.linux() || !rt_tls_has_ext512() { return false }
+    if rt_state_get(STATE_ARGV) == 0u64 { return false }
+    if tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64 { return false }
+    let (g, s) = green_resolve_context_fns();
+    g != 0u64 && s != 0u64
+}
+
+/// First Blood frame on every task's stack, invoked through `blood_rt_pool_hook` (`POOL_HOOK_GREEN`).
+/// Never returns: finishes by switching back to the carrier's scheduler loop via `_longjmp`.
+@overflow(wrap)
+priv fn green_entry_run() {
+    let task: u64 = tls_get(TLS_GREEN_ARG0);
+    let sched: u64 = rt_load_u64(task, GTASK_SCHED);
+    let code: u64 = rt_load_u64(task, GTASK_CODE);
+    let env: u64 = rt_load_u64(task, GTASK_ENV);
+    rt_store_u64(task, GTASK_STATE, GREEN_TASK_RUNNING);
+    tls_set(TLS_GREEN_SCHED, sched);
+    tls_set(TLS_GREEN_TASK, task);
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
+    provide { JobSys } { JobSys.run(code, env) };
+    // Clear TLS_FLAG_GREEN before returning to the scheduler loop.
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    rt_store_u64(task, GTASK_STATE, GREEN_TASK_DONE);
+    if std.os.linux() {
+        provide { GreenSys } { GreenSys.longjmp(sched + GSCHED_JMP, 1i32) }
+    }
+    rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+}
+
+/// Entry job code pointer (0-capture closure) passed to `blood_rt_pool_hook`.
+priv fn green_entry_job_code() -> u64 {
+    let (code, _, _) = rt_job_parts_fn(|| -> () { green_entry_run() });
+    code
+}
+
+/// Suspends the current task and switches back to the carrier's scheduler loop.
+/// Kept non-inlined so its `_setjmp` frame stays live on the task's stack while paused.
+@cold
+@overflow(wrap)
+priv fn green_task_switch_to_sched() {
+    let task: u64 = tls_get(TLS_GREEN_TASK);
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    if task == 0u64 || sched == 0u64 || !std.os.linux() { return () }
+    let resumed: i32 = provide { GreenSys } { GreenSys.setjmp(task + GTASK_JMP) };
+    if resumed == 0i32 {
+        rt_store_u64(task, GTASK_STATE, GREEN_TASK_READY);
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+        provide { GreenSys } { GreenSys.longjmp(sched + GSCHED_JMP, 1i32) }
+    }
+    // Reload state from TLS after _longjmp returns here.
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN)
+}
+
+/// Shared hook job invoked through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, req)`.
+@overflow(wrap)
+priv fn green_hook_run() {
+    let op: u64 = tls_get(TLS_GREEN_ARG0);
+    let _req: u64 = tls_get(TLS_GREEN_ARG1);
+    let res: u64 = if op == GREEN_OP_YIELD {
+        green_task_switch_to_sched();
+        1u64
+    } else {
+        0u64
+    };
+    tls_set(TLS_GREEN_ARG0, res)
+}
+
+/// Hook job code pointer (0-capture closure) passed through `det_sched_dispatch`.
+priv fn green_hook_job_code() -> u64 {
+    let (code, _, _) = rt_job_parts_fn(|| -> () { green_hook_run() });
+    code
+}
+
+/// Yields the running green task through the real `det_sched_dispatch` -> `blood_rt_pool_hook` path.
+@overflow(wrap)
+pub fn green_spike_yield() -> u64 {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return 0u64 }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    if sched == 0u64 { return 0u64 }
+    let hook_code: u64 = rt_load_u64(sched, GSCHED_HOOK_CODE);
+    det_sched_dispatch(POOL_HOOK_GREEN, sched + GSCHED_SLOT_FP, hook_code, GREEN_OP_YIELD, 0u64)
+}
+
+/// Switches from the carrier's scheduler stack into `task` (entering via `getcontext` + `setcontext`
+/// on first run, or `_longjmp` on subsequent resumes). Returns once `task` yields or finishes.
+/// Returns `true` on normal return from the task, `false` if `getcontext` or `setcontext` failed.
+@cold
+@overflow(wrap)
+priv fn green_sched_step_task(sched: u64, task: u64) -> bool {
+    if !std.os.linux() { return false }
+    let st: u64 = rt_load_u64(task, GTASK_STATE);
+    if st == GREEN_TASK_DONE { return true }
+    let back: i32 = provide { GreenSys } { GreenSys.setjmp(sched + GSCHED_JMP) };
+    if back != 0i32 {
+        return true
+    }
+    if st == GREEN_TASK_NEW {
+        let gfp: u64 = rt_load_u64(sched, GSCHED_GETCTX);
+        let sfp: u64 = rt_load_u64(sched, GSCHED_SETCTX);
+        let ucp: u64 = sched + GSCHED_UCONTEXT;
+        let rc: i32 = provide { GreenSys } { GreenSys.call_getcontext(gfp, ucp) };
+        if rc != 0i32 { return false }
+        let top: u64 = rt_load_u64(task, GTASK_STACK_TOP);
+        // System V AMD64 ABI requires RSP % 16 == 8 at function entry (as after a CALL).
+        let rsp: u64 = (top & (15u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)) - 8u64;
+        rt_store_u64(rsp, 0u64, 0u64);
+        rt_store_u64(ucp, UC_REG_RIP, rt_load_u64(sched, GSCHED_POOL_HOOK));
+        rt_store_u64(ucp, UC_REG_RDI, POOL_HOOK_GREEN);
+        rt_store_u64(ucp, UC_REG_RSI, rt_load_u64(sched, GSCHED_PAGE));
+        rt_store_u64(ucp, UC_REG_RDX, rt_load_u64(sched, GSCHED_ENTRY_CODE));
+        rt_store_u64(ucp, UC_REG_RCX, task);
+        rt_store_u64(ucp, UC_REG_R8, 0u64);
+        rt_store_u64(ucp, UC_REG_RBP, 0u64);
+        rt_store_u64(ucp, UC_REG_RSP, rsp);
+        let _ = provide { GreenSys } { GreenSys.call_setcontext(sfp, ucp) };
+        // setcontext only returns on error.
+        return false
+    }
+    rt_store_u64(task, GTASK_STATE, GREEN_TASK_RUNNING);
+    tls_set(TLS_GREEN_SCHED, sched);
+    tls_set(TLS_GREEN_TASK, task);
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
+    provide { GreenSys } { GreenSys.longjmp(task + GTASK_JMP, 1i32) };
+    false
+}
+
+/// Runs `job` to completion on its own 256 KiB guarded stack on the calling thread through the real
+/// `blood_rt_pool_hook` entry and `det_sched_dispatch` hook. Returns `(ok, steps)` where `steps` is
+/// the number of scheduler resumes performed.
+@overflow(trap)
+pub fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
+    if !green_platform_ok() { return (false, 0u64) }
+    let _ = rt_sanitize_flags();
+    let page: u64 = pool_page();
+    let hook_fp: u64 = pool_hook_addr();
+    if page == 0u64 || hook_fp == 0u64 { return (false, 0u64) }
+    let (gfp, sfp) = green_resolve_context_fns();
+    if gfp == 0u64 || sfp == 0u64 { return (false, 0u64) }
+    let stack_base: u64 = provide { RtSys } {
+        RtSys.mmap(0u64, GREEN_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0u64)
+    };
+    if stack_base == 0u64 || stack_base == MAP_FAILED { return (false, 0u64) }
+    let guard_rc: i32 = provide { RtSys } { RtSys.mprotect(stack_base, GREEN_GUARD_BYTES, PROT_NONE) };
+    if guard_rc != 0i32 {
+        let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) };
+        return (false, 0u64)
+    }
+    let sched: u64 = cell_alloc_aligned(GSCHED_BYTES, 16u64);
+    let task: u64 = cell_alloc_aligned(GTASK_BYTES, 16u64);
+    if sched == 0u64 || task == 0u64 {
+        if sched != 0u64 { cell_free_aligned(sched, 16u64) }
+        if task != 0u64 { cell_free_aligned(task, 16u64) }
+        let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) };
+        return (false, 0u64)
+    }
+    let (code, env, _) = rt_job_parts_fn(job);
+    rt_store_u64(sched, GSCHED_PAGE, page);
+    rt_store_u64(sched, GSCHED_GETCTX, gfp);
+    rt_store_u64(sched, GSCHED_SETCTX, sfp);
+    rt_store_u64(sched, GSCHED_POOL_HOOK, hook_fp);
+    rt_store_u64(sched, GSCHED_ENTRY_CODE, green_entry_job_code());
+    rt_store_u64(sched, GSCHED_HOOK_CODE, green_hook_job_code());
+    rt_store_u64(sched, GSCHED_SLOT_FP, hook_fp);
+    rt_store_u64(sched, GSCHED_SLOT_RT, page);
+    rt_store_u64(task, GTASK_SCHED, sched);
+    rt_store_u64(task, GTASK_STACK_BASE, stack_base);
+    rt_store_u64(task, GTASK_STACK_TOP, stack_base + GREEN_STACK_BYTES);
+    rt_store_u64(task, GTASK_CODE, code);
+    rt_store_u64(task, GTASK_ENV, env);
+    rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
+    rt_store_u64(task, GTASK_NEXT, 0u64);
+
+    let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let prev_task: u64 = tls_get(TLS_GREEN_TASK);
+    let steps: u64 = 0u64;
+    let ok: bool = true;
+    while rt_load_u64(task, GTASK_STATE) != GREEN_TASK_DONE {
+        steps = steps + 1u64;
+        if !green_sched_step_task(sched, task) {
+            ok = false;
+            break
+        }
+        if steps > 100000u64 {
+            ok = false;
+            break
+        }
+    }
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    tls_set(TLS_GREEN_SCHED, prev_sched);
+    tls_set(TLS_GREEN_TASK, prev_task);
+    cell_free_aligned(task, 16u64);
+    cell_free_aligned(sched, 16u64);
+    let _ = provide { RtSys } { RtSys.munmap(stack_base, GREEN_STACK_BYTES) };
+    (ok, steps)
+}
+
+/// Returns the running task's `(stack_base, stack_top)` on a carrier, or `(0, 0)`.
+pub fn green_current_stack_bounds() -> (u64, u64) {
+    if !rt_tls_has_ext512() { return (0u64, 0u64) }
+    let task: u64 = tls_get(TLS_GREEN_TASK);
+    if task == 0u64 { return (0u64, 0u64) }
+    (rt_load_u64(task, GTASK_STACK_BASE), rt_load_u64(task, GTASK_STACK_TOP))
+}
