@@ -807,6 +807,30 @@ pub fn std.sys.Waker.signal_count(w: std.sys.Waker) -> u64 {
     std.rt.atomic_load_at<u64>(waker_ptr(w) + WAKE_OFF_SIGNALS, std.sync.Ordering.Relaxed)
 }
 
+/// OS-thread blocking poll wait without green-carrier switching or [[std.rt.green_io_tick]]
+/// (std-internal; sealed to `std`). Used by `std.sys.run_batch`'s `drain_window` while the calling
+/// thread holds a modified signal mask (`SIGINT`/`SIGTERM`/`SIGHUP` blocked in `batch_window`) so
+/// green sibling tasks never run with that mask or race `sigprocmask` restore. On a Linux green
+/// carrier, calls [[system_wait]] directly without arming a cancellation wait node (avoiding any
+/// hub mutex park that could switch green tasks); on an OS thread, runs the ordinary rescued wait.
+pub fn std.rt.poll_wait_os(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+    out.clear();
+    if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
+    let blocks: bool = match timeout_ns {
+        std.Option.Some { value: ns } => ns != 0u64,
+        std.Option.None {} => true,
+    };
+    provide { std.os.EpollSys, std.os.KqueueSys } {
+        if !blocks || (std.os.linux() && std.rt.green_on_carrier()) {
+            system_wait(mut p, mut out, timeout_ns)?
+        } else {
+            let tok = std.rt.enter_blocking(.Syscall);
+            defer std.rt.exit_blocking(tok);
+            system_wait_rescued(mut p, mut out, timeout_ns)?
+        }
+    }
+}
+
 /// The machine's readiness queue. See [[std.sys.Poll]].
 pub layer std.sys.Poll.Live: std.sys.Poll {
     fn open() -> std.sys.Poller fails { std.sys.IoError } {
@@ -830,17 +854,28 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
     }
     /// A blocking wait inside a task scope also ends, early and like `EINTR` with whatever is
     /// ready (often nothing), once that scope or an enclosing one is cancelled, and in a scope
-    /// already cancelled it blocks at most 20 ms: see [[system_wait_cancellable]].
+    /// already cancelled it blocks at most 20 ms: see [[system_wait_cancellable]]. On a Linux
+    /// [[std.tasks.GreenTasks]] carrier, a signal does not end the wait (the carrier takes the
+    /// interruption and keeps waiting); use [[std.sys.Signals]] (whose `signalfd` wakes the queue
+    /// like any descriptor) or a timeout, as a signal handler's flag alone does not end the wait.
+    /// On an OS thread, when a signal interrupts it, `wait` returns `0` with
+    /// [[std.sys.Poller.was_interrupted]] set.
     fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear();
         p.timed_out_ns = .None
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
+        if std.os.linux() { std.rt.green_io_tick() }
         let blocks: bool = match timeout_ns {
             std.Option.Some { value: ns } => ns != 0u64,
             std.Option.None {} => true,
         };
         provide { std.os.EpollSys, std.os.KqueueSys } {
             if blocks {
+                if std.os.linux() && std.rt.green_on_carrier() {
+                    if system_wait_green(mut p, mut out, timeout_ns)? is std.Option.Some { value } {
+                        return value
+                    }
+                }
                 let tok = std.rt.enter_blocking(.Syscall);
                 defer std.rt.exit_blocking(tok);
                 system_wait_rescued(mut p, mut out, timeout_ns)?

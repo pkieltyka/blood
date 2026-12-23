@@ -375,10 +375,11 @@ pub fn std.rt.channel_addr<T: ?Discard + std.Portable>(ch: Channel<T>) -> u64 { 
 /// `chan_a` (what [[Channel.release]] does, for post-quiescence `std.tasks` unwind cleanup thunks).
 ///
 /// Takes waiting items with non-blocking `try_recv` until empty before [[chan_into_vec_at]], so it
-/// performs zero heap allocation on an empty channel or on a bounded channel whose lock-free ring
+/// performs zero heap allocation on an empty channel, on a bounded channel whose lock-free ring
 /// is still unsealed (such as `spawn_each`'s 1-slot answer channel during `@export` trap unwind
-/// under an exhausted heap budget). On an unbounded channel (no ring) or a sealed channel with
-/// items in `in_buf`, even a single waiting item can flip into `out_buf` and allocate.
+/// under an exhausted heap budget), or when a single item waits in a bounded channel's `in_buf`
+/// with no undrained ring slots. Demoting slots of a sealed ring, flipping multiple items in
+/// `in_buf`, or popping from an unbounded channel's `in_buf` can still allocate.
 pub fn std.rt.channel_release_at<T: std.Portable>(chan_a: u64) {
     loop {
         match chan_try_recv_ptr<T>(chan_a) {
