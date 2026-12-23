@@ -90,6 +90,8 @@ priv fn se_cancel(at_limit: bool) needs { Tasks } {
                 let _ = try { sleep(std.time.millis(20))? }
             } else {
                 let _ = fourth_in.wait_timeout(5_000_000_000u64)
+                // Let the fourth `next` park in `never.wait_cancel` before cancelling.
+                let _ = try { sleep(std.time.millis(5))? }
             }
             tok.cancel()
         }

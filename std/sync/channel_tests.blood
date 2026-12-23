@@ -1444,7 +1444,7 @@ test "every Channel critical section links a MutexUnwindNode and writes its queu
         assert std.text.count(src, "let node = chan_unwind_node(a);") == locks
         assert !src.contains("mutex_unwind_node(a.sa")
         assert std.text.count(src, "std.rt.cell_store_at<ChanQueue<T>>(") == locks
-        assert std.text.count(src, "chan_with_lock<") == 12u64
+        assert std.text.count(src, "chan_with_lock<") == 13u64
     }
 }
 

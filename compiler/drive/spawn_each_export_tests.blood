@@ -45,6 +45,34 @@ priv fn se_probe_check(ok: bool) { assert ok }
         1u64
     }
 }
+
+/// Task 1 traps in `run` while task 2 is inside `next`, wakes on cancel and still sends its late
+/// answer into `more` before exiting — while the caller has only `budget` heap allocations left.
+/// At the exact budget boundary `more` holds that late answer during unwind with zero heap budget
+/// left, so cleanup must not allocate.
+@export("se_export_trap_budget") fn se_export_trap_budget(budget: u64) -> u64 {
+    provide { PoolTasks } {
+        let n = std.sync.Atomic.new<u64>(0u64)
+        let late_in = std.sync.WaitFlag.new()
+        let never = std.sync.WaitFlag.new()
+        let base = std.rt.se_heap_allocs()
+        let saved_dl = std.rt.se_heap_deadline_swap(base + budget)
+        defer { let _ = std.rt.se_heap_deadline_swap(saved_dl) }
+        spawn_each<u64>(4u64, || -> Option<u64> {
+            let id = n.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            if id == 1u64 { return .Some(1u64) }
+            late_in.notify_all()
+            let _ = never.wait_cancel(.Some(5_000_000_000u64))
+            .None
+        }, |move _id: u64| -> () { }, |id: u64| -> () {
+            if id == 1u64 {
+                let _ = late_in.wait_timeout(5_000_000_000u64)
+                se_probe_check(false)
+            }
+        })
+        1u64
+    }
+}
 """
 
 /// The C host: each case 20 times, with a healthy call after each trap. The waiting tasks give up
@@ -76,8 +104,9 @@ int main(int argc, char **argv) {
   void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
   if (!h) { fprintf(stderr, "dlopen: %s\\n", dlerror()); return 2; }
   f1 ok = (f1)dlsym(h, "se_export_ok"), trap = (f1)dlsym(h, "se_export_trap");
+  f1 trap_budget = (f1)dlsym(h, "se_export_trap_budget");
   str_fn msg = (str_fn)dlsym(h, "blood_last_trap_msg");
-  if (!ok || !trap || !msg) return 3;
+  if (!ok || !trap || !trap_budget || !msg) return 3;
   if (ok(1000) != 500500) return 4;
   for (uint64_t at = 0; at < 6; at++) {
     double worst = 0;
@@ -105,7 +134,21 @@ int main(int argc, char **argv) {
   long delta_kb = rss_after - rss_before;
   printf("rss_before_kb=%ld rss_after_kb=%ld rss_delta_kb=%ld\\n", rss_before, rss_after, delta_kb); fflush(stdout);
   if (delta_kb > 512) return 45;
-  printf("OK spawn-each traps=1120 host=alive\\n");
+  uint64_t exact = UINT64_MAX;
+  for (uint64_t b = 0; b <= 64; b++) {
+    if (trap_budget(b) != 0) { fprintf(stderr, "budget %llu: no trap\\n", (unsigned long long)b); return 50; }
+    const char *m = msg();
+    if (strstr(m, "assertion_failed")) { exact = b; break; }
+    if (!strstr(m, "heap_budget_exceeded")) { fprintf(stderr, "budget %llu: unexpected trap: %s\\n", (unsigned long long)b, m); return 51; }
+    if (ok(100) != 5050) return 52;
+  }
+  if (exact == UINT64_MAX) { fprintf(stderr, "budget: never reached assertion_failed\\n"); return 53; }
+  printf("budget exact=%llu\\n", (unsigned long long)exact); fflush(stdout);
+  for (int i = 0; i < 20; i++) {
+    if (trap_budget(exact) != 0 || !strstr(msg(), "assertion_failed")) { fprintf(stderr, "budget exact iter %d: %s\\n", i, msg()); return 54; }
+    if (ok(100) != 5050) return 55;
+  }
+  printf("OK spawn-each traps=1120 budget=20 host=alive\\n");
   return 0;
 }
 """
@@ -117,6 +160,7 @@ test "cdylib: a task of spawn_each that traps ends the loop, raises the trap in 
         defer { std.os.remove_all(dir) ?? () }
         std.os.mkdir_all("$dir/src")?
         drive_copy_std(dir)?
+        hot_build_write("$dir/std/rt/se_budget_probe.blood", "namespace std.rt;\npub fn se_heap_allocs() -> u64 { rt_state_get(STATE_HEAP_ALLOCS) }\npub fn se_heap_deadline_swap(dl: u64) -> u64 { let old = rt_state_get(STATE_HEAP_DEADLINE); rt_state_set(STATE_HEAP_DEADLINE, dl); old }\n")?
         hot_build_write("$dir/std/tasks_spawn_each_probe.blood", SPAWN_EACH_PROBE)?
         hot_build_write("$dir/workspace.blood", "Workspace { members: [\".\", \"std\"] }\n")?
         hot_build_write("$dir/package.blood", "Package {\n    name: \"spawn_each_export\"\n    src: \"src\"\n}\n")?
@@ -140,6 +184,6 @@ test "cdylib: a task of spawn_each that traps ends the loop, raises the trap in 
             std.os.eprint("spawn_each host exit ${blood.drive_core.exit_code(out.status)}\n${out.stdout}${out.stderr}\n") ?? ()
         }
         assert out.status is std.sys.Exit.Code { code: 0 }
-        assert out.stdout.contains("OK spawn-each traps=1120 host=alive")
+        assert out.stdout.contains("OK spawn-each traps=1120 budget=20 host=alive")
     }
 }
