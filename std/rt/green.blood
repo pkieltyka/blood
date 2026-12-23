@@ -60,7 +60,6 @@ priv const GREEN_PROC_STATUS_MAX_BYTES: u64 = 65536u64;
 /// probes & VMA mapping budget (line 1), and test-only fault-injection knobs (line 2).
 priv const GREEN_SLOT_FP_OFF: u64 = GREEN_LINE_OFF + 0u64;
 priv const GREEN_SLOT_RT_OFF: u64 = GREEN_LINE_OFF + 8u64;
-priv const GREEN_TABLE_OFF: u64 = GREEN_LINE_OFF + 24u64;
 priv const GREEN_PUB_STATE_OFF: u64 = GREEN_LINE_OFF + 32u64;
 priv const GREEN_GUARD_MODE_OFF: u64 = GREEN_LINE_OFF + 64u64;
 priv const GREEN_MAP_LIMIT_OFF: u64 = GREEN_LINE_OFF + 72u64;
@@ -95,15 +94,10 @@ priv const GREEN_PUB_FAILED: u64 = 3u64;
 /// `GreenSched` recycle free list). The mapping is marked `MADV_WIPEONFORK` so a child created by
 /// `fork()` sees a freshly zeroed table and never spins on a bucket or recycle lock held by
 /// another parent thread. Do not add fields whose empty/initial state is non-zero.
-priv const GREEN_BUCKETS: u64 = 256u64;
-priv const GREEN_BUCKET_STRIDE: u64 = 64u64;
 priv const GBKT_LOCK: u64 = 0u64;
 priv const GBKT_HEAD: u64 = 8u64;
 priv const GBKT_TAIL: u64 = 16u64;
-priv const GREEN_COMP_SLOTS: u64 = 64u64;
-priv const GREEN_COMP_STRIDE: u64 = 64u64;
 priv const GTBL_BUCKETS_OFF: u64 = 0u64;
-priv const GTBL_COMP_OFF: u64 = GREEN_BUCKETS * GREEN_BUCKET_STRIDE;
 /// Process-wide recycled `GreenSched` free list inside the `MADV_WIPEONFORK` table (`GreenSched`
 /// records are never freed so late remote notifications to `GSCHED_SLEEP_SEQ` remain benign
 /// spurious wakes, and a forked child sees an unlocked empty free list).
@@ -200,6 +194,8 @@ priv const GTASK_IS_ROOT: u64 = 584u64;
 /// Set to `1` by `green_timers_fire_due` when a task's timer expires and wins the unlink race;
 /// cleared before each park so `green_park_point_hook` recognizes timeout without re-reading the clock.
 priv const GTASK_TIMED_OUT: u64 = 592u64;
+/// Enclosing `GreenTasks` scope's `live` word address (`0` for raw `green_sched_spawn` tasks).
+priv const GTASK_LIVE: u64 = 600u64;
 priv const GTASK_BYTES: u64 = 608u64;
 
 /// `GreenSched` byte layout (16-byte aligned; scheduler `jmp_buf` sits at offset 0).
@@ -713,17 +709,6 @@ priv fn green_bucket_for(table: u64, addr: u64) -> u64 {
     table + GTBL_BUCKETS_OFF + idx * GREEN_BUCKET_STRIDE
 }
 
-/// Returns the address of the completion sequence `u32` word in `page`'s published `GreenTable`
-/// keyed by a scope's `live` address, or `0` if green has not published a table.
-@overflow(wrap)
-pub fn green_completion_word(page: u64, live: u64) -> u64 {
-    if page == 0u64 { return 0u64 }
-    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
-    if table == 0u64 { return 0u64 }
-    let idx: u64 = ((live >> 6u64) ^ (live >> 14u64)) & (GREEN_COMP_SLOTS - 1u64);
-    table + GTBL_COMP_OFF + idx * GREEN_COMP_STRIDE
-}
-
 /// Acquires a raw leaf spinlock at `lock_a` (never enters the scheduler or parks).
 @overflow(trap)
 priv fn green_spin_lock(lock_a: u64) {
@@ -1215,11 +1200,21 @@ priv fn green_entry_run() {
     let code: u64 = rt_load_u64(task, GTASK_CODE);
     let env: u64 = rt_load_u64(task, GTASK_ENV);
     let env_owned: u64 = rt_load_u64(task, GTASK_ENV_OWNED);
+    let live: u64 = rt_load_u64(task, GTASK_LIVE);
     provide { JobSys } { JobSys.run(code, env) };
     if env_owned != 0u64 && env != 0u64 {
         rt_store_u64(task, GTASK_ENV, 0u64);
         rt_store_u64(task, GTASK_ENV_OWNED, 0u64);
         rt_free(env)
+    }
+    if live != 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
+        let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+        let cw: u64 = green_completion_word(page, live);
+        if cw != 0u64 {
+            let _ = std.rt.atomic_fetch_add_at<u32>(cw, 1u32, std.sync.Ordering.SeqCst);
+            std.rt.wake_all_u32(cw)
+        }
     }
     // Release arena overflow and flush profiler deltas (under ROOT_PROF_LOCK) while task state is live.
     arena_release();
@@ -1729,6 +1724,7 @@ pub fn green_sched_new() -> u64 {
     rt_store_u64(root_task, GTASK_TIMER_DEADLINE, 0u64);
     rt_store_u64(root_task, GTASK_IS_ROOT, 1u64);
     rt_store_u64(root_task, GTASK_TIMED_OUT, 0u64);
+    rt_store_u64(root_task, GTASK_LIVE, 0u64);
     sched
 }
 
@@ -1787,13 +1783,13 @@ priv fn green_task_dispose(sched: u64, task: u64) {
     rt_free(task)
 }
 
-/// Spawns `job` onto `sched`'s FIFO ready queue on a 256 KiB guarded stack from `sched`'s slab
-/// pool. Only the flat capture packet (`pay` bytes) is copied so loop-reused closure slots stay
-/// distinct; any addresses or references inside the captures are not deep-copied, so the spawning
-/// frame and everything captured must outlive the task. Returns `false` if no guarded stack or
-/// task record can be allocated.
+/// Spawns `(code, raw_env, pay)` onto `sched`'s FIFO ready queue on a 256 KiB guarded stack from
+/// `sched`'s slab pool, associating it with `live` (the enclosing `GreenTasks` scope's live word,
+/// or `0` for raw scheduler tasks). Copies the `pay`-byte capture packet into heap storage owned
+/// by the task before returning. Returns `false` if no guarded stack, task record, or capture copy
+/// can be allocated.
 @overflow(trap)
-pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
+pub fn green_sched_spawn_parts(sched: u64, live: u64, code: u64, raw_env: u64, pay: u64) -> bool {
     if sched == 0u64 { return false }
     if rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
@@ -1806,7 +1802,6 @@ pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
         green_stack_release(sched, slot);
         return false
     }
-    let (code, raw_env, pay) = rt_job_parts_fn(job);
     let env: u64 = if pay > 0u64 {
         let pkt: u64 = rt_alloc(pay);
         if pkt == 0u64 {
@@ -1840,10 +1835,24 @@ pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
     rt_store_u64(task, GTASK_TIMER_DEADLINE, 0u64);
     rt_store_u64(task, GTASK_IS_ROOT, 0u64);
     rt_store_u64(task, GTASK_TIMED_OUT, 0u64);
+    rt_store_u64(task, GTASK_LIVE, live);
     green_state_init_fresh(task + GTASK_SAVED);
     rt_store_u64(sched, GSCHED_LIVE_TASKS, rt_load_u64(sched, GSCHED_LIVE_TASKS) + 1u64);
     green_ready_push(sched, task);
     true
+}
+
+/// Spawns `job` onto `sched`'s FIFO ready queue on a 256 KiB guarded stack from `sched`'s slab
+/// pool. Only the flat capture packet (`pay` bytes) is copied so loop-reused closure slots stay
+/// distinct; any addresses or references inside the captures are not deep-copied, so the spawning
+/// frame and everything captured must outlive the task. Returns `false` if no guarded stack or
+/// task record can be allocated.
+@overflow(trap)
+pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
+    let (code, raw_env, pay) = rt_job_parts_fn(job);
+    let ok: bool = green_sched_spawn_parts(sched, 0u64, code, raw_env, pay);
+    let _ = std.u64.black_box(raw_env);
+    ok
 }
 
 /// Spawns `job` onto `sched`, trapping with [[TRAP_ARENA_OUT_OF_MEMORY]] when no guarded stack or
