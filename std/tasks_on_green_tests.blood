@@ -13,6 +13,8 @@
 ///   thread as the parent" to mean "ran inline", which is wrong for a green task. The join under other
 ///   providers is tested below without that shortcut.
 /// - "nested par_map uses every configured worker": `width()` is 1 here, so there is one worker.
+/// - "scope entry stores parent cancel cell for hub-backed tokens natively under PoolTasks": it opens its
+///   scope under its own wrapper of `PoolTasks`, so it tests that layer.
 /// - Tests of `OffPoolTasks`, of the pool's width and of handing over its runnable token.
 /// - "PoolTasks requires .Scheduler" and "borrow a frozen record": they check the compiler with a
 ///   package they build, not the layer.

@@ -16,7 +16,7 @@ Task code `needs { std.tasks.Tasks }`; a root or test provides `std.tasks.PoolTa
 - Workers reach only `shareable` services and state (`Mutex`, `Atomic`). Channels, locks and most `std.sys` I/O lend the slot while threads remain; most `std.os`, `Bytes.read_from_fd` and C calls don't.
 
 ## Green tasks
-`provide { std.tasks.GreenTasks } { ... }` runs every `fork` of a scope on the thread that opened the outermost scope, each on its own stack. A task that waits hands the thread to the next one, so thousands of waiting tasks need no more threads. The same `needs { std.tasks.Tasks }` code runs under every layer.
+`provide { std.tasks.GreenTasks } { ... }` runs every `fork` of a scope on the thread that opened the outermost scope, each on its own stack. A task that waits hands the thread to the next one, so thousands of waiting tasks need no more threads.
 
 ```blood
 provide { std.tasks.GreenTasks } {
@@ -44,7 +44,7 @@ Write tasks so that these cannot happen:
 - **A losing arm of `race` or `with_timeout`** that waits in `Channel.recv` is not woken by the cancel, as under `PoolTasks`: use `recv_timeout` or close the channel. Nor does a cancel wake a `fork` that waits for a place in a full `max_concurrency` scope.
 
 **Not supported, and nothing stops you:**
-- `@budget(max_steps: ...)` in a function that waits: another task can change its count, so the limit can be passed without a trap.
+- `@budget(max_steps: ...)` in a function that waits: another task can change its count, so the limit can be passed without a trap, or trap too early.
 - Waiting inside a C callback that has captures or can fail, when the C function takes no context argument. The callback can run with another task's captures and **corrupt memory**. Callbacks without captures that cannot fail, and C functions with a context argument, are safe.
 - A process `fork()` in three cases. From inside a green task: the child loses the waiting siblings. From the outer scope's own code while tasks wait: the child loses them, and hangs if it waits for one. From process 1 of a namespace into a new process namespace while green tasks start for the first time: the child waits forever. In any other child forked during that first start, green tasks are off and `PoolTasks` runs.
 
