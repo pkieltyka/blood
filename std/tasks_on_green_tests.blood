@@ -1,0 +1,962 @@
+/// The existing task tests that apply to [[GreenTasks]], run on it. The cases come from
+/// `tasks_tests`, `tasks_combinators_tests`, `tasks_nested_tests` and the threaded cases of
+/// `compiler/drive/with_timeout_e2e_tests.blood`; where those keep a case in a helper, this file
+/// calls the helper. What only green threads do is tested in `tasks_green_tests`.
+///
+/// Left out, with the reason:
+/// - Tests of `Tasks.Deterministic` alone, and of cancel hubs, outcome boxes and job ids that start
+///   no scope: they never reach this layer.
+/// - Tests that raise `TLS_EXPORT_DEPTH` (the two export cases of the bounded combinators, one of
+///   `run_workers`, "R4", "R5 P1-6", "par_* under a recoverable export", "exported fork publishes"):
+///   green is off inside an export, so they would run on `PoolTasks` again.
+/// - "route native handles to their spawning scheduler" and "cross-scheduler tracked": they take "same
+///   thread as the parent" to mean "ran inline", which is wrong for a green task. The join under other
+///   providers is tested below without that shortcut.
+/// - "nested par_map uses every configured worker": `width()` is 1 here, so there is one worker.
+/// - "scope entry stores parent cancel cell for hub-backed tokens natively under PoolTasks": it opens its
+///   scope under its own wrapper of `PoolTasks`, so it tests that layer.
+/// - Tests of `OffPoolTasks`, of the pool's width and of handing over its runnable token.
+/// - "PoolTasks requires .Scheduler" and "borrow a frozen record": they check the compiler with a
+///   package they build, not the layer.
+namespace std.tasks;
+
+test "on green: joins return each child's own Ok or Err" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        scope {
+            let a = fork { heap_word(1u64, false)? }
+            let b = fork { heap_word(2u64, true)? }
+            let c = fork { 40u64 + 2u64 }
+            assert match Task.join(move a) { .Ok(value) => value == "word-1-tail", .Err(_) => false }
+            assert match Task.join(move b) { .Ok(_) => false, .Err(error) => error.text == "word-2-tail" }
+            assert match Task.join(move c) { .Ok(value) => value == 42u64, .Err(_) => false }
+        }
+    }
+}
+
+test "on green: task shapes, linear results, sleeps and channel waits match the other layers" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        assert run_scoped_task_shapes() == 142u64
+        assert task_lin_round()
+        assert helper_join_ok_u64() == 42u64 && helper_join_ok_str() == "ok-val"
+        assert h4_channel_token_sum() == 136u64
+        check_native_sleep_suite()
+    }
+}
+
+test "on green: a pending handle joins under every other provider" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        for how in 0..3u64 {
+            let gate = std.sync.WaitFlag.new()
+            defer gate.close()
+            let ended = std.sync.Atomic.new<u64>(0u64)
+            scope {
+                let t = fork {
+                    let opened = gate.wait_timeout(5_000_000_000u64)
+                    ended.store(if opened { 1u64 } else { 2u64 }, std.sync.Ordering.Release)
+                    pool_long_word(how)
+                }
+                // Both start only when the join below lets this task wait.
+                let opener = fork { gate.notify_all() }
+                assert ended.load(std.sync.Ordering.Acquire) == 0u64
+                let got = if how == 0u64 { join_str_under_det(move t) } else if how == 1u64 { join_str_under_pool(move t) } else { join_str_under_blocking(move t) }
+                assert got == pool_long_word(how)
+                opener.join_ok()
+            }
+            assert std.sync.Atomic.into_inner(move ended) == 1u64
+        }
+    }
+}
+
+test "on green: 20,220 forks nested three deep reach every leaf once" {
+    if !green_tasks_supported() { return }
+    let hits = ScopeCell { cell: 0u64 }
+    provide { Tasks = GreenTasks } { pool_tree(20u64, 10u64, 100u64, cell_addr(hits)) }
+    assert cell_load(hits, std.sync.Ordering.Acquire) == 20000u64
+}
+
+/// Counts itself in `live`, records the most seen in `peak` and stays for 3 ms.
+priv fn stay_counted(live: u64, peak: u64) needs { Tasks } {
+    let now = std.rt.atomic_fetch_add_at<u64>(live, 1u64, std.sync.Ordering.AcqRel) + 1u64
+    if now > std.rt.atomic_load_at<u64>(peak, std.sync.Ordering.Acquire) { std.rt.atomic_store_at<u64>(peak, now, std.sync.Ordering.Release) }
+    let _ = helper_sleep_ok(std.time.millis(3))
+    let _ = std.rt.atomic_fetch_sub_at<u64>(live, 1u64, std.sync.Ordering.AcqRel)
+}
+
+test "on green: scope(max_concurrency = 2) runs exactly two sleeping children at once" {
+    if !green_tasks_supported() { return }
+    let live = ScopeCell { cell: 0u64 }
+    let peak = ScopeCell { cell: 0u64 }
+    let live_at = cell_addr(live)
+    let peak_at = cell_addr(peak)
+    provide { GreenTasks } {
+        scope(max_concurrency = 2) {
+            let a = fork { stay_counted(live_at, peak_at) }
+            let b = fork { stay_counted(live_at, peak_at) }
+            let c = fork { stay_counted(live_at, peak_at) }
+            let d = fork { stay_counted(live_at, peak_at) }
+            Task.join_ok(move a)
+            Task.join_ok(move b)
+            Task.join_ok(move c)
+            Task.join_ok(move d)
+        }
+    }
+    assert cell_load(live, std.sync.Ordering.Acquire) == 0u64 && cell_load(peak, std.sync.Ordering.Acquire) == 2u64
+}
+
+test "on green: a full two-place scope starts a new child when one place opens" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        assert bounded_chain(8)
+        scope {
+            let child = fork { bounded_chain(8) }
+            assert child.join_ok()
+        }
+    }
+}
+
+test "on green: a race returns the arm that published first and joins a sleeping loser" {
+    if !green_tasks_supported() { return }
+    provide { std.sys.Clock.Live, Tasks = GreenTasks } {
+        scope {
+            for want: u64 in 0..4u64 {
+                let at = std.sys.Clock.now()
+                let gate = std.sync.Atomic.new<u64>(0u64)
+                let winner = native_first_publish_race(want, gate)
+                let _ = std.sync.Atomic.into_inner(move gate)
+                let elapsed = std.sys.Clock.now() - at
+                assert winner == want
+                assert elapsed >= 100_000_000u64
+            }
+        }
+    }
+}
+
+test "on green: a cancelled task drops its heap Result once" {
+    if !green_tasks_supported() { return }
+    provide { Tasks = GreenTasks } {
+        for round: u64 in 0u64..120u64 {
+            scope {
+                let t_ok = fork {
+                    if (round & 1u64) == 0u64 {
+                        for k: u64 in 0u64..(round & 63u64) * 16u64 { let _ = std.u64.black_box(k) }
+                    }
+                    heap_word(round, false)?
+                }
+                let t_err = fork {
+                    if (round & 2u64) == 0u64 {
+                        for k: u64 in 0u64..(round & 31u64) * 32u64 { let _ = std.u64.black_box(k) }
+                    }
+                    heap_word(round + 1000u64, true)?
+                }
+                if (round & 3u64) == 0u64 {
+                    Task.cancel(move t_ok)
+                    let r_err = Task.join(move t_err)
+                    assert match r_err { std.Result.Err { error } => error.text == "word-${round + 1000u64}-tail", std.Result.Ok { .. } => false }
+                } else {
+                    Task.cancel(move t_err)
+                    let r_ok = Task.join(move t_ok)
+                    assert match r_ok { std.Result.Ok { value } => value == "word-$round-tail", std.Result.Err { .. } => false }
+                }
+            }
+        }
+    }
+}
+
+test "on green: Clock.Live and Dns.Live work inside forks" {
+    if !green_tasks_supported() { return }
+    provide { std.sys.Clock.Live, std.sys.Dns.Live, Tasks = GreenTasks } {
+        let res: (u64, u64) = scope {
+            let t_sleep = fork { tasks_worker_sleep_once(1_000u64) }
+            let t_dns = fork {
+                match (try std.sys.Dns.resolve("127.0.0.1")) {
+                    std.Result.Ok { value: addrs } => addrs.len()
+                    std.Result.Err { .. } => 0u64
+                }
+            }
+            let slept: u64 = Task.join(move t_sleep).ok() ?? 0u64
+            let resolved: u64 = Task.join(move t_dns).ok() ?? 0u64
+            (slept, resolved)
+        }
+        assert res.0 == 42u64 && res.1 >= 1u64
+    }
+}
+
+test "on green: sibling forks hold their own job_id values and the caller keeps its own" {
+    if !green_tasks_supported() { return }
+    if !std.rt.rt_tls_has_ext512() { return }
+    let parent_id = job_id()
+    assert !std.rt.job_forked_inline()
+    let (a, b) = provide { Tasks = GreenTasks } { job_views_of_siblings() }
+    assert job_ids_distinct(parent_id, a.id, b.id)
+    assert a.again == a.id && b.again == b.id
+    assert job_id() == parent_id && !std.rt.job_forked_inline()
+}
+
+test "on green: scope_cancelled and scope_watches track the scope chain" {
+    if !green_tasks_supported() { return }
+    let zero = make_cancel_token(0u64, 0u64)
+    assert !scope_cancelled()
+    assert !scope_watches(zero)
+    let detached_f = det_scope_enter(zero, std.Option<u64>.None, 1u64)
+    let detached_tok = ScopeFrame.token(detached_f)
+    assert !scope_watches(detached_tok)
+    provide { Tasks = GreenTasks } {
+        scope {
+            let outer = scope_token()
+            let sib_f = det_scope_enter(outer, std.Option<u64>.None, 2u64)
+            let sib_tok = ScopeFrame.token(sib_f)
+            assert !scope_cancelled()
+            assert scope_watches(outer)
+            assert !scope_watches(zero)
+            assert !scope_watches(detached_tok)
+            assert !scope_watches(sib_tok)
+            scope {
+                let inner = scope_token()
+                assert !scope_cancelled()
+                assert scope_watches(inner)
+                assert scope_watches(outer)
+                assert !scope_watches(sib_tok)
+                assert !scope_watches(detached_tok)
+                let child = fork { (scope_cancelled(), scope_watches(inner), scope_watches(outer), scope_watches(sib_tok)) }
+                let (c_can, c_in, c_out, c_sib) = child.join_ok()
+                assert !c_can && c_in && c_out && !c_sib
+                inner.cancel()
+                assert scope_cancelled()
+                assert scope_watches(inner)
+            }
+            assert !scope_cancelled()
+            scope {
+                let inner2 = scope_token()
+                assert !scope_cancelled()
+                outer.cancel()
+                assert scope_cancelled()
+                assert scope_watches(inner2)
+                assert scope_watches(outer)
+            }
+            assert scope_cancelled()
+            det_scope_exit(sib_f)
+        }
+    }
+    det_scope_exit(detached_f)
+    assert !scope_cancelled()
+}
+
+test "on green: a CancelSource sent over a channel cancels a sibling scope" {
+    if !green_tasks_supported() { return }
+    provide { Tasks = GreenTasks } {
+        // Scope A creates a CancelSource, sends a shared handle over Channel<CancelSource> to a
+        // sibling scope B, and cancels it after B blocks on tok.wait() and tok.wait_timeout().
+        let ch: std.sync.Channel<CancelSource> = std.sync.Channel.new<CancelSource>(4u64)
+        defer ch.close_drain(|move s: CancelSource| { CancelSource.close(move s) })
+        let ready = std.sync.WaitFlag.new()
+        defer ready.close()
+        let done_b = std.sync.WaitFlag.new()
+        defer done_b.close()
+        let scratch = std.sync.WaitFlag.new()
+        defer scratch.close()
+
+        let (woke_ok, elapsed_ns) = scope {
+            let task_b = fork {
+                scope {
+                    let s_b: CancelSource = try { ch.recv()? } catch { _ => { assert false; CancelSource.new() } }
+                    defer CancelSource.close(move s_b)
+                    assert !s_b.is_cancelled()
+                    let tok = s_b.token()
+                    ready.notify_all()
+                    let t0 = std.rt.monotonic_ns()
+                    let woke = tok.wait_timeout(5_000_000_000u64)
+                    tok.wait()
+                    let dt = std.rt.monotonic_ns() - t0
+                    let after = s_b.is_cancelled() && tok.is_cancelled()
+                    done_b.notify_all()
+                    (woke && after, dt)
+                }
+            }
+            let src_a = CancelSource.new()
+            let hub_a = cancel_token_hub(src_a.token())
+            match ch.send(move src_a.share()) {
+                .Ok => (),
+                .Err(err) => {
+                    match move err {
+                        .Full { item } | .Closed { item } => CancelSource.close(move item),
+                    }
+                    assert false
+                },
+            }
+            assert ready.wait_timeout(2_000_000_000u64)
+            assert wait_for_hub_waiters(hub_a, 1u64, scratch)
+            src_a.cancel()
+            // Close the originator handle before joining task_b: task_b's own shared handle keeps
+            // the backing cell alive until task_b exits its scope and closes s_b.
+            CancelSource.close(move src_a)
+            assert done_b.wait_timeout(2_000_000_000u64)
+            task_b.join_ok()
+        }
+        assert woke_ok && elapsed_ns < 2_000_000_000u64
+    }
+}
+
+test "on green: a CancelSource wakes every waiter and timed waits expire" {
+    if !green_tasks_supported() { return }
+    provide { Tasks = GreenTasks } {
+        let src = CancelSource.new()
+        defer CancelSource.close(move src)
+        let hub_a = cancel_token_hub(src.token())
+        assert hub_a != 0u64
+
+        // Uncancelled zero and short timeouts expire cleanly with no leaked waiter node.
+        assert !src.token().wait_timeout(0u64)
+        assert !src.token().wait_timeout(5_000_000u64)
+        assert hub_waiters_are(hub_a, [])
+
+        let scratch = std.sync.WaitFlag.new()
+        defer scratch.close()
+        let t0 = std.rt.monotonic_ns()
+        let (w1, w2, w3, w4) = scope {
+            let f1 = fork {
+                let s1 = src.share()
+                defer CancelSource.close(move s1)
+                let tok = s1.token()
+                tok.wait()
+                tok.is_cancelled()
+            }
+            let f2 = fork {
+                // Borrow `src` directly across fork (Shareable).
+                let tok = src.token()
+                tok.wait()
+                tok.is_cancelled()
+            }
+            let f3 = fork {
+                let s2 = src.share()
+                defer CancelSource.close(move s2)
+                s2.token().wait_timeout(5_000_000_000u64)
+            }
+            let f4 = fork {
+                // Borrow `src` directly and wait with a long timeout.
+                src.token().wait_timeout(5_000_000_000u64)
+            }
+            assert wait_for_hub_waiters(hub_a, 4u64, scratch)
+            src.cancel()
+            (f1.join_ok(), f2.join_ok(), f3.join_ok(), f4.join_ok())
+        }
+        let elapsed = std.rt.monotonic_ns() - t0
+        assert w1 && w2 && w3 && w4
+        assert elapsed < 2_000_000_000u64
+        assert hub_waiters_are(hub_a, [])
+
+        // Already-cancelled waits return immediately after cancel.
+        let t1 = std.rt.monotonic_ns()
+        src.token().wait()
+        assert src.token().wait_timeout(5_000_000_000u64)
+        assert src.token().wait_timeout(0u64)
+        assert std.rt.monotonic_ns() - t1 < 500_000_000u64
+    }
+}
+
+test "on green: CancelSource shares, cancels and closes from sibling tasks" {
+    if !green_tasks_supported() { return }
+    let probe = CancelSource.new()
+    assert cancel_source_req_portable_shareable<CancelSource>(probe)
+    CancelSource.close(move probe)
+
+    provide { Tasks = GreenTasks } {
+        // Releasing peer handles concurrently without calling cancel never cancels the survivor.
+        let keep = CancelSource.new()
+        let keep_ch: std.sync.Channel<CancelSource> = std.sync.Channel.new<CancelSource>(4u64)
+        defer keep_ch.close_drain(|move s: CancelSource| { CancelSource.close(move s) })
+        for _ in 0u64..3u64 {
+            match keep_ch.send(move keep.share()) {
+                .Ok => (),
+                .Err(err) => {
+                    match move err {
+                        .Full { item } | .Closed { item } => CancelSource.close(move item),
+                    }
+                    assert false
+                },
+            }
+        }
+        scope {
+            let t1 = fork {
+                let p = try { keep_ch.recv()? } catch { _ => { assert false; CancelSource.new() } }
+                CancelSource.close(move p)
+            }
+            let t2 = fork {
+                let p = try { keep_ch.recv()? } catch { _ => { assert false; CancelSource.new() } }
+                CancelSource.close(move p)
+            }
+            let t3 = fork {
+                let p = try { keep_ch.recv()? } catch { _ => { assert false; CancelSource.new() } }
+                CancelSource.close(move p)
+            }
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+        assert !keep.is_cancelled()
+        CancelSource.close(move keep)
+
+        // Concurrent share + cancel + close across 64 rounds (verifies 0 leaks/UAF under scrub).
+        for round in 0u64..64u64 {
+            let root = CancelSource.new()
+            let should_cancel = (round & 1u64) == 0u64
+            let all_ok = scope {
+                let ta = fork {
+                    let a = root.share()
+                    defer CancelSource.close(move a)
+                    let extra = a.share()
+                    if should_cancel { extra.cancel() }
+                    let seen = a.is_cancelled()
+                    CancelSource.close(move extra)
+                    !should_cancel || seen
+                }
+                let tb = fork {
+                    let b = root.share()
+                    defer CancelSource.close(move b)
+                    if should_cancel { b.cancel() }
+                    let _ = b.token().is_cancelled()
+                    true
+                }
+                let tc = fork {
+                    let c = root.share()
+                    defer CancelSource.close(move c)
+                    let extra = c.share()
+                    let _ = extra.is_cancelled()
+                    CancelSource.close(move extra)
+                    true
+                }
+                let td = fork {
+                    let extra = root.share()
+                    let _ = extra.token().is_cancelled()
+                    CancelSource.close(move extra)
+                    true
+                }
+                let ra = ta.join_ok()
+                let rb = tb.join_ok()
+                let rc = tc.join_ok()
+                let rd = td.join_ok()
+                ra && rb && rc && rd
+            }
+            assert all_ok
+            assert root.is_cancelled() == should_cancel
+            CancelSource.close(move root)
+        }
+    }
+}
+
+test "on green: par_map, par_for and parallel_for visit every index once" {
+    if !green_tasks_supported() { return }
+    let src: Vec<u64> = [i for i in 0u64..1009u64]
+    provide { Arena, GreenTasks } {
+        assert par_for_family_sweep(src.view_of())
+        assert parallel_for_sweep()
+        assert par_map_lin_sweep()
+        let words = par_map(src.view_of()[0..300], pool_word)
+        assert words.len() == 300u64 && words[0] == "item-0" && words[299] == "item-299"
+        let tiles: Vec<str> = par_map_dynamic<u64, str>(src.view_of()[0..260], 3u64, pool_long_word)
+        assert tiles.len() == 260u64
+        for i in 0..260u64 { assert tiles[i] == pool_long_word(i) }
+    }
+}
+
+test "on green: nested par_map and par_for keep the provider" {
+    if !green_tasks_supported() { return }
+    let rows: Vec<u64> = [r for r in 1u64..130u64]
+    let hits = std.sync.Atomic.new(0u64)
+    provide { GreenTasks } {
+        let width = Tasks.width()
+        let sums = std.rt.nested_sums(rows.view_of())
+        for i in 0..rows.len() { assert sums[i] == rows[i] * 10 + width }
+        par_for(rows.view_of(), |row: u64| -> () {
+            let _ = hits.fetch_add(nested_row_sum(row), std.sync.Ordering.AcqRel)
+        })
+    }
+    assert std.sync.Atomic.into_inner(move hits) == 83850
+}
+
+test "on green: par_map keeps every slot after a cancel" {
+    if !green_tasks_supported() { return }
+    let xs: Vec<u64> = [i for i in 0u64..80u64]
+    let hits = std.sync.Atomic.new(0u64)
+    provide { GreenTasks } {
+        scope {
+            let tok = scope_token()
+            tok.cancel()
+            let a = par_map(xs.view_of(), |i: u64| -> u64 { if std.rt.scope_cancelled() { i } else { 999 } })
+            let b = par_map_dynamic(xs.view_of(), 4, |i: u64| -> u64 { nested_row_sum(i) })
+            assert a.len() == xs.len()
+            assert b.len() == xs.len()
+            for i in 0..xs.len() {
+                assert a[i] == i
+                assert b[i] == i * 10
+            }
+            par_for(xs.view_of(), |x: u64| -> () { let _ = hits.fetch_add(x, std.sync.Ordering.AcqRel) })
+            par_for_chunks_mut(mut xs.view_of_mut(), 5, |i: u64, mut chunk: [u64]| -> () { chunk[0] = i + 1 })
+        }
+    }
+    assert std.sync.Atomic.into_inner(move hits) == 3160
+    for i in 0..16u64 { assert xs[i * 5] == i + 1 }
+}
+
+test "on green: par_map uses the immediate scope and never closes the caller" {
+    if !green_tasks_supported() { return }
+    let rows: Vec<u64> = [i for i in 1u64..65u64]
+    provide { GreenTasks } {
+        scope {
+            let parent = scope_token()
+            let done = par_map(rows.view_of(), |row: u64| -> u64 {
+                if std.rt.local_stop() { nested_row_sum(row) } else { 0 }
+            })
+            for i in 0..rows.len() { assert done[i] == 10 * rows[i] }
+            assert !parent.is_cancelled()
+            let job = fork { nested_row_sum(7) }
+            assert job.join_ok() == 70
+        }
+    }
+}
+
+test "on green: par_map workers can call a forking helper" {
+    if !green_tasks_supported() { return }
+    let rows: Vec<u64> = [1, 2, 3, 4]
+    provide { GreenTasks } {
+        scope {
+            let parent = scope_token()
+            let outcomes = par_map(rows.view_of(), |r: u64| -> u64 {
+                let local = Tasks.scope_context(.None)
+                if local == parent { return 0 }
+                scope { std.rt.fork_sum(r) }
+            })
+            for i in 0..rows.len() { assert outcomes[i] == rows[i] * 10 }
+            assert !parent.is_cancelled()
+        }
+    }
+}
+
+test "on green: a parent cancels a running tile through fork and worker scopes" {
+    if !green_tasks_supported() { return }
+    let ready = std.sync.WaitFlag.new()
+    defer ready.close()
+    let woke = std.sync.WaitFlag.new()
+    defer woke.close()
+    let xs: Vec<u64> = [i for i in 0u64..128u64]
+    provide { GreenTasks } {
+        scope {
+            let parent = scope_token()
+            let task = fork { std.rt.map_until_parent_stops(xs.view_of(), ready, woke) }
+            let started = ready.wait_timeout(2_000_000_000)
+            parent.cancel()
+            // A timeout followed by a final cancellation poll also returns true.
+            // Require the wake before the worker's two-second deadline.
+            let prompt = woke.wait_timeout(1_000_000_000)
+            let finished = task.join_ok()
+            assert started
+            assert prompt
+            assert woke.is_set()
+            assert finished
+        }
+    }
+}
+
+test "on green: total helpers finish after a cancel, and a freed slot starts the next child" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        assert std.rt.total_wave(true)
+        assert std.rt.total_wave(false)
+        // `PoolTasks` skips this one as a known gap: its owner may run a child inline.
+        for _ in 0..8u64 { assert freed_slot_starts_third_child() }
+    }
+}
+
+test "on green: for_n_bounded keeps order and bounds concurrency" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        let empty: Vec<str> = for_n_bounded<str>(0u64, 3u64, |i: u64| -> str { comb_word("pe", i) })
+        assert empty.len() == 0u64
+
+        let one: Vec<str> = for_n_bounded<str>(1u64, 3u64, |i: u64| -> str { comb_word("po", i) })
+        assert one.len() == 1u64 && one[0] == comb_word("po", 0u64)
+
+        let inflight = std.sync.Atomic.new<u64>(0u64)
+        let peak = std.sync.Atomic.new<u64>(0u64)
+        let out: Vec<str> = for_n_bounded<str>(50u64, 3u64, |i: u64| -> str {
+            comb_enter(inflight, peak)
+            defer comb_leave(inflight)
+            let acc: u64 = 0u64
+            for k in 0u64..200u64 { acc = std.u64.wrapping_add(acc, k ^ i) }
+            let _ = std.u64.black_box(acc)
+            comb_word("p", i)
+        })
+        assert out.len() == 50u64
+        for i in 0u64..50u64 { assert out[i] == comb_word("p", i) }
+        assert std.sync.Atomic.into_inner(move inflight) == 0u64
+        assert std.sync.Atomic.into_inner(move peak) <= 3u64
+
+        // > 64 items and huge max_concurrency clamp.
+        let big: Vec<str> = for_n_bounded<str>(100u64, 10_000u64, |i: u64| -> str { comb_word("pw", i) })
+        assert big.len() == 100u64
+        for i in 0u64..100u64 { assert big[i] == comb_word("pw", i) }
+
+        // Parent cancellation drains all `n` slots so `Vec<T>` never exposes holes.
+        scope {
+            let parent = scope_token()
+            let drained: Vec<str> = for_n_bounded<str>(16u64, 3u64, |i: u64| -> str {
+                if i == 0u64 { parent.cancel() }
+                comb_word("pc", i)
+            })
+            assert drained.len() == 16u64
+            for i in 0u64..16u64 { assert drained[i] == comb_word("pc", i) }
+        }
+    }
+}
+
+test "on green: for_n_unordered bounds concurrency and stops on cancel" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        let zero_hits = std.sync.Atomic.new<u64>(0u64)
+        for_n_unordered(0u64, 2u64, |_i: u64| -> () {
+            let _ = zero_hits.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        })
+        assert std.sync.Atomic.into_inner(move zero_hits) == 0u64
+
+        let inflight = std.sync.Atomic.new<u64>(0u64)
+        let peak = std.sync.Atomic.new<u64>(0u64)
+        let seen_mask = std.sync.Atomic.new<u64>(0u64)
+        let seen_count = std.sync.Atomic.new<u64>(0u64)
+        for_n_unordered(40u64, 2u64, |i: u64| -> () {
+            comb_enter(inflight, peak)
+            defer comb_leave(inflight)
+            let acc: u64 = 0u64
+            for k in 0u64..200u64 { acc = std.u64.wrapping_add(acc, k ^ i) }
+            let _ = std.u64.black_box(acc)
+            let _ = seen_mask.fetch_or(1u64 << i, std.sync.Ordering.AcqRel)
+            let _ = seen_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        })
+        assert std.sync.Atomic.into_inner(move seen_mask) == (1u64 << 40u64) - 1u64
+        assert std.sync.Atomic.into_inner(move seen_count) == 40u64
+        assert std.sync.Atomic.into_inner(move inflight) == 0u64
+        assert std.sync.Atomic.into_inner(move peak) <= 2u64
+
+        // Mid-run parent cancel: hold worker 1 until worker 0 cancels parent so claim loop stops promptly.
+        scope {
+            let parent = scope_token()
+            let cancelled_flag = std.sync.WaitFlag.new()
+            defer cancelled_flag.close()
+            let hits = std.sync.Atomic.new<u64>(0u64)
+            for_n_unordered(200u64, 2u64, |i: u64| -> () {
+                let _ = hits.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                if i == 0u64 {
+                    parent.cancel()
+                    cancelled_flag.notify_all()
+                } else {
+                    let _ = cancelled_flag.wait_timeout(5_000_000_000u64)
+                }
+            })
+            let got = std.sync.Atomic.into_inner(move hits)
+            assert got >= 1u64 && got <= 4u64
+        }
+    }
+}
+
+test "on green: all_n orders Ok, cancels on Err and drops cleanly" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        let r0 = all_n<str, CombErr>(0u64, 4u64, |i: u64| -> std.Result<str, CombErr> {
+            std.Result<str, CombErr>.Ok { value: comb_word("pa0", i) }
+        })
+        assert r0 is .Ok { .. }
+
+        let r_ok = all_n<str, CombErr>(80u64, 4u64, |i: u64| -> std.Result<str, CombErr> {
+            std.Result<str, CombErr>.Ok { value: comb_word("paok", i) }
+        })
+        match r_ok {
+            std.Result.Ok { value } => {
+                assert value.len() == 80u64
+                for i in 0u64..80u64 { assert value[i] == comb_word("paok", i) }
+            }
+            std.Result.Err { .. } => assert false
+        }
+
+        // Single Err cancels waiting sibling and drops earlier Ok values (> 64 slots for heap bitmap).
+        let sib_ready = std.sync.WaitFlag.new()
+        defer sib_ready.close()
+        let sib_woke = std.sync.Atomic.new<u64>(0u64)
+        let started = std.sync.Atomic.new<u64>(0u64)
+        let r_err = all_n<str, CombErr>(80u64, 3u64, |i: u64| -> std.Result<str, CombErr> {
+            let _ = started.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            if i == 0u64 {
+                sib_ready.notify_all()
+                let woke = scope { scope_token().wait_timeout(5_000_000_000u64) }
+                if woke { let _ = sib_woke.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                return std.Result<str, CombErr>.Ok { value: comb_word("sib-ok", i) }
+            }
+            if i == 1u64 {
+                let _ = sib_ready.wait_timeout(5_000_000_000u64)
+                return std.Result<str, CombErr>.Err { error: comb_err(1u64, "pboom") }
+            }
+            std.Result<str, CombErr>.Ok { value: comb_word("other-ok", i) }
+        })
+        match r_err {
+            std.Result.Ok { .. } => assert false
+            std.Result.Err { error } => assert error.idx == 1u64 && error.msg == comb_word("pboom", 1u64)
+        }
+        assert std.sync.Atomic.into_inner(move sib_woke) == 1u64
+        let _ = std.sync.Atomic.into_inner(move started)
+
+        // Competing Errs + ZST.
+        let r_multi = all_n<str, CombErr>(20u64, 4u64, |i: u64| -> std.Result<str, CombErr> {
+            std.Result<str, CombErr>.Err { error: comb_err(i, "pmulti") }
+        })
+        assert r_multi is .Err { .. }
+
+        let r_zst = all_n<(), ()>(16u64, 4u64, |_i: u64| -> std.Result<(), ()> {
+            std.Result<(), ()>.Ok { value: () }
+        })
+        match r_zst {
+            std.Result.Ok { value } => assert value.len() == 16u64
+            std.Result.Err { .. } => assert false
+        }
+    }
+}
+
+test "on green: race_n_ok takes the first Ok, keeps the lowest Err and cancels losers" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks } {
+        let ok1 = race_n_ok<str, CombErr>(1u64, 2u64, |_i: u64| -> std.Result<str, CombErr> {
+            std.Result<str, CombErr>.Ok { value: comb_word("pr1", 0u64) }
+        })
+        assert ok1 is .Ok { .. }
+
+        let err1 = race_n_ok<str, CombErr>(1u64, 2u64, |_i: u64| -> std.Result<str, CombErr> {
+            std.Result<str, CombErr>.Err { error: comb_err(0u64, "pr1e") }
+        })
+        assert err1 is .Err { .. }
+
+        // Fast Err + slow Ok: Err does not cancel sibling; slow Ok wins and drops Err cleanly.
+        let err0_done = std.sync.WaitFlag.new()
+        defer err0_done.close()
+        let ok_saw_cancel = std.sync.Atomic.new<u64>(0u64)
+        let r_slow = race_n_ok<str, CombErr>(2u64, 2u64, |i: u64| -> std.Result<str, CombErr> {
+            if i == 0u64 {
+                err0_done.notify_all()
+                return std.Result<str, CombErr>.Err { error: comb_err(0u64, "pfast-err") }
+            }
+            let _ = err0_done.wait_timeout(5_000_000_000u64)
+            if scope_cancelled() { let _ = ok_saw_cancel.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+            std.Result<str, CombErr>.Ok { value: comb_word("pslow-ok", 1u64) }
+        })
+        match r_slow {
+            std.Result.Ok { value } => assert value == comb_word("pslow-ok", 1u64)
+            std.Result.Err { .. } => assert false
+        }
+        assert std.sync.Atomic.into_inner(move ok_saw_cancel) == 0u64
+
+        // All Err out of order (2 -> 1 -> 0): returns lowest-index Err(0).
+        let e2_done = std.sync.WaitFlag.new()
+        defer e2_done.close()
+        let e1_done = std.sync.WaitFlag.new()
+        defer e1_done.close()
+        let r_ooo = race_n_ok<str, CombErr>(3u64, 3u64, |i: u64| -> std.Result<str, CombErr> {
+            if i == 2u64 {
+                e2_done.notify_all()
+                return std.Result<str, CombErr>.Err { error: comb_err(2u64, "pooo") }
+            }
+            if i == 1u64 {
+                let _ = e2_done.wait_timeout(5_000_000_000u64)
+                e1_done.notify_all()
+                return std.Result<str, CombErr>.Err { error: comb_err(1u64, "pooo") }
+            }
+            let _ = e1_done.wait_timeout(5_000_000_000u64)
+            std.Result<str, CombErr>.Err { error: comb_err(0u64, "pooo") }
+        })
+        match r_ooo {
+            std.Result.Ok { .. } => assert false
+            std.Result.Err { error } => assert error.idx == 0u64 && error.msg == comb_word("pooo", 0u64)
+        }
+
+        // Winning Ok cancels sibling and drops losing Ok heap value cleanly.
+        let sib_ready = std.sync.WaitFlag.new()
+        defer sib_ready.close()
+        let sib_woke = std.sync.Atomic.new<u64>(0u64)
+        let r_win = race_n_ok<str, CombErr>(2u64, 2u64, |i: u64| -> std.Result<str, CombErr> {
+            if i == 0u64 {
+                sib_ready.notify_all()
+                let woke = scope { scope_token().wait_timeout(5_000_000_000u64) }
+                if woke { let _ = sib_woke.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                return std.Result<str, CombErr>.Ok { value: comb_word("ploser", 0u64) }
+            }
+            let _ = sib_ready.wait_timeout(5_000_000_000u64)
+            std.Result<str, CombErr>.Ok { value: comb_word("pwinner", 1u64) }
+        })
+        match r_win {
+            std.Result.Ok { value } => assert value == comb_word("pwinner", 1u64)
+            std.Result.Err { .. } => assert false
+        }
+        assert std.sync.Atomic.into_inner(move sib_woke) == 1u64
+
+        // Competing Oks and ZST.
+        let r_comp = race_n_ok<str, CombErr>(24u64, 4u64, |i: u64| -> std.Result<str, CombErr> {
+            std.Result<str, CombErr>.Ok { value: comb_word("pcomp", i) }
+        })
+        assert r_comp is .Ok { .. }
+
+        let r_zst_err = race_n_ok<(), ()>(6u64, 3u64, |_i: u64| -> std.Result<(), ()> {
+            std.Result<(), ()>.Err { error: () }
+        })
+        assert r_zst_err is .Err { .. }
+    }
+}
+
+test "on green: run_workers runs workers concurrently and in order" {
+    if !green_tasks_supported() { return }
+
+    provide { GreenTasks } {
+        assert run_workers_check_counts()
+        let caller_tid = std.perf.thread_id()
+        let entered = std.sync.Atomic.new<u64>(0u64)
+        let go = std.sync.WaitFlag.new()
+        let outs: Vec<(u64, bool, u64)> = run_workers<(u64, bool, u64)>(4u64, |wi: u64| -> (u64, bool, u64) {
+            let n = entered.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            if n == 4u64 { go.notify_all() }
+            let woke = go.wait_timeout(2_000_000_000u64)
+            (wi * 10u64 + 3u64, woke, std.perf.thread_id())
+        })
+        let got = std.sync.Atomic.into_inner<u64>(move entered)
+        std.sync.WaitFlag.close(move go)
+        assert got == 4u64 && outs.len() == 4u64
+        assert outs[0].0 == 3u64 && outs[1].0 == 13u64 && outs[2].0 == 23u64 && outs[3].0 == 33u64
+        assert outs[0].1 && outs[1].1 && outs[2].1 && outs[3].1
+        // One carrier: every worker ran on the caller's thread.
+        for i in 0..4u64 { assert outs[i].2 == caller_tid }
+    }
+}
+
+test "on green: run_workers captures shareable services" {
+    if !green_tasks_supported() { return }
+    provide { GreenTasks, std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio } {
+        let outs: Vec<(u64, bool, bool)> = run_workers<(u64, bool, bool)>(4u64, |wi: u64| -> (u64, bool, bool) {
+            let cpus = std.os.cpu_count()
+            let has_root = (try std.sys.Fs.exists("/")).is_ok()
+            let _ = std.sys.Stdio.is_tty(1i32)
+            (wi + (if cpus > 0u64 { 10u64 } else { 0u64 }), cpus > 0u64, has_root)
+        })
+        assert outs.len() == 4u64
+        for i in 0u64..4u64 {
+            assert outs[i].0 == i + 10u64 && outs[i].1 && outs[i].2
+        }
+    }
+}
+
+/// A heap text no small-string form can hold.
+priv fn timeout_text(label: str) -> str { "$label-heap-payload-heap-payload-heap-payload" }
+priv fn timeout_fail(label: str) -> str fails { WordErr } { fail WordErr { text: timeout_text(label) } }
+
+/// The threaded cases of `compiler/drive/with_timeout_e2e_tests.blood`; answers 0 or the number of the one that failed.
+priv fn green_timeout_cases() -> u8 needs { Tasks } {
+    // 1. Fast ok (heap str) cancels timer immediately.
+    let s_ok: str = try {
+        with_timeout(std.time.seconds(10)) { timeout_text("thr-ok") }
+    } catch {
+        Timeout {} => "timeout"
+    }
+    if s_ok != timeout_text("thr-ok") { return 30u8 }
+
+    // 2. Fast fail (heap str) cancels timer immediately.
+    let e_ok: bool = try {
+        let _ = with_timeout(std.time.seconds(10)) { timeout_fail("thr-err")? }
+        false
+    } catch {
+        WordErr { text } => text == timeout_text("thr-err")
+        Timeout {} => false
+    }
+    if !e_ok { return 31u8 }
+
+    // 3. Slow work times out and cancels body's `scope_token()` and `scope_cancelled()`.
+    let saw_tok = std.sync.Atomic.new(0u64)
+    let saw_sc = std.sync.Atomic.new(0u64)
+    let timed: bool = try {
+        let _ = with_timeout(std.time.millis(30)) {
+            let tok = scope_token()
+            if tok.wait_timeout(5_000_000_000u64) {
+                saw_tok.store(1u64, std.sync.Ordering.Release)
+            }
+            if scope_cancelled() {
+                saw_sc.store(1u64, std.sync.Ordering.Release)
+            }
+            timeout_text("thr-late")
+        }
+        false
+    } catch {
+        Timeout {} => true
+    }
+    if !timed { return 32u8 }
+    if std.sync.Atomic.into_inner(move saw_tok) != 1u64 { return 33u8 }
+    if std.sync.Atomic.into_inner(move saw_sc) != 1u64 { return 34u8 }
+
+    // 4. `d <= 0` fails deterministically without running body.
+    let ran = std.sync.Atomic.new(0u64)
+    let zero_ok = try {
+        let _ = with_timeout(std.time.Duration { ns: 0i64 }) {
+            ran.store(1u64, std.sync.Ordering.Release)
+            1u64
+        }
+        false
+    } catch {
+        Timeout {} => true
+    }
+    if !zero_ok || std.sync.Atomic.into_inner(move ran) != 0u64 { return 35u8 }
+
+    // 5. Parent scope cancellation does NOT misreport `Timeout`.
+    let started = std.sync.WaitFlag.new()
+    defer started.close()
+    let parent_code: u64 = scope {
+        let ptok = scope_token()
+        let canceller = fork {
+            let _ = started.wait_timeout(5_000_000_000u64)
+            ptok.cancel()
+        }
+        let code: u64 = try {
+            with_timeout(std.time.seconds(10)) {
+                started.notify_all()
+                sleep(std.time.seconds(20))?
+                1u64
+            }
+        } catch {
+            Cancelled {} => 2u64
+            Timeout {} => 3u64
+        }
+        Task.join_ok(move canceller)
+        code
+    }
+    if parent_code != 2u64 { return 36u8 }
+
+    // 6. Diverging body with expected type (fast fail) compiles and runs cleanly on native LLVM.
+    let div_ok: bool = try {
+        let _: str = with_timeout(std.time.seconds(5)) { fail WordErr { text: timeout_text("thr-div") } }
+        false
+    } catch {
+        WordErr { text } => text == timeout_text("thr-div")
+        Timeout {} => false
+    }
+    if !div_ok { return 37u8 }
+
+    // 7. Unbounded `scope_token().wait()` directly in `body` wakes solely on timeout cancellation.
+    let wait_woke = std.sync.Atomic.new(0u64)
+    let wait_timed: bool = try {
+        with_timeout(std.time.millis(30)) {
+            scope_token().wait()
+            wait_woke.store(1u64, std.sync.Ordering.Release)
+        }
+        false
+    } catch {
+        Timeout {} => true
+    }
+    if !wait_timed || std.sync.Atomic.into_inner(move wait_woke) != 1u64 { return 38u8 }
+    0u8
+}
+
+test "on green: with_timeout returns, fails, expires and is cancelled like on threads" {
+    if !green_tasks_supported() { return }
+    assert provide { GreenTasks } { green_timeout_cases() } == 0u8
+}
