@@ -43,7 +43,9 @@ threads each. The client's workers have CPUs 8 to 15 to themselves. The numbers 
 | Load | |
 |---|---|
 | `wait-open` | 10,000 connections, each sends the next 100 ms request when the last is answered. The first requests are spread over 100 ms |
-| `wait-50k` | 10,000 connections, 50,000 requests of 100 ms per second on a fixed schedule |
+| `wait-50k` | 10,000 connections, 50,000 requests of 100 ms per second on a fixed schedule. Any rate in thousands works: `wait-60k` |
+| `wait-50k-few` | The same rate over 7,500 connections |
+| `wait-50k-sib`, `wait-open-sib` | As `wait-50k` or `wait-open`, and from 2 s into the window 1.5 s of memory-heavy work on the second thread of a one-core server's core |
 | `echo-104`, `echo-1000`, `echo-64` | Echoes without a pause on that many connections |
 | `short` | 2,500 connections per second, one echo each. The client closes first |
 | `new` | `echo-1000`, and one second into the window 1,000 new clients, as fast as one client thread can open them |
@@ -88,15 +90,20 @@ in any 120 seconds. The exit status is 1 if a reply was wrong or missing.
   Without a schedule each connection waits for its reply before it sends again, so the delay shows
   queueing at full load.
 - `lag_*`: how late the client sent requests that were free to go. Large values mean a disturbed client.
+- `owed_*`: the same for requests that had to wait for a late reply to the connection's last one.
+- `serve_*`: from when a request was really sent to its reply, less the 100 ms of a wait. `delay_*`
+  also holds what an earlier late reply on the connection cost.
 - `first_*`: from the start of the burst to a new client's reply. `own_*`: from its own connect.
 - `cpu_pct`: the server's own CPU time. It leaves out the network's soft interrupts. `core_pct`
   counts everything on the server's CPUs, other programs too, so use it only for a quiet one-core server.
+  It is reliable at full load only: below that it has read less than `cpu_pct`, which cannot be.
 - `client_idle_pct`: the part of the window in which the busiest worker had nothing to do. Near 0,
   the client is the limit and not the server, and `rps` is a lower bound. `down_client_cpu_pct` says
   the same for the download when it is near 100.
 - `sibling_pct`, `foreign_pct`: work of other programs on the second thread of the server's core, and
   on all CPUs the point does not use.
 - `held_up_us`: time in which the server's threads were ready but had no CPU, summed over the threads.
-- `client_gap_us`: the longest time in which a client worker did not look at its sockets.
-- `late_*`: how many requests on a schedule were answered more than 2 ms late, and the part of the
-  window in which they were due.
+- `client_gap_us`: the longest time from one look of a client worker at its sockets to the next.
+- `late_n`: how many requests on a schedule were answered more than 2 ms late. `late_ms`: the stretches
+  of the window in which they were due, as `from-to:count`, up to 50 ms apart counting as one.
+- `window_at_ns`: the start of the window on the monotonic clock.
