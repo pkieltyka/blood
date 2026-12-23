@@ -551,7 +551,7 @@ Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` (OS threads
 `std.tasks.Tasks.width()` gives `PoolTasks` parallelism.
 - `par_map(items, f) -> Vec<U>` preserves order; `par_for(items, f)` visits all items even if cancelled.
 - `par_map_dynamic(items, chunk_len, f)` work-steals; `par_for_chunks_mut(items, chunk_len, f)` gets `(chunk_index, disjoint mut slice)`, `chunk_len == 0` traps; cancelling skips no chunk.
-- Workers reach only `shareable` services and state (`Mutex`, `Atomic`). Channels, locks and most `std.sys` I/O lend the slot while threads remain; most `std.os`, `Bytes.read_from_fd` and C calls don't.
+- Workers reach only `shareable` services/state (`Mutex`, `Atomic`). Channels, locks and most `std.sys` I/O lend the slot while threads remain; most `std.os`, `Bytes.read_from_fd` and C calls don't. If all pool threads (`Tasks.carrier_limit()`) wait outside join/scope on a queued task, it hangs.
 
 ## Green tasks
 `provide { std.tasks.GreenTasks } { ... }` runs every `fork` of a scope on the thread that opened the outermost scope, each on its own stack. A task that waits hands the thread to the next one, so thousands of waiting tasks need no more threads.
