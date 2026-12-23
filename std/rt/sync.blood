@@ -8649,6 +8649,10 @@ pub fn pool_block_hint() {
     }
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
     if page == 0 { return () }
+    // A running green task must never hand off its carrier pool worker's runnable token (its
+    // siblings still run on this carrier); the carrier idle loop clears `TLS_FLAG_GREEN` before
+    // calling `pool_block_hint()`.
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 { return () }
     if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING
         || (std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire) < 2
             && std.rt.atomic_load_at<u64>(page + POOL_BASE_CAP_OFF, std.sync.Ordering.Acquire) < 2)
