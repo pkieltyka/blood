@@ -820,6 +820,30 @@ pub fn green_wake_u32(addr: u64, all: bool) {
     let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, op, addr);
 }
 
+/// Dispatches a green-thread park on `*addr == expect` (with optional `timeout_ns`) when running
+/// on an active green carrier (`TLS_FLAG_GREEN` set and green hook published on the pool page).
+/// Returns `true` if handled on the green carrier (including an immediate `Some(0)` timeout), or
+/// `false` if the caller should fall through to its ordinary system wait. Lives in `std/rt/mem.blood`
+/// so `park_point`, user `Mutex`, and `Clock.Live.sleep` share one VM/Wasm-safe dispatch without
+/// referencing `std/rt/green.blood`.
+@overflow(trap)
+pub fn green_park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> bool {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return false }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return false }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return false }
+    let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if code == 0u64 { return false }
+    if timeout_ns is .Some(0u64) { return true }
+    let has_to: u64 = if timeout_ns is .Some { 1u64 } else { 0u64 };
+    let to_ns: u64 = match timeout_ns { .Some(ns) => ns, .None => 0u64 };
+    let req = GreenParkReq { addr, expect: expect.to_u64(), has_timeout: has_to, timeout_ns: to_ns };
+    let req_a: u64 = green_park_req_addr(req);
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_PARK_POINT, req_a);
+    let _ = std.u64.black_box(req_a);
+    true
+}
+
 /// Brief spin budget for a once-init latch before parking with `park_u32`.
 pub const ONCE_SPIN_BEFORE_PARK: u64 = 64u64;
 

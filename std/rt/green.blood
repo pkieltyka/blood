@@ -1246,6 +1246,16 @@ priv fn green_entry_job_code() -> u64 {
     code
 }
 
+/// Resolves the active waiter record (`GTASK_*`) on a green carrier: returns `TLS_GREEN_TASK` for
+/// a child task, or `sched + GSCHED_ROOT_TASK` for the carrier root (which runs with
+/// `TLS_FLAG_GREEN` set and `TLS_GREEN_TASK == 0` so mutex/scope ownership keeps its OS thread ID
+/// with a single TLS load). Returns `0` off a carrier or when `sched == 0`.
+priv fn green_current_waiter(sched: u64) -> u64 {
+    if sched == 0u64 || (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
+    let task: u64 = tls_get(TLS_GREEN_TASK);
+    if task != 0u64 { task } else { sched + GSCHED_ROOT_TASK }
+}
+
 /// Suspends the current task and switches back to the carrier's scheduler loop.
 /// Kept non-inlined so its `_setjmp` frame stays live on the task's stack while paused.
 /// When `is_yield` is `true`, marks `GTASK_YIELDED = 1` and `GREEN_TASK_READY` so the scheduler
@@ -1254,9 +1264,9 @@ priv fn green_entry_job_code() -> u64 {
 @cold
 @overflow(wrap)
 priv fn green_task_switch_to_sched(is_yield: bool) {
-    let task: u64 = tls_get(TLS_GREEN_TASK);
     let sched: u64 = tls_get(TLS_GREEN_SCHED);
-    if task == 0u64 || sched == 0u64 || !std.os.linux() { return () }
+    let task: u64 = green_current_waiter(sched);
+    if task == 0u64 || rt_load_u64(task, GTASK_IS_ROOT) != 0u64 || !std.os.linux() { return () }
     let resumed: i32 = provide { GreenSys } { GreenSys.setjmp(task + GTASK_JMP) };
     if resumed == 0i32 {
         // Flush any unflushed profiler deltas while the task's state is still current so an exit
@@ -1407,7 +1417,7 @@ priv fn green_root_wait_until_consumed(sched: u64, root_task: u64) {
     }
     green_swap_state(sched + GSCHED_SCHED_STATE, sched + GSCHED_ROOT_STATE);
     tls_set(TLS_GREEN_SCHED, sched);
-    tls_set(TLS_GREEN_TASK, root_task);
+    tls_set(TLS_GREEN_TASK, 0u64);
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN)
 }
 
@@ -1416,10 +1426,9 @@ priv fn green_root_wait_until_consumed(sched: u64, root_task: u64) {
 @overflow(trap)
 priv fn green_park_link_deadline(addr: u64, expect: u32, deadline: u64) -> bool {
     if !std.os.linux() || std.perf.steps() != 0u64 { return false }
-    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return false }
     let sched: u64 = tls_get(TLS_GREEN_SCHED);
-    let task: u64 = tls_get(TLS_GREEN_TASK);
-    if sched == 0u64 || task == 0u64 || addr == 0u64 { return false }
+    let task: u64 = green_current_waiter(sched);
+    if task == 0u64 || addr == 0u64 { return false }
     let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     if table == 0u64 { return false }
@@ -1462,8 +1471,8 @@ pub fn green_park_link_timed(addr: u64, expect: u32, has_timeout: u64, timeout_n
 /// Switches the currently linked task or carrier root back to the scheduler loop.
 priv fn green_park_switch_current() {
     let sched: u64 = tls_get(TLS_GREEN_SCHED);
-    let task: u64 = tls_get(TLS_GREEN_TASK);
-    if sched == 0u64 || task == 0u64 { return () }
+    let task: u64 = green_current_waiter(sched);
+    if task == 0u64 { return () }
     if rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
         green_root_wait_until_consumed(sched, task)
     } else {
@@ -1488,7 +1497,8 @@ priv fn green_park_point_hook(req_a: u64) {
         return ()
     }
     if to_ns == 0u64 { return () }
-    let task: u64 = tls_get(TLS_GREEN_TASK);
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let task: u64 = green_current_waiter(sched);
     if task == 0u64 { return () }
     let now0: u64 = std.rt.monotonic_ns();
     let deadline: u64 = if to_ns > std.u64.MAX - now0 {
@@ -1512,8 +1522,8 @@ priv fn green_hook_run() {
     let arg: u64 = tls_get(TLS_GREEN_ARG1);
     let res: u64 = if op == GREEN_OP_YIELD {
         let sched: u64 = tls_get(TLS_GREEN_SCHED);
-        let task: u64 = tls_get(TLS_GREEN_TASK);
-        if sched != 0u64 && task != 0u64 && rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
+        let task: u64 = green_current_waiter(sched);
+        if task != 0u64 && rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
             green_ready_push(sched, task);
             green_root_wait_until_consumed(sched, task)
         } else {
@@ -1521,13 +1531,7 @@ priv fn green_hook_run() {
         }
         1u64
     } else if op == GREEN_OP_PARK_SWITCH {
-        let sched: u64 = tls_get(TLS_GREEN_SCHED);
-        let task: u64 = tls_get(TLS_GREEN_TASK);
-        if sched != 0u64 && task != 0u64 && rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
-            green_root_wait_until_consumed(sched, task)
-        } else {
-            green_task_switch_to_sched(false)
-        }
+        green_park_switch_current();
         1u64
     } else if op == GREEN_OP_PARK_POINT {
         green_park_point_hook(arg);
@@ -1740,7 +1744,7 @@ pub fn green_carrier_enter(sched: u64) -> (u64, u64, u64) {
     let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
     let prev_task: u64 = tls_get(TLS_GREEN_TASK);
     tls_set(TLS_GREEN_SCHED, sched);
-    tls_set(TLS_GREEN_TASK, sched + GSCHED_ROOT_TASK);
+    tls_set(TLS_GREEN_TASK, 0u64);
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
     (prev_flag, prev_sched, prev_task)
 }
@@ -1979,7 +1983,7 @@ pub fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
 /// Returns the running task's `(stack_base, stack_top)` on a carrier, or `(0, 0)`.
 pub fn green_current_stack_bounds() -> (u64, u64) {
     if !rt_tls_has_ext512() { return (0u64, 0u64) }
-    let task: u64 = tls_get(TLS_GREEN_TASK);
+    let task: u64 = green_current_waiter(tls_get(TLS_GREEN_SCHED));
     if task == 0u64 { return (0u64, 0u64) }
     (rt_load_u64(task, GTASK_STACK_BASE), rt_load_u64(task, GTASK_STACK_TOP))
 }
