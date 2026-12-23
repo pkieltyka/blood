@@ -807,9 +807,10 @@ pub const GREEN_COMP_SLOTS: u64 = 64u64;
 pub const GREEN_COMP_STRIDE: u64 = 64u64;
 pub const GTBL_COMP_OFF: u64 = GREEN_BUCKETS * GREEN_BUCKET_STRIDE;
 pub const GTBL_RECYCLE_OFF: u64 = GTBL_COMP_OFF + GREEN_COMP_SLOTS * GREEN_COMP_STRIDE;
-/// Process-local poller epoch stored inside the `MADV_WIPEONFORK` table (zeroed in a forked child
-/// so inherited `GreenSched` pollers are detected as stale before any registration, poll, or write).
-pub const GTBL_POLLER_EPOCH_OFF: u64 = GTBL_RECYCLE_OFF + 64u64;
+/// Process-local epoch stored inside the `MADV_WIPEONFORK` table (zeroed in a forked child so
+/// inherited `GreenSched` pollers and copied parked waiters from the parent are detected as stale
+/// before any registration, poll, unlink, or eventfd write).
+pub const GTBL_PROCESS_EPOCH_OFF: u64 = GTBL_RECYCLE_OFF + 64u64;
 /// Page-aligned 1,024-slot directory of per-fd chunk pointers (`1024 * 8 = 8192` bytes = 2 pages;
 /// all zeros means no chunks allocated; wiped on `fork()`).
 pub const GTBL_FD_DIR_OFF: u64 = GTBL_RECYCLE_OFF + 4096u64;

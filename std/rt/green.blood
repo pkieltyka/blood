@@ -213,10 +213,10 @@ priv const GREEN_GUARD_MODE_OFF: u64 = GREEN_LINE_OFF + 64u64;
 priv const GREEN_MAP_LIMIT_OFF: u64 = GREEN_LINE_OFF + 72u64;
 priv const GREEN_MAP_USED_OFF: u64 = GREEN_LINE_OFF + 80u64;
 priv const GREEN_MEMBARRIER_OFF: u64 = GREEN_LINE_OFF + 88u64;
-/// Monotonic poller epoch counter copied across `fork()` (never wiped); incremented via
-/// `fetch_add(1) + 1` BEFORE publishing into `GTBL_POLLER_EPOCH_OFF` so forked children always
+/// Monotonic process epoch counter copied across `fork()` (never wiped); incremented via
+/// `fetch_add(1) + 1` BEFORE publishing into `GTBL_PROCESS_EPOCH_OFF` so forked children always
 /// mint a strictly distinct epoch from their parent.
-priv const GREEN_POLLER_EPOCH_CTR_OFF: u64 = GREEN_LINE_OFF + 96u64;
+priv const GREEN_PROCESS_EPOCH_CTR_OFF: u64 = GREEN_LINE_OFF + 96u64;
 priv const GREEN_FAULT_GUARD_OFF: u64 = GREEN_LINE_OFF + 128u64;
 priv const GREEN_FAULT_GETCTX_OFF: u64 = GREEN_LINE_OFF + 136u64;
 priv const GREEN_FAULT_SETCTX_OFF: u64 = GREEN_LINE_OFF + 144u64;
@@ -227,6 +227,9 @@ priv const GREEN_FAULT_IDLE_HOOK_OFF: u64 = GREEN_LINE_OFF + 176u64;
 priv const GREEN_FAULT_WAKE_HOOK_OFF: u64 = GREEN_LINE_OFF + 184u64;
 priv const GREEN_FAULT_WIPEONFORK_OFF: u64 = GREEN_LINE_OFF + 192u64;
 priv const GREEN_FAULT_MADV_GUARD_FAIL_OFF: u64 = GREEN_LINE_OFF + 200u64;
+/// One-shot test fault switch: forces `green_poller_ensure`'s creation `epoll_wait(0)` probe to
+/// fail with the stored errno (`u64`) without publishing the poller.
+priv const GREEN_FAULT_EPOLL_PROBE_OFF: u64 = GREEN_LINE_OFF + 208u64;
 
 /// Reads a one-shot test fault switch with a plain `Relaxed` load and issues an `AcqRel` swap
 /// only when non-zero, avoiding atomic RMWs (`lock xchg`) on hot task start and slab paths.
@@ -263,7 +266,7 @@ priv const GTBL_BUCKETS_OFF: u64 = 0u64;
 /// Process-wide recycled `GreenSched` free list inside the `MADV_WIPEONFORK` table (`GreenSched`
 /// records are never freed so late remote notifications to `GSCHED_SLEEP_SEQ` remain benign
 /// spurious wakes, and a forked child sees an unlocked empty free list). `GTBL_RECYCLE_OFF`,
-/// `GTBL_POLLER_EPOCH_OFF`, `GTBL_FD_DIR_OFF`, and `GTBL_BYTES` live in `std/rt/mem.blood`.
+/// `GTBL_PROCESS_EPOCH_OFF`, `GTBL_FD_DIR_OFF`, and `GTBL_BYTES` live in `std/rt/mem.blood`.
 priv const GTBL_RECYCLE_LOCK: u64 = GTBL_RECYCLE_OFF + 0u64;
 priv const GTBL_RECYCLE_HEAD: u64 = GTBL_RECYCLE_OFF + 8u64;
 
@@ -357,7 +360,10 @@ priv const GTASK_IS_ROOT: u64 = 584u64;
 priv const GTASK_TIMED_OUT: u64 = 592u64;
 /// Enclosing `GreenTasks` scope's `live` word address (`0` for raw `green_sched_spawn` tasks).
 priv const GTASK_LIVE: u64 = 600u64;
-priv const GTASK_BYTES: u64 = 608u64;
+/// Process epoch stamped in `green_park_link_deadline` under the bucket lock so
+/// `green_timers_fire_due` never touches a wiped bucket for a waiter copied across `fork()`.
+priv const GTASK_WAIT_EPOCH: u64 = 608u64;
+priv const GTASK_BYTES: u64 = 624u64;
 
 /// `GreenSched` byte layout (16-byte aligned; scheduler `jmp_buf` sits at offset 0).
 priv const GSCHED_JMP: u64 = 0u64;
@@ -419,8 +425,8 @@ priv const GSCHED_EVENT_FD: u64 = GSCHED_INBOX_HEAD + 128u64;
 priv const GSCHED_IO_WAITERS: u64 = GSCHED_INBOX_HEAD + 136u64;
 /// Latched `epoll_pwait2` support on this record (`0` = untested, `1` = supported, `2` = fallback `epoll_wait`).
 priv const GSCHED_PWAIT2_MODE: u64 = GSCHED_INBOX_HEAD + 144u64;
-/// Process poller epoch under which `GSCHED_EPOLL_FD`/`GSCHED_EVENT_FD` were created (`0` = none).
-/// Valid only while equal to `table + GTBL_POLLER_EPOCH_OFF`; stale in a forked child until repaired.
+/// Process epoch under which `GSCHED_EPOLL_FD`/`GSCHED_EVENT_FD` were created (`0` = none).
+/// Valid only while equal to `table + GTBL_PROCESS_EPOCH_OFF`; stale in a forked child until repaired.
 priv const GSCHED_POLLER_EPOCH: u64 = GSCHED_INBOX_HEAD + 152u64;
 /// Embedded `GreenTask` record for the carrier's root waiter (16-byte aligned).
 priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 160u64;
@@ -1195,16 +1201,43 @@ priv fn green_timers_fire_due(sched: u64) -> u64 {
         green_timer_remove(sched, task);
         let bkt: u64 = std.rt.atomic_load_at<u64>(task + GTASK_WAIT_BUCKET, std.sync.Ordering.Acquire);
         if bkt != 0u64 {
-            green_bucket_lock(bkt);
-            if rt_load_u64(task, GTASK_WAIT_LINKED) != 0u64 && rt_load_u64(task, GTASK_WAIT_BUCKET) == bkt {
-                green_bucket_unlink_locked(bkt, task);
+            let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+            let table: u64 = if page != 0u64 {
+                std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire)
+            } else {
+                0u64
+            };
+            let tbl_ep: u64 = if table != 0u64 {
+                std.rt.atomic_load_at<u64>(table + GTBL_PROCESS_EPOCH_OFF, std.sync.Ordering.Acquire)
+            } else {
+                0u64
+            };
+            let task_ep: u64 = rt_load_u64(task, GTASK_WAIT_EPOCH);
+            if tbl_ep == 0u64 || task_ep != tbl_ep {
+                // Waiter linked in another process's table (copied across `fork()`): never touch
+                // the wiped bucket or follow stale prev/next links; clear this task's own wait
+                // fields and wake it as timed out.
+                rt_store_u64(task, GTASK_WAIT_PREV, 0u64);
+                rt_store_u64(task, GTASK_WAIT_NEXT, 0u64);
+                rt_store_u64(task, GTASK_WAIT_ADDR, 0u64);
+                std.rt.atomic_store_at<u64>(task + GTASK_WAIT_BUCKET, 0u64, std.sync.Ordering.Release);
+                rt_store_u64(task, GTASK_WAIT_LINKED, 0u64);
                 rt_store_u64(task, GTASK_TIMED_OUT, 1u64);
                 std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_READY, std.sync.Ordering.Release);
-                green_bucket_unlock(bkt);
                 green_ready_push(sched, task);
                 fired = fired + 1u64
             } else {
-                green_bucket_unlock(bkt)
+                green_bucket_lock(bkt);
+                if rt_load_u64(task, GTASK_WAIT_LINKED) != 0u64 && rt_load_u64(task, GTASK_WAIT_BUCKET) == bkt {
+                    green_bucket_unlink_locked(bkt, task);
+                    rt_store_u64(task, GTASK_TIMED_OUT, 1u64);
+                    std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_READY, std.sync.Ordering.Release);
+                    green_bucket_unlock(bkt);
+                    green_ready_push(sched, task);
+                    fired = fired + 1u64
+                } else {
+                    green_bucket_unlock(bkt)
+                }
             }
         }
     }
@@ -1226,6 +1259,9 @@ priv fn green_bucket_append_locked(bkt: u64, task: u64) {
 }
 
 /// Unlinks `task` from parking bucket `bkt` in O(1) (caller holds `bkt`'s lock).
+/// Precondition: `task` MUST have been reached by walking from `bkt`'s head, or carry this
+/// process's `GTBL_PROCESS_EPOCH_OFF` epoch (so a timer firing in a forked child never follows
+/// stale `prev`/`next` pointers into a wiped bucket).
 priv fn green_bucket_unlink_locked(bkt: u64, task: u64) {
     let prev: u64 = rt_load_u64(task, GTASK_WAIT_PREV);
     let next: u64 = rt_load_u64(task, GTASK_WAIT_NEXT);
@@ -1316,16 +1352,16 @@ priv fn green_epoll_unpack_event(batch_a: u64, idx: u64, stride: u64, data_at: u
     (ev, lo | (hi << 32u64))
 }
 
-/// Returns (and lazily publishes) this process's poller epoch in the `MADV_WIPEONFORK` table.
+/// Returns (and lazily publishes) this process's epoch in the `MADV_WIPEONFORK` table.
 /// Advances the copied pool-page counter via `fetch_add(1) + 1` BEFORE the CAS so any subsequent
 /// `fork()` inherits a strictly larger counter and mints a distinct epoch from the parent.
 @overflow(wrap)
-priv fn green_poller_process_epoch(page: u64, table: u64) -> u64 {
-    let slot: u64 = table + GTBL_POLLER_EPOCH_OFF;
+priv fn green_process_epoch(page: u64, table: u64) -> u64 {
+    let slot: u64 = table + GTBL_PROCESS_EPOCH_OFF;
     let cur: u64 = std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.Acquire);
     if cur != 0u64 { return cur }
     let cand: u64 = std.rt.atomic_fetch_add_at<u64>(
-        page + GREEN_POLLER_EPOCH_CTR_OFF, 1u64, std.sync.Ordering.SeqCst,
+        page + GREEN_PROCESS_EPOCH_CTR_OFF, 1u64, std.sync.Ordering.SeqCst,
     ) + 1u64;
     let (prev, won) = std.rt.atomic_cas_at<u64>(
         slot, 0u64, cand, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
@@ -1342,15 +1378,17 @@ priv fn green_poller_is_valid(sched: u64) -> bool {
     if page == 0u64 { return false }
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     if table == 0u64 { return false }
-    let proc_ep: u64 = std.rt.atomic_load_at<u64>(table + GTBL_POLLER_EPOCH_OFF, std.sync.Ordering.Acquire);
+    let proc_ep: u64 = std.rt.atomic_load_at<u64>(table + GTBL_PROCESS_EPOCH_OFF, std.sync.Ordering.Acquire);
     proc_ep != 0u64 && rec_ep == proc_ep
 }
 
 /// Lazily opens `sched`'s `epoll` instance and wake `eventfd` on its first descriptor wait (or
-/// replaces inherited stale descriptors in a forked child without touching the parent's poller),
-/// registering `eventfd` level-triggered (`EPOLLIN`) under [[GREEN_EPOLL_WAKE_TAG]]. Both
-/// descriptors remain open across `GreenSched` recycle so late remote wakes always hit a valid
-/// `eventfd`. Returns `(ep_fd >= 0 or -errno, was_repaired)`.
+/// replaces inherited stale descriptors in a forked child without touching the parent's poller or
+/// closing inherited numbers that the child may have reused), registering `eventfd`
+/// level-triggered (`EPOLLIN`) under [[GREEN_EPOLL_WAKE_TAG]] and probing one zero-timeout
+/// `epoll_wait` before publication so a host that refuses `epoll_wait` returns `-errno` cleanly.
+/// Both descriptors remain open across `GreenSched` recycle so late remote wakes always hit a
+/// valid `eventfd`. Returns `(ep_fd >= 0 or -errno, was_repaired)`.
 @overflow(trap)
 priv fn green_poller_ensure(sched: u64) -> (i32, bool) {
     if !std.os.linux() { return (0i32 - GREEN_ENOSYS, false) }
@@ -1358,7 +1396,7 @@ priv fn green_poller_ensure(sched: u64) -> (i32, bool) {
     if page == 0u64 { return (0i32 - GREEN_EINVAL, false) }
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     if table == 0u64 { return (0i32 - GREEN_EINVAL, false) }
-    let proc_ep: u64 = green_poller_process_epoch(page, table);
+    let proc_ep: u64 = green_process_epoch(page, table);
     let rec_ep: u64 = std.rt.atomic_load_at<u64>(sched + GSCHED_POLLER_EPOCH, std.sync.Ordering.Acquire);
     let ep_p1: u64 = std.rt.atomic_load_at<u64>(sched + GSCHED_EPOLL_FD, std.sync.Ordering.Acquire);
     if ep_p1 != 0u64 && rec_ep == proc_ep {
@@ -1367,16 +1405,12 @@ priv fn green_poller_ensure(sched: u64) -> (i32, bool) {
     let was_stale: bool = ep_p1 != 0u64;
     if was_stale {
         // Stale poller inherited across `fork()`: clear epoch first (no waker writes to stale
-        // eventfd), close this child's inherited copies (leaving parent's refcounts untouched), and
-        // reset descriptor-wait count (wiped directory already dropped parent entries).
+        // eventfd) and reset descriptor-wait count (wiped directory already dropped parent
+        // entries). Do NOT close the inherited fd numbers — the child may already have closed and
+        // reused them; leaving inherited CLOEXEC descriptors open is harmless.
         std.rt.atomic_store_at<u64>(sched + GSCHED_POLLER_EPOCH, 0u64, std.sync.Ordering.SeqCst);
-        let old_efd_p1: u64 = std.rt.atomic_load_at<u64>(sched + GSCHED_EVENT_FD, std.sync.Ordering.Acquire);
         std.rt.atomic_store_at<u64>(sched + GSCHED_EPOLL_FD, 0u64, std.sync.Ordering.Release);
         std.rt.atomic_store_at<u64>(sched + GSCHED_EVENT_FD, 0u64, std.sync.Ordering.Release);
-        if old_efd_p1 != 0u64 {
-            let _ = provide { GreenSys } { GreenSys.close_fd((old_efd_p1 - 1u64).to_i32()) }
-        }
-        let _ = provide { GreenSys } { GreenSys.close_fd((ep_p1 - 1u64).to_i32()) };
         rt_store_u64(sched, GSCHED_IO_WAITERS, 0u64)
     }
     let ep: i32 = provide { GreenSys } { GreenSys.epoll_create1(GREEN_EPOLL_CLOEXEC) };
@@ -1401,6 +1435,39 @@ priv fn green_poller_ensure(sched: u64) -> (i32, bool) {
         let _ = provide { GreenSys } { GreenSys.close_fd(ep) };
         return (if e > 0i32 { 0i32 - e } else { 0i32 - GREEN_EINVAL }, was_stale)
     }
+    // Probe one zero-timeout `epoll_wait` before publishing so a host or seccomp policy that
+    // refuses `epoll_wait` fails cleanly with `-errno` and no task parks.
+    let injected_probe: u64 = green_fault_take(page, GREEN_FAULT_EPOLL_PROBE_OFF);
+    if injected_probe != 0u64 {
+        let _ = provide { GreenSys } { GreenSys.close_fd(efd) };
+        let _ = provide { GreenSys } { GreenSys.close_fd(ep) };
+        return (0i32 - injected_probe.to_i32(), was_stale)
+    }
+    let probe_batch = GreenEpollBatch {};
+    let probe_a: u64 = green_epoll_batch_addr(probe_batch);
+    let probe_ok: bool = false;
+    let probe_err: i32 = GREEN_EINVAL;
+    let probe_eintr: u64 = 0u64;
+    while probe_eintr < GREEN_PROC_EINTR_MAX {
+        let pr: i32 = provide { GreenSys } { GreenSys.epoll_wait(ep, probe_a, GREEN_EPOLL_BATCH_MAX, 0i32) };
+        if pr >= 0i32 {
+            probe_ok = true;
+            break
+        }
+        let e: i32 = rt_posix_errno(0i32);
+        if e == std.os.EINTR {
+            probe_eintr = probe_eintr + 1u64
+        } else {
+            probe_err = if e > 0i32 { e } else { GREEN_EINVAL };
+            break
+        }
+    }
+    let _ = std.u64.black_box(probe_a);
+    if !probe_ok {
+        let _ = provide { GreenSys } { GreenSys.close_fd(efd) };
+        let _ = provide { GreenSys } { GreenSys.close_fd(ep) };
+        return (0i32 - probe_err, was_stale)
+    }
     std.rt.atomic_store_at<u64>(sched + GSCHED_EPOLL_FD, ep.to_u64() + 1u64, std.sync.Ordering.Release);
     std.rt.atomic_store_at<u64>(sched + GSCHED_EVENT_FD, efd.to_u64() + 1u64, std.sync.Ordering.Release);
     // Publish epoch last with SeqCst so any remote waker that skipped writing while stale/0 has
@@ -1409,17 +1476,39 @@ priv fn green_poller_ensure(sched: u64) -> (i32, bool) {
     (ep, was_stale)
 }
 
+/// Stops the program with a clear fatal trap when an already-validated carrier `epoll` descriptor
+/// fails with a non-`EINTR` error (indicating foreign code closed or replaced it), rather than
+/// spinning or hanging indefinitely.
+@overflow(trap)
+priv fn green_epoll_fatal_trap(err: i32) {
+    provide { std.os.Libc } {
+        std.os.write_stderr("blood green carrier: epoll_wait failed permanently (poller descriptor closed or replaced)\n")
+    }
+    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, if err > 0i32 { err.to_u64() } else { 0u64 })
+}
+
 /// Runs one Linux `epoll` wait on `ep`: `epoll_wait(-1)` for untimed sleeps, `epoll_wait(0)` for
 /// zero-timeout polls, and nanosecond `epoll_pwait2` (falling back to `epoll_wait` with millisecond
-/// round-up on `ENOSYS`/`EPERM`) for positive finite timeouts.
+/// round-up on `ENOSYS`/`EPERM`) for positive finite timeouts. Returns `>= 0` event count or `-1`
+/// on `EINTR`; any permanent error traps via [[green_epoll_fatal_trap]].
 @overflow(trap)
 priv fn green_epoll_wait_raw(sched: u64, ep: i32, batch_a: u64, wait_ns: u64, untimed: bool) -> i32 {
     if !std.os.linux() { return -1i32 }
     if untimed {
-        return provide { GreenSys } { GreenSys.epoll_wait(ep, batch_a, GREEN_EPOLL_BATCH_MAX, -1i32) }
+        let r: i32 = provide { GreenSys } { GreenSys.epoll_wait(ep, batch_a, GREEN_EPOLL_BATCH_MAX, -1i32) };
+        if r >= 0i32 { return r }
+        let e: i32 = rt_posix_errno(0i32);
+        if e == std.os.EINTR { return -1i32 }
+        green_epoll_fatal_trap(e);
+        return -1i32
     }
     if wait_ns == 0u64 {
-        return provide { GreenSys } { GreenSys.epoll_wait(ep, batch_a, GREEN_EPOLL_BATCH_MAX, 0i32) }
+        let r: i32 = provide { GreenSys } { GreenSys.epoll_wait(ep, batch_a, GREEN_EPOLL_BATCH_MAX, 0i32) };
+        if r >= 0i32 { return r }
+        let e: i32 = rt_posix_errno(0i32);
+        if e == std.os.EINTR { return -1i32 }
+        green_epoll_fatal_trap(e);
+        return -1i32
     }
     let mode: u64 = rt_load_u64(sched, GSCHED_PWAIT2_MODE);
     if mode != 2u64 {
@@ -1445,7 +1534,11 @@ priv fn green_epoll_wait_raw(sched: u64, ep: i32, batch_a: u64, wait_ns: u64, un
             return r.to_i32()
         }
         let err: i32 = rt_posix_errno(0i32);
+        if err == std.os.EINTR {
+            return -1i32
+        }
         if err != GREEN_ENOSYS && err != GREEN_EPERM {
+            green_epoll_fatal_trap(err);
             return -1i32
         }
         rt_store_u64(sched, GSCHED_PWAIT2_MODE, 2u64)
@@ -1453,7 +1546,12 @@ priv fn green_epoll_wait_raw(sched: u64, ep: i32, batch_a: u64, wait_ns: u64, un
     // Round up to at least 1 ms so a normal-clock finite wait never returns early.
     let ms_u64: u64 = (wait_ns - 1u64) / 1_000_000u64 + 1u64;
     let ms: i32 = if ms_u64 > 2_147_483_647u64 { 2_147_483_647i32 } else { ms_u64.to_i32() };
-    provide { GreenSys } { GreenSys.epoll_wait(ep, batch_a, GREEN_EPOLL_BATCH_MAX, ms) }
+    let r: i32 = provide { GreenSys } { GreenSys.epoll_wait(ep, batch_a, GREEN_EPOLL_BATCH_MAX, ms) };
+    if r >= 0i32 { return r }
+    let e: i32 = rt_posix_errno(0i32);
+    if e == std.os.EINTR { return -1i32 }
+    green_epoll_fatal_trap(e);
+    -1i32
 }
 
 /// Looks up the 64-byte `GreenFdEntry` for `fd` in `table`'s chunk directory without allocating.
@@ -2190,26 +2288,25 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
     let since_poll: u64 = rt_load_u64(sched, GSCHED_SINCE_POLL);
     while true {
         if since_poll >= 64u64 {
+            let _ = green_poller_poll_now(sched);
             let _ = green_inbox_drain(sched);
             let _ = green_timers_fire_due(sched);
-            let _ = green_poller_poll_now(sched);
             since_poll = 0u64
         }
         let task: u64 = green_ready_pop(sched);
         if task == 0u64 {
+            let polled: u64 = green_poller_poll_now(sched);
             let drained: u64 = green_inbox_drain(sched);
             let fired: u64 = green_timers_fire_due(sched);
-            if drained > 0u64 || fired > 0u64 || rt_load_u64(sched, GSCHED_READY_HEAD) != 0u64 {
-                since_poll = 0u64;
+            if polled > 0u64 || drained > 0u64 || fired > 0u64 || rt_load_u64(sched, GSCHED_READY_HEAD) != 0u64 {
                 continue
             }
             if wait_target == 0u64 && rt_load_u64(sched, GSCHED_LIVE_TASKS) == 0u64 { break }
-            // Snapshot sleep sequence before re-checking inbox and timers so no wake is missed.
+            // Snapshot sleep sequence before re-checking poller, inbox, and timers so no wake is missed.
             let seq: u32 = std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.SeqCst);
-            if green_inbox_drain(sched) > 0u64 || green_timers_fire_due(sched) > 0u64
+            if green_poller_poll_now(sched) > 0u64 || green_inbox_drain(sched) > 0u64 || green_timers_fire_due(sched) > 0u64
                 || rt_load_u64(sched, GSCHED_READY_HEAD) != 0u64
             {
-                since_poll = 0u64;
                 continue
             }
             green_sched_idle_wait(sched, page, seq);
@@ -2285,6 +2382,7 @@ priv fn green_park_link_deadline(addr: u64, expect: u32, deadline: u64) -> bool 
     let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     if table == 0u64 { return false }
+    let proc_ep: u64 = green_process_epoch(page, table);
     let bkt: u64 = green_bucket_for(table, addr);
     green_bucket_lock(bkt);
     if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect {
@@ -2294,6 +2392,7 @@ priv fn green_park_link_deadline(addr: u64, expect: u32, deadline: u64) -> bool 
     rt_store_u64(task, GTASK_WAIT_ADDR, addr);
     std.rt.atomic_store_at<u64>(task + GTASK_WAIT_BUCKET, bkt, std.sync.Ordering.Release);
     rt_store_u64(task, GTASK_WAIT_LINKED, 1u64);
+    rt_store_u64(task, GTASK_WAIT_EPOCH, proc_ep);
     rt_store_u64(task, GTASK_YIELDED, 0u64);
     rt_store_u64(task, GTASK_TIMED_OUT, 0u64);
     green_bucket_append_locked(bkt, task);
@@ -2424,16 +2523,46 @@ priv fn green_io_poll_zero(fd: i32, dir: u32) -> i64 {
     0i64
 }
 
+/// Final zero-timeout `poll(2)` check before returning `GREEN_IO_TIMED_OUT` on a tracked entry:
+/// checks entry identity, generation, and closing state before probing `poll(0)` (never polls
+/// during an in-progress close), and re-checks generation afterward before reporting `READY`.
+@overflow(trap)
+priv fn green_io_final_poll_entry(page: u64, entry: u64, fd: i32, dir: u32, my_gen: u64) -> i64 {
+    let table_p: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if green_fd_entry_find(table_p, fd) != entry { return GREEN_IO_CLOSED }
+    green_spin_lock(entry + GFD_LOCK);
+    let gen_p: u64 = rt_load_u64(entry, GFD_GEN);
+    let cls_p: u64 = rt_load_u64(entry, GFD_CLOSING);
+    green_spin_unlock(entry + GFD_LOCK);
+    if gen_p != my_gen { return GREEN_IO_CLOSED }
+    if cls_p != 0u64 { return GREEN_IO_TIMED_OUT }
+    let pr: i64 = green_io_poll_zero(fd, dir);
+    if pr == GREEN_IO_READY {
+        let table_a: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+        if green_fd_entry_find(table_a, fd) != entry { return GREEN_IO_CLOSED }
+        green_spin_lock(entry + GFD_LOCK);
+        let gen_after: u64 = rt_load_u64(entry, GFD_GEN);
+        green_spin_unlock(entry + GFD_LOCK);
+        if gen_after != my_gen { return GREEN_IO_CLOSED }
+        return GREEN_IO_READY
+    }
+    if pr < 0i64 { return pr }
+    GREEN_IO_TIMED_OUT
+}
+
 /// Unregistered wait loop for descriptors `>= GREEN_FD_MAX` (no entry, no generation): sleeps ~1 ms
-/// with cancellation and deadline, then checks `poll(0)` until ready, cancelled, or expired.
+/// with cancellation and deadline, then checks `poll(0)` (including one last check when the
+/// deadline expires) until ready, cancelled, or expired.
 @overflow(trap)
 priv fn green_io_wait_out_of_range(sched: u64, fd: i32, dir: u32, deadline_ns: u64) -> i64 {
     while true {
         let s: i64 = green_io_sleep_slice(sched, deadline_ns);
-        if s != 0i64 { return s }
+        if s == GREEN_IO_CANCELLED { return GREEN_IO_CANCELLED }
         let pr: i64 = green_io_poll_zero(fd, dir);
         if pr != 0i64 { return pr }
-        if deadline_ns != 0u64 && green_sched_now(sched) >= deadline_ns { return GREEN_IO_TIMED_OUT }
+        if s == GREEN_IO_TIMED_OUT || (deadline_ns != 0u64 && green_sched_now(sched) >= deadline_ns) {
+            return GREEN_IO_TIMED_OUT
+        }
     }
     GREEN_IO_TIMED_OUT
 }
@@ -2528,8 +2657,9 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
             let _ = std.u64.black_box(word_a);
             let _ = std.u64.black_box(w_a);
             let sr: i64 = green_io_sleep_slice(sched, deadline_ns);
-            if sr != 0i64 { return sr }
-            // Re-check generation and closing before probing poll(0).
+            if sr == GREEN_IO_CANCELLED { return GREEN_IO_CANCELLED }
+            // Re-check generation and closing before probing poll(0), including on expiry so a
+            // descriptor that became ready before timeout is never reported as timed out.
             let table_p: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
             if green_fd_entry_find(table_p, fd) != entry { return GREEN_IO_CLOSED }
             green_spin_lock(entry + GFD_LOCK);
@@ -2537,10 +2667,17 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
             let cls_p: u64 = rt_load_u64(entry, GFD_CLOSING);
             green_spin_unlock(entry + GFD_LOCK);
             if gen_p != saved_gen { return GREEN_IO_CLOSED }
-            if cls_p != 0u64 { continue }
+            if cls_p != 0u64 {
+                if sr == GREEN_IO_TIMED_OUT || (deadline_ns != 0u64 && green_sched_now(sched) >= deadline_ns) {
+                    return GREEN_IO_TIMED_OUT
+                }
+                continue
+            }
             let pr: i64 = green_io_poll_zero(fd, dir);
             if pr == GREEN_IO_READY {
                 // Re-check generation after poll(0) before reporting READY.
+                let table_a: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+                if green_fd_entry_find(table_a, fd) != entry { return GREEN_IO_CLOSED }
                 green_spin_lock(entry + GFD_LOCK);
                 let gen_after: u64 = rt_load_u64(entry, GFD_GEN);
                 green_spin_unlock(entry + GFD_LOCK);
@@ -2548,7 +2685,9 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
                 return GREEN_IO_READY
             }
             if pr < 0i64 { return pr }
-            if deadline_ns != 0u64 && green_sched_now(sched) >= deadline_ns { return GREEN_IO_TIMED_OUT }
+            if sr == GREEN_IO_TIMED_OUT || (deadline_ns != 0u64 && green_sched_now(sched) >= deadline_ns) {
+                return GREEN_IO_TIMED_OUT
+            }
             continue
         }
 
@@ -2656,7 +2795,7 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
         if w_status == GREEN_IO_READY { return GREEN_IO_READY }
         if pre_cancelled || std.rt.cancel_scope_state() == CANCEL_SCOPE_CANCELLED { return GREEN_IO_CANCELLED }
         if deadline_ns != 0u64 && ((parked && rt_load_u64(task, GTASK_TIMED_OUT) != 0u64) || green_sched_now(sched) >= deadline_ns) {
-            return GREEN_IO_TIMED_OUT
+            return green_io_final_poll_entry(page, entry, fd, dir, my_gen)
         }
     }
     GREEN_IO_CLOSED
@@ -2962,6 +3101,7 @@ pub fn green_sched_new() -> u64 {
     rt_store_u64(root_task, GTASK_IS_ROOT, 1u64);
     rt_store_u64(root_task, GTASK_TIMED_OUT, 0u64);
     rt_store_u64(root_task, GTASK_LIVE, 0u64);
+    rt_store_u64(root_task, GTASK_WAIT_EPOCH, 0u64);
     sched
 }
 
@@ -3078,6 +3218,7 @@ pub fn green_sched_spawn_parts(sched: u64, live: u64, code: u64, raw_env: u64, p
     rt_store_u64(task, GTASK_IS_ROOT, 0u64);
     rt_store_u64(task, GTASK_TIMED_OUT, 0u64);
     rt_store_u64(task, GTASK_LIVE, live);
+    rt_store_u64(task, GTASK_WAIT_EPOCH, 0u64);
     green_state_init_fresh(task + GTASK_SAVED);
     rt_store_u64(sched, GSCHED_LIVE_TASKS, rt_load_u64(sched, GSCHED_LIVE_TASKS) + 1u64);
     green_ready_push(sched, task);
@@ -3180,13 +3321,14 @@ pub fn green_sched_destroy(sched: u64) {
     }
     let root_task: u64 = sched + GSCHED_ROOT_TASK;
     if rt_load_u64(sched, GSCHED_LIVE_TASKS) != 0u64
-        || rt_load_u64(sched, GSCHED_IO_WAITERS) != 0u64
+        || (green_poller_is_valid(sched) && rt_load_u64(sched, GSCHED_IO_WAITERS) != 0u64)
         || rt_load_u64(sched, GSCHED_READY_HEAD) != 0u64
         || std.rt.atomic_load_at<u64>(sched + GSCHED_INBOX_HEAD, std.sync.Ordering.Acquire) != 0u64
         || std.rt.atomic_load_at<u64>(root_task + GTASK_WAIT_BUCKET, std.sync.Ordering.Acquire) != 0u64
     {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
     }
+    rt_store_u64(sched, GSCHED_IO_WAITERS, 0u64);
     green_timer_remove(sched, root_task);
     let t_arr: u64 = rt_load_u64(sched, GSCHED_TIMER_ARR);
     if t_arr != 0u64 {
