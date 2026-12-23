@@ -11,7 +11,7 @@ Short reference cards built into the `blood` binary. They work offline and outsi
 | [`effects`](effects.md) | needs/fails/provide, try/catch, ?/??, defer/errdefer, diagnostic codes |
 | [`bytes`](bytes.md) | Bytes, [u8], str vs Vec<u8>, what copies vs borrows, UTF-8, Reader/Writer, bind.Pack |
 | [`packages`](packages.md) | package.blood, workspace.blood, blood pkg, blood toolchain, and a list of Blood's own packages |
-| [`concurrency`](concurrency.md) | Tasks, PoolTasks, scoped parallelism, channels, Mutex, atomics, cancellation |
+| [`concurrency`](concurrency.md) | Tasks, PoolTasks, GreenTasks, scoped parallelism, channels, Mutex, atomics, cancellation |
 | [`testing`](testing.md) | test blocks, assert, dbg(), TempDir, MemFs, blood test flags, --seeds, pkg/verify |
 | [`ui`](ui.md) | pkg/ui native GUI, pkg/tui terminal UI, pkg/terminal (App, Style, tokens) |
 | [`perf`](perf.md) | blood profile, blood bench, @budget, @overflow, SIMD, hidden clones, files and sockets |

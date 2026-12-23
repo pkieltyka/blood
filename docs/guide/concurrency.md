@@ -1,6 +1,6 @@
 # Concurrency and Parallelism
 
-Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` or a test (OS threads; inline with `width() == 1` on `wasm32`). `main` omits `Tasks` from `needs`.
+Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` (OS threads, inline with `width() == 1` on `wasm32`) or `std.tasks.GreenTasks` ([many waiting tasks on one thread](#green-tasks)) in `main` or a test. `main` omits `Tasks` from `needs`.
 
 `blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers: `std.tasks.sleep` waits in virtual time, and `std.tasks.SimClock` moves `std.sys.Clock` with it. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `sleep` can block. Real services and `PoolTasks` forks can make a test native; `--engine vm` refuses it.
 
@@ -18,6 +18,43 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
 - `par_map(items, f) -> Vec<U>` preserves order; `par_for(items, f)` visits all items even if cancelled.
 - `par_map_dynamic(items, chunk_len, f)` work-steals; `par_for_chunks_mut(items, chunk_len, f)` gets `(chunk_index, disjoint mut slice)`, `chunk_len == 0` traps; cancelling skips no chunk.
 - Workers reach only `shareable` services and state (`Mutex`, `Atomic`). Channels, locks and most `std.sys` I/O lend the slot while threads remain; most `std.os`, `Bytes.read_from_fd` and C calls don't.
+
+## Green tasks
+`provide { std.tasks.GreenTasks } { ... }` runs every `fork` of a scope on the thread that opened the outermost scope, each on its own stack. A task that waits hands the thread to the next one, so thousands of waiting tasks need no more threads.
+
+```blood
+provide { std.tasks.GreenTasks } {
+    scope {
+        let answers = std.sync.Channel.new<u64>(16u64)
+        let asker = fork { try { answers.recv()? } catch { std.sync.ChannelClosed {} => 0u64 } }
+        let _ = answers.send(42u64)
+        assert std.tasks.Task.join_ok(move asker) == 42u64
+        std.sync.Channel.release(move answers)
+    }
+}
+```
+
+**Use it** for many tasks that mostly wait for each other, a channel, a lock or a timer. **Use `PoolTasks`** for CPU work: green tasks never run at the same time. Keep one outer scope open instead of opening one per item: each outermost scope sets up and frees its stacks.
+
+These waits switch tasks: `Task.join`, scope exit, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, `Latch`, `Barrier`, `CancelToken`, `std.tasks.sleep`, `Clock.Live` sleeps, and `wait_any` over channels and timers. Everything else holds the thread and stops all siblings: long computation, file and socket calls, C calls, and `wait_any` over descriptors.
+
+**Where it works:** Linux x86-64 programs. On other targets, in library and `--export-rt` builds, with `BLOOD_RT_LOCKDEP=1`, or with a CPU shadow stack or a system call it needs missing, the same program runs on `PoolTasks`.
+
+Write tasks so that these cannot happen:
+- **Spinning on an atomic** until a sibling changes it never ends. Wait on a `WaitFlag` or a channel.
+- **`par_map` and `par_for`** run one item after another, because `width()` is 1. Items that wait for each other hang; `fork` them.
+- **Deep recursion:** a task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
+- **Pool work inside a green scope traps:** a `PoolTasks` or `OffPoolTasks` fork, and a join of their handles, finished ones too. A `par_map` on `PoolTasks` in there traps as well, except where the pool has one worker (`BLOOD_THREADS=1` or one CPU): it then forks nothing.
+- A cancel does not wake a `fork` that waits for a place in a full `max_concurrency` scope.
+
+**Not supported, and nothing stops you:**
+- `@budget(max_steps: ...)` in a function that waits: another task can change its count, so the limit can be passed without a trap, or trap too early.
+- Waiting inside a C callback that has captures or can fail, when the C function takes no context argument. The callback can run with another task's captures and **corrupt memory**. Callbacks without captures that cannot fail, and C functions with a context argument, are safe.
+- A process `fork()` in three cases. From inside a green task: the child loses the waiting siblings. From the outer scope's own code while tasks wait: the child loses them, and hangs if it waits for one. From process 1 of a namespace into a new process namespace while green tasks start for the first time: the child waits forever. In any other child forked during that first start, green tasks are off and `PoolTasks` runs.
+
+Two rare limits:
+- If C code gave the thread its own signal stack, it is kept. One below about 12 KiB, or one that its owner has freed or turned off, can lose the `possible stack overflow` text; the program still ends with `SIGSEGV`.
+- If the system clock stops, fails or jumps, a sleep can end early or late. When the thread goes idle, it still ends.
 
 ## Atomics, Mutex, Shared
 - `std.sync.Atomic<T>`: inline `Portable + Shareable` int/bool. `Atomic.new(move v)`, `a.load(o)`, `a.store(v, o)`, `Atomic.into_inner(move a)`; ints add `fetch_add(v, o)`; `a.compare_exchange(expected, desired, ok, fail) -> (T, bool)`; `std.sync.Ordering.{Relaxed,Acquire,Release,AcqRel,SeqCst}`. Borrow across scoped `fork`s; `Shared.new_atomic<u64>(0)` escapes.
