@@ -74,6 +74,16 @@ priv const GREEN_FAULT_MEMBARRIER_OFF: u64 = GREEN_LINE_OFF + 168u64;
 priv const GREEN_FAULT_IDLE_HOOK_OFF: u64 = GREEN_LINE_OFF + 176u64;
 priv const GREEN_FAULT_WAKE_HOOK_OFF: u64 = GREEN_LINE_OFF + 184u64;
 priv const GREEN_FAULT_WIPEONFORK_OFF: u64 = GREEN_LINE_OFF + 192u64;
+priv const GREEN_FAULT_MADV_GUARD_FAIL_OFF: u64 = GREEN_LINE_OFF + 200u64;
+
+/// Reads a one-shot test fault switch with a plain `Relaxed` load and issues an `AcqRel` swap
+/// only when non-zero, avoiding atomic RMWs (`lock xchg`) on hot task start and slab paths.
+@inline
+@overflow(wrap)
+priv fn green_fault_take(page: u64, off: u64) -> u64 {
+    if std.rt.atomic_load_at<u64>(page + off, std.sync.Ordering.Relaxed) == 0u64 { return 0u64 }
+    std.rt.atomic_swap_at<u64>(page + off, 0u64, std.sync.Ordering.AcqRel)
+}
 
 /// Publication states stored in `GREEN_PUB_STATE_OFF` (low 2 bits = tag; while `GREEN_PUB_PUBLISHING`,
 /// upper bits carry the publishing process's `getpid()` so a child forked mid-publication detects
@@ -239,8 +249,12 @@ priv const GSCHED_TIMER_LEN: u64 = GSCHED_INBOX_HEAD + 56u64;
 priv const GSCHED_TIMER_CAP: u64 = GSCHED_INBOX_HEAD + 64u64;
 /// Persisted resume counter since last inbox/timer poll so root yield loops also poll every 64 resumes.
 priv const GSCHED_SINCE_POLL: u64 = GSCHED_INBOX_HEAD + 72u64;
+/// Free list of freshly mapped or `MADV_DONTNEED`-purged stack slots (warm slots live on `GSCHED_FREE_STACKS`).
+priv const GSCHED_COLD_STACKS: u64 = GSCHED_INBOX_HEAD + 80u64;
+/// Number of warm (non-purged) stack slots currently held on `GSCHED_FREE_STACKS` (at most `GREEN_FREE_KEEP_MAX`).
+priv const GSCHED_WARM_COUNT: u64 = GSCHED_INBOX_HEAD + 88u64;
 /// Embedded `GreenTask` record for the carrier's root waiter (16-byte aligned).
-priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 80u64;
+priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 96u64;
 priv const GSCHED_BYTES: u64 = GSCHED_ROOT_TASK + GTASK_BYTES;
 
 /// Byte `i` of `"x86_Thread_features:"` (length 20), used by [[green_shstk_scan_step]].
@@ -391,7 +405,7 @@ priv fn green_parse_u64_bytes(buf: GreenReadBuf, len: u64) -> u64 {
 /// falling back to `GREEN_DEFAULT_MAX_MAP_COUNT / 2` (32765) if unreadable or invalid.
 @overflow(trap)
 priv fn green_map_limit(page: u64) -> u64 {
-    let fault_lim: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, std.sync.Ordering.Acquire);
+    let fault_lim: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, std.sync.Ordering.Relaxed);
     if fault_lim != 0u64 { return fault_lim - 1u64 }
     let cached: u64 = std.rt.atomic_load_at<u64>(page + GREEN_MAP_LIMIT_OFF, std.sync.Ordering.Acquire);
     if cached != 0u64 { return cached }
@@ -418,7 +432,7 @@ priv fn green_map_limit(page: u64) -> u64 {
 /// Probes `MADV_GUARD_INSTALL` once via `madvise(0, 0, 102) == 0` and caches the result on `page`.
 @overflow(trap)
 priv fn green_guard_uses_madv(page: u64) -> bool {
-    if std.rt.atomic_load_at<u64>(page + GREEN_FAULT_NO_GUARD_MADV_OFF, std.sync.Ordering.Acquire) != 0u64 {
+    if std.rt.atomic_load_at<u64>(page + GREEN_FAULT_NO_GUARD_MADV_OFF, std.sync.Ordering.Relaxed) != 0u64 {
         return false
     }
     let mode: u64 = std.rt.atomic_load_at<u64>(page + GREEN_GUARD_MODE_OFF, std.sync.Ordering.Acquire);
@@ -663,7 +677,7 @@ priv fn green_publish(page: u64) -> bool {
         std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_FAILED, std.sync.Ordering.Release);
         return false
     }
-    let injected_wipe: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_WIPEONFORK_OFF, 0u64, std.sync.Ordering.AcqRel);
+    let injected_wipe: u64 = green_fault_take(page, GREEN_FAULT_WIPEONFORK_OFF);
     let wipe_rc: i32 = if injected_wipe != 0u64 {
         -1i32
     } else {
@@ -685,7 +699,7 @@ priv fn green_publish(page: u64) -> bool {
     std.rt.atomic_store_at<u64>(page + GREEN_SLOT_RT_OFF, page, std.sync.Ordering.Release);
     std.rt.atomic_store_at<u64>(page + GREEN_TABLE_OFF, table, std.sync.Ordering.Release);
     std.rt.atomic_store_at<u64>(page + GREEN_HOOK_CODE_OFF, hook_code, std.sync.Ordering.SeqCst);
-    let injected: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_MEMBARRIER_OFF, 0u64, std.sync.Ordering.AcqRel);
+    let injected: u64 = green_fault_take(page, GREEN_FAULT_MEMBARRIER_OFF);
     let mb_rc: i64 = if injected != 0u64 {
         -1i64
     } else {
@@ -1037,7 +1051,12 @@ priv fn green_wake_bucket(page: u64, addr: u64, all: bool) -> u64 {
     } else {
         0u64
     };
-    let wake_hook: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, std.sync.Ordering.Acquire);
+    let wake_hook_raw: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, std.sync.Ordering.Relaxed);
+    let wake_hook: u64 = if wake_hook_raw != 0u64 {
+        std.rt.atomic_load_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, std.sync.Ordering.Acquire)
+    } else {
+        0u64
+    };
     let node: u64 = woken_head;
     while node != 0u64 {
         let nxt: u64 = rt_load_u64(node, GTASK_INBOX_NEXT);
@@ -1069,9 +1088,10 @@ priv fn green_wake_bucket(page: u64, addr: u64, all: bool) -> u64 {
 }
 
 /// Maps one 16 MiB slab of 64 stacks, installs 16 KiB low guards on every stack (via
-/// `MADV_GUARD_INSTALL` when supported, else `mprotect(PROT_NONE)`), and pushes all 64 slots onto
-/// `sched`'s free list. Unmaps and refunds the VMA budget on any failure: no stack is ever used
-/// unguarded.
+/// `MADV_GUARD_INSTALL` when supported, falling back to `mprotect(PROT_NONE)` and charging 128
+/// mappings if `MADV_GUARD_INSTALL` fails on the slab, e.g. under `mlockall(MCL_FUTURE)`), and
+/// pushes all 64 slots onto `sched`'s cold free list. Unmaps and refunds the VMA budget on any
+/// failure: no stack is ever used unguarded.
 @overflow(trap)
 priv fn green_slab_alloc(sched: u64) -> bool {
     if !std.os.linux() { return false }
@@ -1089,14 +1109,29 @@ priv fn green_slab_alloc(sched: u64) -> bool {
     let i: u64 = 0u64;
     while i < GREEN_SLAB_STACKS {
         let guard_addr: u64 = base + i * GREEN_STACK_BYTES;
-        let injected: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_GUARD_OFF, 0u64, std.sync.Ordering.AcqRel);
+        let injected: u64 = green_fault_take(page, GREEN_FAULT_GUARD_OFF);
         let rc: i32 = if injected != 0u64 {
             -1i32
         } else if use_madv {
-            provide { RtSys } { RtSys.madvise(guard_addr, GREEN_GUARD_BYTES, GREEN_MADV_GUARD_INSTALL) }
+            if green_fault_take(page, GREEN_FAULT_MADV_GUARD_FAIL_OFF) != 0u64 {
+                -1i32
+            } else {
+                provide { RtSys } { RtSys.madvise(guard_addr, GREEN_GUARD_BYTES, GREEN_MADV_GUARD_INSTALL) }
+            }
         } else {
             provide { RtSys } { RtSys.mprotect(guard_addr, GREEN_GUARD_BYTES, PROT_NONE) }
         };
+        if rc != 0i32 && use_madv && injected == 0u64 {
+            let extra: u64 = GREEN_SLAB_COST_MPROTECT - GREEN_SLAB_COST_GUARD_MADV;
+            if !green_budget_reserve(page, extra) {
+                let _ = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) };
+                green_budget_release(page, cost);
+                return false
+            }
+            cost = GREEN_SLAB_COST_MPROTECT;
+            use_madv = false;
+            rc = provide { RtSys } { RtSys.mprotect(guard_addr, GREEN_GUARD_BYTES, PROT_NONE) }
+        }
         if rc != 0i32 {
             let _ = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) };
             green_budget_release(page, cost);
@@ -1116,8 +1151,9 @@ priv fn green_slab_alloc(sched: u64) -> bool {
     rt_store_u64(sched, GSCHED_SLABS_HEAD, meta);
     rt_store_u64(sched, GSCHED_SLAB_COUNT, rt_load_u64(sched, GSCHED_SLAB_COUNT) + 1u64);
 
-    // Link all 64 out-of-band stack slots onto the carrier's free list.
-    let head: u64 = rt_load_u64(sched, GSCHED_FREE_STACKS);
+    // Link all 64 newly mapped (untouched) out-of-band stack slots onto the cold free list so
+    // already-warm slots on `GSCHED_FREE_STACKS` are always handed out first.
+    let head: u64 = rt_load_u64(sched, GSCHED_COLD_STACKS);
     let j: u64 = GREEN_SLAB_STACKS;
     while j > 0u64 {
         j = j - 1u64;
@@ -1126,42 +1162,59 @@ priv fn green_slab_alloc(sched: u64) -> bool {
         rt_store_u64(slot, GSSLOT_NEXT, head);
         head = slot
     }
-    rt_store_u64(sched, GSCHED_FREE_STACKS, head);
+    rt_store_u64(sched, GSCHED_COLD_STACKS, head);
     rt_store_u64(sched, GSCHED_FREE_COUNT, rt_load_u64(sched, GSCHED_FREE_COUNT) + GREEN_SLAB_STACKS);
     true
 }
 
-/// Pops one guarded stack slot from `sched`'s free list, mapping a fresh 64-stack slab if empty.
+/// Pops one guarded stack slot from `sched`'s free lists, always preferring warm (resident) slots
+/// over cold/purged slots, and mapping a fresh 64-stack slab when both lists are empty.
 /// Returns `0` on allocation, guard, or VMA-budget failure.
 @overflow(trap)
 priv fn green_stack_acquire(sched: u64) -> u64 {
-    let head: u64 = rt_load_u64(sched, GSCHED_FREE_STACKS);
-    if head == 0u64 {
-        if !green_slab_alloc(sched) { return 0u64 }
-        head = rt_load_u64(sched, GSCHED_FREE_STACKS);
-        if head == 0u64 { return 0u64 }
+    let warm: u64 = rt_load_u64(sched, GSCHED_FREE_STACKS);
+    if warm != 0u64 {
+        rt_store_u64(sched, GSCHED_FREE_STACKS, rt_load_u64(warm, GSSLOT_NEXT));
+        rt_store_u64(warm, GSSLOT_NEXT, 0u64);
+        rt_store_u64(sched, GSCHED_WARM_COUNT, rt_load_u64(sched, GSCHED_WARM_COUNT) - 1u64);
+        rt_store_u64(sched, GSCHED_FREE_COUNT, rt_load_u64(sched, GSCHED_FREE_COUNT) - 1u64);
+        return warm
     }
-    rt_store_u64(sched, GSCHED_FREE_STACKS, rt_load_u64(head, GSSLOT_NEXT));
-    rt_store_u64(head, GSSLOT_NEXT, 0u64);
+    let cold: u64 = rt_load_u64(sched, GSCHED_COLD_STACKS);
+    if cold == 0u64 {
+        if !green_slab_alloc(sched) { return 0u64 }
+        cold = rt_load_u64(sched, GSCHED_COLD_STACKS);
+        if cold == 0u64 { return 0u64 }
+    }
+    rt_store_u64(sched, GSCHED_COLD_STACKS, rt_load_u64(cold, GSSLOT_NEXT));
+    rt_store_u64(cold, GSSLOT_NEXT, 0u64);
     rt_store_u64(sched, GSCHED_FREE_COUNT, rt_load_u64(sched, GSCHED_FREE_COUNT) - 1u64);
-    head
+    cold
 }
 
-/// Returns a task's stack slot to `sched`'s free list (always called on the scheduler stack).
-/// Releases the usable body pages via `MADV_DONTNEED` whenever free stacks exceed 64.
+/// Returns a task's stack slot to `sched`'s free lists (always called on the scheduler stack).
+/// Keeps up to `GREEN_FREE_KEEP_MAX` (64) warm slots on `GSCHED_FREE_STACKS`; overflow slots have
+/// their usable body pages released via `MADV_DONTNEED` and are pushed onto `GSCHED_COLD_STACKS`
+/// so subsequent short tasks still reuse warm stacks first.
 @overflow(trap)
 priv fn green_stack_release(sched: u64, slot: u64) {
     if slot == 0u64 { return () }
-    let count: u64 = rt_load_u64(sched, GSCHED_FREE_COUNT) + 1u64;
-    if count > GREEN_FREE_KEEP_MAX && std.os.linux() {
-        let base: u64 = rt_load_u64(slot, GSSLOT_BASE);
-        let _ = provide { RtSys } {
-            RtSys.madvise(base + GREEN_GUARD_BYTES, GREEN_STACK_BYTES - GREEN_GUARD_BYTES, SLAB_MADV_RELEASE)
+    let warm_count: u64 = rt_load_u64(sched, GSCHED_WARM_COUNT);
+    if warm_count < GREEN_FREE_KEEP_MAX {
+        rt_store_u64(slot, GSSLOT_NEXT, rt_load_u64(sched, GSCHED_FREE_STACKS));
+        rt_store_u64(sched, GSCHED_FREE_STACKS, slot);
+        rt_store_u64(sched, GSCHED_WARM_COUNT, warm_count + 1u64)
+    } else {
+        if std.os.linux() {
+            let base: u64 = rt_load_u64(slot, GSSLOT_BASE);
+            let _ = provide { RtSys } {
+                RtSys.madvise(base + GREEN_GUARD_BYTES, GREEN_STACK_BYTES - GREEN_GUARD_BYTES, SLAB_MADV_RELEASE)
+            }
         }
+        rt_store_u64(slot, GSSLOT_NEXT, rt_load_u64(sched, GSCHED_COLD_STACKS));
+        rt_store_u64(sched, GSCHED_COLD_STACKS, slot)
     }
-    rt_store_u64(slot, GSSLOT_NEXT, rt_load_u64(sched, GSCHED_FREE_STACKS));
-    rt_store_u64(sched, GSCHED_FREE_STACKS, slot);
-    rt_store_u64(sched, GSCHED_FREE_COUNT, count)
+    rt_store_u64(sched, GSCHED_FREE_COUNT, rt_load_u64(sched, GSCHED_FREE_COUNT) + 1u64)
 }
 
 /// Enqueues `task` onto the tail of `sched`'s FIFO ready queue.
@@ -1314,7 +1367,12 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
                 since_poll = 0u64;
                 continue
             }
-            let idle_hook: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_IDLE_HOOK_OFF, std.sync.Ordering.Acquire);
+            let idle_hook_raw: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_IDLE_HOOK_OFF, std.sync.Ordering.Relaxed);
+            let idle_hook: u64 = if idle_hook_raw != 0u64 {
+                std.rt.atomic_load_at<u64>(page + GREEN_FAULT_IDLE_HOOK_OFF, std.sync.Ordering.Acquire)
+            } else {
+                0u64
+            };
             if idle_hook != 0u64 {
                 // Optional test pause right after seq snapshot, before raw kernel park.
                 std.rt.atomic_store_at<u32>(idle_hook + 0u64, 1u32, std.sync.Ordering.Release);
@@ -1606,7 +1664,7 @@ priv fn green_sched_step_task(sched: u64, task: u64) {
         let gfp: u64 = rt_load_u64(sched, GSCHED_GETCTX);
         let sfp: u64 = rt_load_u64(sched, GSCHED_SETCTX);
         let ucp: u64 = sched + GSCHED_UCONTEXT;
-        let injected_g: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_GETCTX_OFF, 0u64, std.sync.Ordering.AcqRel);
+        let injected_g: u64 = green_fault_take(page, GREEN_FAULT_GETCTX_OFF);
         let rc: i32 = if injected_g != 0u64 {
             -1i32
         } else {
@@ -1630,7 +1688,7 @@ priv fn green_sched_step_task(sched: u64, task: u64) {
         tls_set(TLS_GREEN_TASK, task);
         green_swap_state(sched + GSCHED_SCHED_STATE, task + GTASK_SAVED);
         tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
-        let injected_s: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_SETCTX_OFF, 0u64, std.sync.Ordering.AcqRel);
+        let injected_s: u64 = green_fault_take(page, GREEN_FAULT_SETCTX_OFF);
         if injected_s == 0u64 {
             let _ = provide { GreenSys } { GreenSys.call_setcontext(sfp, ucp) }
         }
@@ -1689,6 +1747,8 @@ pub fn green_sched_new() -> u64 {
     rt_store_u64(sched, GSCHED_SLAB_COUNT, 0u64);
     rt_store_u64(sched, GSCHED_FREE_STACKS, 0u64);
     rt_store_u64(sched, GSCHED_FREE_COUNT, 0u64);
+    rt_store_u64(sched, GSCHED_COLD_STACKS, 0u64);
+    rt_store_u64(sched, GSCHED_WARM_COUNT, 0u64);
     rt_store_u64(sched, GSCHED_STEPS, 0u64);
     rt_store_u64(sched, GSCHED_RUNNING, 0u64);
     rt_store_u64(sched, GSCHED_LIVE_TASKS, 0u64);
@@ -1953,6 +2013,8 @@ pub fn green_sched_destroy(sched: u64) {
     rt_store_u64(sched, GSCHED_SLAB_COUNT, 0u64);
     rt_store_u64(sched, GSCHED_FREE_STACKS, 0u64);
     rt_store_u64(sched, GSCHED_FREE_COUNT, 0u64);
+    rt_store_u64(sched, GSCHED_COLD_STACKS, 0u64);
+    rt_store_u64(sched, GSCHED_WARM_COUNT, 0u64);
     while slab != 0u64 {
         let next: u64 = rt_load_u64(slab, GSLAB_NEXT);
         let base: u64 = rt_load_u64(slab, GSLAB_BASE);

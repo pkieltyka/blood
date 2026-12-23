@@ -2963,3 +2963,80 @@ test "green dispatch: green_park_point handles waits only while on an active car
     })
     assert st == 0i32
 }
+
+test "green stacks: warm stacks are handed out before purged cold stacks after a burst" {
+    if !green_tests_ready("warm_stacks_first") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        // Burst of 128 concurrent tasks -> 2 slabs, 64 warm slots + 64 purged cold slots on release.
+        for _ in 0..128u64 {
+            assert green_sched_spawn(sched, || -> () { let _ = green_yield() })
+        }
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok
+        assert rt_load_u64(sched, GSCHED_WARM_COUNT) == GREEN_FREE_KEEP_MAX
+        assert rt_load_u64(sched, GSCHED_FREE_COUNT) == 128u64
+        let cold_head_before: u64 = rt_load_u64(sched, GSCHED_COLD_STACKS)
+        assert cold_head_before != 0u64
+        // Record the warm head stack base; sequential single tasks must reuse the same top warm
+        // stack without touching the cold/purged list.
+        let warm_head_before: u64 = rt_load_u64(sched, GSCHED_FREE_STACKS)
+        assert warm_head_before != 0u64
+        let warm_base: u64 = rt_load_u64(warm_head_before, GSSLOT_BASE)
+        let seen_base = SpikeProbe {}
+        let seen_a: u64 = spike_probe_addr(seen_base)
+        for _ in 0..64u64 {
+            assert green_sched_spawn(sched, || -> () {
+                let (b, _) = green_current_stack_bounds()
+                std.rt.atomic_store_at<u64>(seen_a, b, std.sync.Ordering.Release)
+            })
+            let (ok2, _) = green_sched_run_all(sched)
+            assert ok2
+            assert std.rt.atomic_load_at<u64>(seen_a, std.sync.Ordering.Acquire) == warm_base
+            assert rt_load_u64(sched, GSCHED_WARM_COUNT) == GREEN_FREE_KEEP_MAX
+            assert rt_load_u64(sched, GSCHED_COLD_STACKS) == cold_head_before
+        }
+        green_sched_destroy(sched)
+    })
+    assert st == 0i32
+}
+
+test "green guards: MADV_GUARD_INSTALL failure on a slab falls back to mprotect and charges 128 mappings" {
+    if !green_tests_ready("madv_guard_fallback") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        let page: u64 = rt_load_u64(sched, GSCHED_PAGE)
+        let used0: u64 = green_map_used()
+        // 1. With budget available: forcing MADV_GUARD_INSTALL to fail on the slab falls back to
+        //    mprotect(PROT_NONE), charges 128 mappings, runs the task, and refunds all 128 on destroy.
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, 1u64, std.sync.Ordering.SeqCst)
+        let ran = SpikeProbe {}
+        let ran_a: u64 = spike_probe_addr(ran)
+        assert green_sched_spawn(sched, || -> () {
+            std.rt.atomic_store_at<u64>(ran_a, 1u64, std.sync.Ordering.Release)
+        })
+        assert green_map_used() == used0 + GREEN_SLAB_COST_MPROTECT
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok && std.rt.atomic_load_at<u64>(ran_a, std.sync.Ordering.Acquire) == 1u64
+        green_sched_destroy(sched)
+        assert green_map_used() == used0
+
+        // 2. When VMA budget can cover 1 mapping (MADV_GUARD_INSTALL) but NOT 128 (mprotect):
+        //    fallback refuses cleanly and refunds the initial 1-mapping reservation.
+        let sched2: u64 = green_sched_new()
+        assert sched2 != 0u64
+        if green_guard_uses_madv(page) {
+            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, 10u64, std.sync.Ordering.SeqCst)
+            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, 1u64, std.sync.Ordering.SeqCst)
+            assert !green_sched_spawn(sched2, || -> () { () })
+            assert green_sched_slab_count(sched2) == 0u64
+            assert green_map_used() == used0
+            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, 0u64, std.sync.Ordering.SeqCst)
+            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MADV_GUARD_FAIL_OFF, 0u64, std.sync.Ordering.SeqCst)
+        }
+        green_sched_destroy(sched2)
+    })
+    assert st == 0i32
+}
