@@ -3855,7 +3855,7 @@ test "green helpers: width 4 starts three distinct helper threads and concurrent
     assert st1 == 0i32
 
     // 2. Four threads calling green_helpers_ensure() at once: all get 3, only 3 helper threads exist.
-    let (st2, _) = green_test_child(|| -> () {
+    let (st2, msg2) = green_test_child(|| -> () {
         green_test_reset_child_env("4")
         let _ = rt_sanitize_flags()
         let go = SpikeProbe {}
@@ -3887,10 +3887,21 @@ test "green helpers: width 4 starts three distinct helper threads and concurrent
             assert std.rt.atomic_load_at<u64>(outs + i * 8u64, std.sync.Ordering.Acquire) == 4u64
         }
         assert green_helpers_ensure() == 3u64
+        assert std.rt.atomic_load_at<u64>(pool_page() + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst) == 3u64
+        // On Linux, `pthread_join` returns right after `clear_child_tid` wakes before the kernel
+        // finishes `exit_notify()` (`nr_threads--`), so on 1 CPU `/proc/self/status` can briefly
+        // lag by 1 thread until the exiting thread completes its final kernel step.
+        let deadline: u64 = std.rt.monotonic_ns() + 500_000_000u64
+        while green_test_proc_threads() != 4u64 && std.rt.monotonic_ns() < deadline {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
         assert green_test_proc_threads() == 4u64
         rt_free(ctxs)
         rt_free(outs)
     })
+    if st2 != 0i32 {
+        provide { std.os.Libc } { std.os.write_stderr(msg2) }
+    }
     assert st2 == 0i32
 }
 
