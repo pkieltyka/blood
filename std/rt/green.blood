@@ -2645,6 +2645,9 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
             let _ = std.u64.black_box(word_a);
             let _ = std.u64.black_box(w_a);
             let sr: i64 = green_io_sleep_slice(sched, deadline_ns);
+            if sr == GREEN_IO_TIMED_OUT {
+                return green_io_final_poll_entry(page, entry, fd, dir, saved_gen)
+            }
             if sr != 0i64 { return sr }
             continue
         }

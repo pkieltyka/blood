@@ -1701,3 +1701,54 @@ test "green io: forked child poller repair preserves reused inherited fd and des
     });
     assert st == 0i32
 }
+
+test "green io: reused fd waiting on outstanding close_end returns READY when end and data precede 50 ms deadline despite 100 ms compute" {
+    if !gio_supported() { return () }
+    let (st, _) = gio_child(|| -> () {
+        let (a, b) = gio_socketpair();
+        let fd_num: i32 = a;
+        let sched: u64 = green_sched_new();
+        assert sched != 0u64
+        defer green_sched_destroy(sched)
+        // Touch fd_num once so its chunk exists in GreenTable's directory.
+        assert gio_try_send_byte(b, 0x01u8) == 1i64
+        assert green_sched_spawn(sched, || -> () {
+            assert green_io_wait(fd_num, GREEN_IO_READ, green_io_deadline(.Some(2_000_000_000u64))) == GREEN_IO_READY
+        })
+        let (ok0, _) = green_sched_run_all(sched);
+        assert ok0
+        let _ = gio_try_recv_byte(fd_num);
+
+        // One close_begin outstanding, raw close, and immediate reuse of fd_num for an empty socketpair.
+        assert green_io_close_begin(fd_num)
+        gio_close_raw(fd_num);
+        gio_close_std(b);
+        let (na, nb) = gio_socketpair();
+        if na != fd_num {
+            let drc: i32 = provide { GioSys } { GioSys.dup2(na, fd_num) };
+            assert drc == fd_num
+            gio_close_raw(na)
+        }
+        defer { gio_close_std(fd_num); gio_close_std(nb) }
+
+        let res = GioWord {};
+        let res_a: u64 = gio_word_addr(res);
+        assert green_sched_spawn(sched, || -> () {
+            let r: i64 = green_io_wait(fd_num, GREEN_IO_READ, green_io_deadline(.Some(50_000_000u64)));
+            std.rt.atomic_store_at<u64>(res_a, r.to_u64(), std.sync.Ordering.Release)
+        })
+        assert green_sched_spawn(sched, || -> () {
+            // Complete the old close_end and send 0xAB before the 50 ms deadline, then compute for 100 ms.
+            green_io_close_end(fd_num);
+            assert gio_try_send_byte(nb, 0xABu8) == 1i64
+            let until: u64 = std.rt.monotonic_ns() + 100_000_000u64;
+            while std.rt.monotonic_ns() < until {}
+        })
+        let (ok1, _) = green_sched_run_all(sched);
+        assert ok1
+        assert std.rt.atomic_load_at<u64>(res_a, std.sync.Ordering.Acquire) == GREEN_IO_READY.to_u64()
+        let (gn, gb) = gio_try_recv_byte(fd_num);
+        assert gn == 1i64 && gb == 0xABu8
+    });
+    assert st == 0i32
+}
