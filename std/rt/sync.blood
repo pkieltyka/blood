@@ -543,6 +543,7 @@ pub const TLS_POLL_CANCEL_WAKE: u64 = 232u64;
 /// Untagged (`0`) ids belong to deterministic/VM-fiber or custom `Tasks` layers.
 pub const TASK_ID_SCHED_POOL: u64 = 0x4000_0000_0000_0000u64;
 pub const TASK_ID_SCHED_BLOCKING: u64 = 0x8000_0000_0000_0000u64;
+pub const TASK_ID_SCHED_GREEN: u64 = 0xC000_0000_0000_0000u64;
 pub const TASK_ID_SCHED_MASK: u64 = 0xC000_0000_0000_0000u64;
 pub const TASK_ID_ADDR_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFFu64;
 pub const RUN_FRAME_PREV: u64 = 0u64;
@@ -6613,6 +6614,10 @@ priv fn pool_fork_with(live: u64, code: u64, env: u64, pay: u64, hooks: ForkHook
 /// fork whose parent blocks on a channel or mutex before joining cannot deadlock.
 @overflow(trap)
 pub fn pool_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    if green_on_carrier() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+        return false
+    }
     let none: (u64, u64, u64) = (0u64, 0u64, 0u64);
     pool_fork_with(live, code, env, pay, ForkHooks { prepare: none, alloc: none, ring: none, out_a: 0u64 })
 }
@@ -8612,6 +8617,10 @@ priv fn pool_ext_help_deques_on(page: u64, live: u64, cell: u64) -> bool {
 /// [[pool_wait_check_trap]] may re-trap into an enclosing `@export`.
 @overflow(trap)
 pub fn pool_wait(live: u64, cell: u64, cap: u64) {
+    if green_on_carrier() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+        return ()
+    }
     if pool_waited(live, cell, cap) {
         pool_slot0_release();
         pool_wait_check_trap(live, cell);
@@ -9080,21 +9089,7 @@ priv fn park_point_system(addr: u64, expect: u32, timeout_ns: std.Option<u64>) {
 @overflow(trap)
 pub fn park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) {
     if timeout_ns is .Some(0u64) { return () }
-    if std.os.target_os() != 3u8 && std.perf.steps() == 0u64 && (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 {
-        let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
-        if page != 0u64 {
-            let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
-            if code != 0u64 {
-                let has_to: u64 = if timeout_ns is .Some { 1u64 } else { 0u64 };
-                let to_ns: u64 = match timeout_ns { .Some(ns) => ns, .None => 0u64 };
-                let req = GreenParkReq { addr, expect: expect.to_u64(), has_timeout: has_to, timeout_ns: to_ns };
-                let req_a: u64 = green_park_req_addr(req);
-                let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_PARK_POINT, req_a);
-                let _ = std.u64.black_box(req_a);
-                return ()
-            }
-        }
-    }
+    if green_park_point(addr, expect, timeout_ns) { return () }
     park_point_system(addr, expect, timeout_ns)
 }
 
@@ -9113,10 +9108,32 @@ priv fn pool_blocking_retry_from_waiter(page: u64) {
     }
 }
 
-/// Waits for a native `PoolTasks` or `std.rt.OffPoolTasks` task on its spawning scheduler and unlinks
-/// its tracked outcome box node when `TLS_EXPORT_DEPTH != 0`. Untagged (`0`) ids (native inline
-/// `DeterministicTasks` or custom layers) return immediately without dereferencing `task_id`;
-/// a zero address or unknown non-zero scheduler tag traps fail-closed.
+/// Waits for a `GreenTasks` child (`cell != 0`) or scope live count (`(live & LIVE_COUNT) < cap`):
+/// parks via [[park_point]] on `live`'s completion sequence word in the process-wide `GreenTable`,
+/// so both green tasks/root and remote system threads share one wait path without pulling
+/// `std/rt/green.blood`.
+@overflow(trap)
+pub fn green_wait(live: u64, cell: u64, cap: u64) {
+    if pool_waited(live, cell, cap) { return () }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    let cw: u64 = green_completion_word(page, live);
+    if cw == 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+        return ()
+    }
+    loop {
+        let seq: u32 = std.rt.atomic_load_at<u32>(cw, std.sync.Ordering.SeqCst);
+        if pool_waited(live, cell, cap) { break () }
+        park_point(cw, seq, .None);
+        continue
+    }
+}
+
+/// Waits for a native `PoolTasks`, `std.rt.OffPoolTasks`, or `GreenTasks` task on its spawning
+/// scheduler and unlinks its tracked outcome box node when `TLS_EXPORT_DEPTH != 0`. Untagged (`0`)
+/// ids (native inline `DeterministicTasks` or custom layers) return immediately without
+/// dereferencing `task_id`; a zero address, invalid green address, or carrier pool join traps
+/// fail-closed.
 @inline
 pub fn task_native_join(task_id: u64, cell: u64) {
     let tag: u64 = task_id & TASK_ID_SCHED_MASK;
@@ -9127,9 +9144,24 @@ pub fn task_native_join(task_id: u64, cell: u64) {
         return ()
     }
     if tag == TASK_ID_SCHED_POOL {
+        if green_on_carrier() {
+            rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+            return ()
+        }
         pool_wait(live, cell, 1u64);
     } else if tag == TASK_ID_SCHED_BLOCKING {
+        if green_on_carrier() {
+            rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+            return ()
+        }
         blocking_wait(live, cell, 1u64);
+    } else if tag == TASK_ID_SCHED_GREEN {
+        if live < 4096u64 || (live & 7u64) != 0u64 {
+            rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+            return ()
+        }
+        green_wait(live, cell, 1u64);
+        return ()
     } else {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
         return ()
