@@ -489,9 +489,10 @@ test "green io: scope cancelled before call, between arming and park, and after 
         std.tasks.CancelSource.close(move src2);
 
         // 3. Cancelled concurrently from another OS thread sweeping across entry link -> cancel_poll_arm
-        // -> green_park_link_deadline -> switch (64 rounds with moving delay, safe if pool runs inline).
+        // -> green_park_link_deadline -> switch (20,000 rounds, tight spin without yield_now in the
+        // canceller loop, 1 s wait limit; catches missing `pre_cancelled` on refused arm).
         let caller_tid: u64 = pool_tid();
-        for round in 0..64u64 {
+        for round in 0..20_000u64 {
             let src3 = std.tasks.CancelSource.new();
             let src3_b = src3.share();
             let tok3 = src3.token();
@@ -499,16 +500,15 @@ test "green io: scope cancelled before call, between arming and park, and after 
             let ent_a: u64 = gio_word_addr(entered);
             let res3 = GioWord {};
             let res3_a: u64 = gio_word_addr(res3);
+            let t0_r: u64 = std.rt.monotonic_ns();
             provide { std.tasks.PoolTasks } {
                 scope {
                     let hc = fork {
                         if pool_tid() == caller_tid {
                             src3_b.cancel()
                         } else {
-                            while std.rt.atomic_load_at<u64>(ent_a, std.sync.Ordering.Acquire) == 0u64 {
-                                let _ = provide { ThreadSys } { ThreadSys.yield_now() }
-                            }
-                            let spins: u64 = (round & 31u64) * 32u64;
+                            while std.rt.atomic_load_at<u64>(ent_a, std.sync.Ordering.Acquire) == 0u64 { }
+                            let spins: u64 = (round & 127u64) * 8u64;
                             let s: u64 = 0u64;
                             while s < spins {
                                 let _ = std.u64.black_box(s);
@@ -523,7 +523,7 @@ test "green io: scope cancelled before call, between arming and park, and after 
                                 let prev = std.rt.exchange_scope(.Some(tok3));
                                 defer { let _ = std.rt.exchange_scope(.Some(prev)) }
                                 std.rt.atomic_store_at<u64>(ent_a, 1u64, std.sync.Ordering.Release);
-                                let r: i64 = green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(3_000_000_000u64)));
+                                let r: i64 = green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(1_000_000_000u64)));
                                 std.rt.atomic_store_at<u64>(res3_a, r.to_u64(), std.sync.Ordering.Release)
                             };
                             h.join_ok()
@@ -533,6 +533,7 @@ test "green io: scope cancelled before call, between arming and park, and after 
                 }
             };
             assert std.rt.atomic_load_at<u64>(res3_a, std.sync.Ordering.Acquire) == GREEN_IO_CANCELLED.to_u64()
+            assert std.rt.monotonic_ns() - t0_r < 500_000_000u64
             std.tasks.CancelSource.close(move src3_b);
             std.tasks.CancelSource.close(move src3)
         }
@@ -902,6 +903,53 @@ test "green io: retired slot and out-of-range fd poll with poll(0) and honour de
         })
         let (run2, _) = green_sched_run_all(sched);
         assert run2 && std.rt.atomic_load_at<u64>(ok2_a, std.sync.Ordering.Acquire) == 1u64
+
+        // 3. Retired slot close + immediate fd reuse: generation keeps counting past
+        // GREEN_FD_GEN_RETIRED so the old waiter returns CLOSED (never READY for the new socket).
+        let (ra, rb) = gio_socketpair();
+        let r_entry: u64 = green_fd_entry_get_or_alloc(table, ra);
+        assert r_entry != 0u64
+        rt_store_u64(r_entry, GFD_GEN, GREEN_FD_GEN_RETIRED);
+        let old_res = GioWord {};
+        let old_res_a: u64 = gio_word_addr(old_res);
+        let new_peer = GioWord {};
+        let new_peer_a: u64 = gio_word_addr(new_peer);
+        assert green_sched_spawn(sched, || -> () {
+            let r: i64 = green_io_wait(ra, GREEN_IO_READ, green_io_deadline(.Some(2_000_000_000u64)));
+            std.rt.atomic_store_at<u64>(old_res_a, r.to_u64(), std.sync.Ordering.Release)
+        })
+        assert green_sched_spawn(sched, || -> () {
+            let _ = green_yield();
+            gio_close_std(ra);
+            gio_close_std(rb);
+            let (na, nb) = gio_socketpair();
+            if na != ra {
+                let drc: i32 = provide { GioSys } { GioSys.dup2(na, ra) };
+                assert drc == ra
+                gio_close_raw(na)
+            }
+            assert gio_try_send_byte(nb, 0xA5u8) == 1i64
+            std.rt.atomic_store_at<u64>(new_peer_a, nb.to_u64(), std.sync.Ordering.Release)
+        })
+        let (run3, _) = green_sched_run_all(sched);
+        assert run3
+        assert std.rt.atomic_load_at<u64>(old_res_a, std.sync.Ordering.Acquire) == GREEN_IO_CLOSED.to_u64()
+        assert rt_load_u64(r_entry, GFD_GEN) == GREEN_FD_GEN_RETIRED + 1u64
+        let (gn3, gb3) = gio_try_recv_byte(ra);
+        assert gn3 == 1i64 && gb3 == 0xA5u8
+
+        // 4. u64.MAX exhaustion: refuses future waits with GREEN_IO_CLOSED instead of aliasing.
+        rt_store_u64(r_entry, GFD_GEN, std.u64.MAX);
+        let max_res = GioWord {};
+        let max_res_a: u64 = gio_word_addr(max_res);
+        assert green_sched_spawn(sched, || -> () {
+            let r: i64 = green_io_wait(ra, GREEN_IO_READ, green_io_deadline(.Some(2_000_000_000u64)));
+            std.rt.atomic_store_at<u64>(max_res_a, r.to_u64(), std.sync.Ordering.Release)
+        })
+        let (run4, _) = green_sched_run_all(sched);
+        assert run4 && std.rt.atomic_load_at<u64>(max_res_a, std.sync.Ordering.Acquire) == GREEN_IO_CLOSED.to_u64()
+        gio_close_std(ra);
+        gio_close_std(std.rt.atomic_load_at<u64>(new_peer_a, std.sync.Ordering.Acquire).to_i32())
     });
     assert st == 0i32
 }
@@ -1122,6 +1170,69 @@ test "green io: forked child from carrier root repairs poller without disturbing
         assert pr == GREEN_IO_READY
         let (pn, pb_got) = gio_try_recv_byte(pa);
         assert pn == 1i64 && pb_got == 0xEEu8
+
+        // Subtest 3 (architect's finding): parent parks a waiter P with a short 60 ms deadline AND
+        // a waiter P2 with a 3 s deadline BEFORE fork(). In the child, root waits untimed on its
+        // own socketpair while data arrives at 150 ms (strictly after P's copied 60 ms timer wakes
+        // P's copy in the child). P's copy MUST NOT decrement the child's GSCHED_IO_WAITERS, so
+        // the child still receives 0xD2u8; back in the parent, P wakes on its deadline and P2
+        // wakes with 0xEFu8.
+        let (pa2, pb2) = gio_socketpair();
+        defer { gio_close_std(pa2); gio_close_std(pb2) }
+        let p_short = GioWord {};
+        let p_long = GioWord {};
+        let ps_a: u64 = gio_word_addr(p_short);
+        let pl_a: u64 = gio_word_addr(p_long);
+        assert green_sched_spawn(sched, || -> () {
+            let r: i64 = green_io_wait(pa, GREEN_IO_READ, green_io_deadline(.Some(60_000_000u64)));
+            std.rt.atomic_store_at<u64>(ps_a, r.to_u64(), std.sync.Ordering.Release)
+        })
+        assert green_sched_spawn(sched, || -> () {
+            let r: i64 = green_io_wait(pa2, GREEN_IO_READ, green_io_deadline(.Some(3_000_000_000u64)));
+            std.rt.atomic_store_at<u64>(pl_a, r.to_u64(), std.sync.Ordering.Release)
+        })
+        // Yield root so both parent waiters link and park in epoll BEFORE fork().
+        let _ = green_yield();
+        let _ = green_yield();
+        assert rt_load_u64(sched, GSCHED_IO_WAITERS) == 2u64
+        let cst3: i32 = provide { std.test.TrapChild } {
+            try { std.test.run_child(|| -> () {
+                let _ = std.test.TrapChild.alarm(5u32);
+                let (ca, cb) = gio_socketpair();
+                let dctx: u64 = rt_alloc(32u64);
+                assert dctx != 0u64
+                std.rt.atomic_store_at<u64>(dctx, cb.to_u64(), std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(dctx + 8u64, 150_000_000u64, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(dctx + 16u64, 0xD2u64, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(dctx + 24u64, 0u64, std.sync.Ordering.Release);
+                let dfp: u64 = provide { GioThreadSym } { std.ffi.CFn.raw(GioThreadSym.delayed_send_entry()) };
+                let dtid: u64 = 0u64;
+                assert provide { ThreadSys } { ThreadSys.create(mut dtid, std.Option.None, thread_ptr(dfp), thread_ptr(dctx)) } == 0i32
+                // Untimed wait (0): if P's copied 60 ms timer decrements the child's GSCHED_IO_WAITERS
+                // to 0, the carrier switches to futex and hangs until the 5 s alarm!
+                let r: i64 = green_io_wait(ca, GREEN_IO_READ, 0u64);
+                assert provide { ThreadSys } { ThreadSys.join(thread_ptr(dtid), std.Option.None) } == 0i32
+                assert r == GREEN_IO_READY
+                let (gn, gb) = gio_try_recv_byte(ca);
+                assert gn == 1i64 && gb == 0xD2u8
+                gio_close_std(ca);
+                gio_close_std(cb);
+                rt_free(dctx)
+            })? } catch { std.os.Errno { .. } => -1i32 }
+        };
+        assert cst3 == 0i32
+        // Back in parent: deliver data to P2 and drive both parked parent waiters to completion.
+        assert gio_try_send_byte(pb2, 0xEFu8) == 1i64
+        while std.rt.atomic_load_at<u64>(ps_a, std.sync.Ordering.Acquire) == 0u64
+            || std.rt.atomic_load_at<u64>(pl_a, std.sync.Ordering.Acquire) == 0u64
+        {
+            let nap = GioWord {};
+            std.rt.park_point(gio_word_addr(nap), 0u32, .Some(5_000_000u64))
+        }
+        assert std.rt.atomic_load_at<u64>(ps_a, std.sync.Ordering.Acquire) == GREEN_IO_TIMED_OUT.to_u64()
+        assert std.rt.atomic_load_at<u64>(pl_a, std.sync.Ordering.Acquire) == GREEN_IO_READY.to_u64()
+        let (pn2, pb2_got) = gio_try_recv_byte(pa2);
+        assert pn2 == 1i64 && pb2_got == 0xEFu8
     });
     assert st == 0i32
 }

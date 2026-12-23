@@ -2501,7 +2501,7 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
 
         green_spin_lock(entry + GFD_LOCK);
         let cur_gen: u64 = rt_load_u64(entry, GFD_GEN);
-        if has_saved_gen && cur_gen != saved_gen {
+        if cur_gen == std.u64.MAX || (has_saved_gen && cur_gen != saved_gen) {
             green_spin_unlock(entry + GFD_LOCK);
             let _ = std.u64.black_box(word_a);
             let _ = std.u64.black_box(w_a);
@@ -2606,20 +2606,21 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
             }
         }
 
-        // Cleanup: cancel_wait_unregister first (never under entry lock), then lock entry.
+        // Cleanup: cancel_wait_unregister first (never under entry lock), then check entry identity
+        // before decrementing GSCHED_IO_WAITERS (a copied parent waiter waking in a forked child
+        // must not touch the child's own descriptor-wait count).
         if armed_cancel {
             std.rt.cancel_wait_unregister(cnode)
         }
-        let cur_io_w: u64 = rt_load_u64(sched, GSCHED_IO_WAITERS);
-        if cur_io_w > 0u64 {
-            rt_store_u64(sched, GSCHED_IO_WAITERS, cur_io_w - 1u64)
-        }
-
         let table_after: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
         if green_fd_entry_find(table_after, fd) != entry {
             let _ = std.u64.black_box(word_a);
             let _ = std.u64.black_box(w_a);
             return GREEN_IO_CLOSED
+        }
+        let cur_io_w: u64 = rt_load_u64(sched, GSCHED_IO_WAITERS);
+        if cur_io_w > 0u64 {
+            rt_store_u64(sched, GSCHED_IO_WAITERS, cur_io_w - 1u64)
         }
 
         green_spin_lock(entry + GFD_LOCK);
@@ -2661,8 +2662,9 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
     GREEN_IO_CLOSED
 }
 
-/// Dispatches `GREEN_OP_IO_CLOSE_BEGIN`: increments `GFD_CLOSING`, bumps `GFD_GEN` (saturating at
-/// `GREEN_FD_GEN_RETIRED`), removes `fd` from its owning carrier's epoll while `fd` is still valid,
+/// Dispatches `GREEN_OP_IO_CLOSE_BEGIN`: increments `GFD_CLOSING`, bumps `GFD_GEN` (continuing
+/// past `GREEN_FD_GEN_RETIRED` up to `std.u64.MAX` so retired-slot fallback waits still detect
+/// close and reuse), removes `fd` from its owning carrier's epoll while `fd` is still valid,
 /// wakes all linked waiters with `GREEN_IO_CLOSED` using the caller's own scheduler (or `0`, never
 /// the target's), and clears `GFD_OWNER`. Returns `1` iff `GFD_CLOSING` was incremented.
 @overflow(trap)
@@ -2678,7 +2680,7 @@ priv fn green_io_close_begin_hook(fd: i32) -> u64 {
     green_spin_lock(entry + GFD_LOCK);
     rt_store_u64(entry, GFD_CLOSING, rt_load_u64(entry, GFD_CLOSING) + 1u64);
     let gen: u64 = rt_load_u64(entry, GFD_GEN);
-    if gen < GREEN_FD_GEN_RETIRED {
+    if gen < std.u64.MAX {
         rt_store_u64(entry, GFD_GEN, gen + 1u64)
     }
     let owner: u64 = rt_load_u64(entry, GFD_OWNER);
@@ -2891,9 +2893,11 @@ pub fn green_sched_new() -> u64 {
     } else {
         let fresh: u64 = rt_alloc(GSCHED_BYTES);
         if fresh == 0u64 { return 0u64 }
-        // Only initialize monotonic sleep seq, inbox head, and poller descriptors on first
-        // allocation; recycled records preserve `GSCHED_SLEEP_SEQ` and keep any open epoll/eventfd
-        // so late notifications from prior owners never ABA or hit a closed/reused fd.
+        // Only initialize immutable `GSCHED_PAGE`, monotonic sleep seq, inbox head, and poller
+        // descriptors on first allocation; recycled records belong to the same page's table,
+        // preserve `GSCHED_SLEEP_SEQ`, and keep any open epoll/eventfd so late notifications from
+        // prior owners never race `GSCHED_PAGE`, ABA, or hit a closed/reused fd.
+        rt_store_u64(fresh, GSCHED_PAGE, page);
         std.rt.atomic_store_at<u64>(fresh + GSCHED_INBOX_HEAD, 0u64, std.sync.Ordering.Relaxed);
         std.rt.atomic_store_at<u32>(fresh + GSCHED_SLEEP_SEQ, 0u32, std.sync.Ordering.Relaxed);
         std.rt.atomic_store_at<u64>(fresh + GSCHED_EPOLL_FD, 0u64, std.sync.Ordering.Relaxed);
@@ -2902,7 +2906,6 @@ pub fn green_sched_new() -> u64 {
         rt_store_u64(fresh, GSCHED_PWAIT2_MODE, 0u64);
         fresh
     };
-    rt_store_u64(sched, GSCHED_PAGE, page);
     rt_store_u64(sched, GSCHED_GETCTX, gfp);
     rt_store_u64(sched, GSCHED_SETCTX, sfp);
     rt_store_u64(sched, GSCHED_POOL_HOOK, hook_fp);
