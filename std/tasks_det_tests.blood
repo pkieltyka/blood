@@ -938,3 +938,17 @@ test "CancelSource lifecycle and virtual-clock waits under Tasks.Deterministic" 
         fiber_sleep(10_500_000_000u64)
     }
 }
+
+test "spawn_each on VM fibers: every item once, limit, cancel, stop and own scopes" (seed: u64) {
+    fiber_seed(seed)
+    provide { Tasks.Deterministic } {
+        let peak = se_counts(5u64)
+        assert peak <= 5u64 && se_counts(1u64) == 1u64
+        se_limit_holds_next()
+        se_cancel(false)
+        se_cancel(true)
+        se_cancelled_before()
+        se_stop_lets_run()
+        se_own_scope()
+    }
+}

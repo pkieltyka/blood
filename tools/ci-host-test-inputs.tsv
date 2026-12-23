@@ -13,6 +13,7 @@
 compiler/drive/build_tests.blood	linux	std/**
 compiler/drive/chan_unwind_tests.blood	linux	std/**
 compiler/drive/race_ok_e2e_tests.blood	linux	std/**
+compiler/drive/spawn_each_export_tests.blood	linux	std/**
 compiler/drive/stack_env_closure_tests.blood	linux	std/**
 compiler/drive/std_derive_vm_parity_tests.blood	linux	std/**
 compiler/drive/with_timeout_e2e_tests.blood	linux	std/**
@@ -22,4 +23,5 @@ std/crypto/secret_tests.blood	linux	std/**
 std/rt/sync_tests.blood	linux	std/**
 std/sync/shared_tests.blood	linux	std/**
 std/tape_tests.blood	linux	std/**
+std/tasks_green_tests.blood	linux	std/**
 std/tasks_tests.blood	linux	std/**
