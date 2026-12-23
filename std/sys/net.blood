@@ -109,7 +109,8 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// to the platform per-call limit: `std.os.IO_MAX` on POSIX, `std.sys.WIN_NET_IO_MAX` on
     /// Windows) even when `into` holds more spare capacity. When `max_bytes == 0`, returns `0`
     /// immediately without reserving or reading (pass `max_bytes > 0` to distinguish a zero cap
-    /// from EOF). Otherwise returns how many bytes landed, or `0` once the peer closed.
+    /// from EOF). Otherwise returns how many bytes landed, or `0` once the peer closed. On a green
+    /// carrier, waiting follows the socket's `SO_RCVLOWAT` low-water mark.
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError };
     /// How many bytes `fd` holds that a `recv` would return without waiting.
     fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
@@ -153,8 +154,10 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// Connects an existing IPv4 (`AF_INET`) or IPv6 (`AF_INET6`) socket `fd` (stream or datagram)
     /// to `addr`, leaving `fd` open on failure (`std.os.connect_fd`). Completes `EINTR` via `poll`
     /// / `WSAPoll` and `SO_ERROR`; on a non-blocking socket, an in-progress handshake fails
-    /// `EINPROGRESS` (POSIX) or `EAGAIN` (Windows `WSAEWOULDBLOCK`). Layers that do not override
-    /// this op fail `std.os.ENOTSUP`; WASM fails `std.os.ENOSYS`.
+    /// `EINPROGRESS` (POSIX) or `EAGAIN` (Windows `WSAEWOULDBLOCK`). After a failed or timed-out
+    /// `connect_fd`, close the socket and open a new one rather than retrying on the same
+    /// descriptor, and do not change its blocking mode while a task is connecting on it. Layers
+    /// that do not override this op fail `std.os.ENOTSUP`; WASM fails `std.os.ENOSYS`.
     fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
@@ -494,8 +497,10 @@ priv enum SockDeadline {
 }
 
 /// Per-syscall write cap on a Linux `GreenTasks` carrier (256 KiB): keeps a single large `send`,
-/// `send_from`, or `send_vectored2` from holding the carrier thread inside one kernel write while
-/// other tasks wait. Off a carrier, writes keep the full platform limit (`std.os.IO_MAX`).
+/// `send_from`, or `send_vectored2` on a blocking socket from holding the carrier thread inside one
+/// kernel write while other tasks wait. Off a carrier, or for sockets left non-blocking by the
+/// caller in `send_from`/`send_vectored2`, writes keep the full platform limit (`std.os.IO_MAX`) so
+/// edge-triggered pollers never see an artificial short write.
 priv const NET_GREEN_WRITE_CAP: u64 = 262_144u64
 
 @inline
@@ -506,6 +511,17 @@ priv fn net_write_end(at: u64, total: u64, on_green: bool) -> u64 {
     } else {
         end
     }
+}
+
+/// True when `send_from` or `send_vectored2` should cap a write larger than `NET_GREEN_WRITE_CAP`
+/// on a Linux green carrier. Reads the socket's blocking mode only when `over_cap` holds, and
+/// returns `false` on non-blocking sockets so edge-triggered pollers never stall on an artificial
+/// short write.
+@inline
+priv fn net_should_cap_green_write(raw: i32, over_cap: bool) -> bool needs { std.os.Libc } {
+    if !over_cap || !net_green_on_linux() { return false }
+    let (bstate, _) = net_fd_block_state(raw);
+    !(bstate is .NonBlocking)
 }
 
 /// True when this thread is a Linux `GreenTasks` carrier running its root or a green task.
@@ -585,6 +601,24 @@ priv fn net_green_accept_loop(
                     dl = next_dl;
                     if gr < 0i32 {
                         break Option.None
+                    }
+                    // Re-read the listener's mode after waiting so a sibling's
+                    // `set_nonblocking(true)` survives instead of being overwritten back to blocking.
+                    let (bstate, _) = net_fd_block_state(raw);
+                    if bstate is .NonBlocking {
+                        let r: Result<std.os.Fd, std.os.Errno> = try {
+                            Result.Ok(if nonblocking_client {
+                                std.os.accept_nonblocking(listener)?
+                            } else {
+                                std.os.accept(listener)?
+                            })
+                        } catch {
+                            e => Result.Err(e),
+                        };
+                        match move r {
+                            .Ok(client) => break Option.Some(move client),
+                            .Err(e) => fail e,
+                        }
                     }
                     continue
                 } else {
@@ -982,7 +1016,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             try {
                 provide { std.os.Libc } {
                     if std.os.linux() { std.rt.green_io_tick() }
-                    let slice_end: u64 = if net_green_on_linux() && end - from > NET_GREEN_WRITE_CAP {
+                    let slice_end: u64 = if net_should_cap_green_write(fd.borrow().raw_fd(), end - from > NET_GREEN_WRITE_CAP) {
                         from + NET_GREEN_WRITE_CAP
                     } else {
                         end
@@ -1073,7 +1107,8 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 try {
                     provide { std.os.Libc } {
                         if std.os.linux() { std.rt.green_io_tick() }
-                        let (a_cap, b_cap): ([u8], [u8]) = if net_green_on_linux() {
+                        let over_cap: bool = a.len > NET_GREEN_WRITE_CAP || b.len > NET_GREEN_WRITE_CAP - a.len;
+                        let (a_cap, b_cap): ([u8], [u8]) = if net_should_cap_green_write(fd.borrow().raw_fd(), over_cap) {
                             if a.len >= NET_GREEN_WRITE_CAP {
                                 (a[0u64..NET_GREEN_WRITE_CAP], b[0u64..0u64])
                             } else {
@@ -1302,6 +1337,12 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                 let can_slice: bool = bstate is .Blocking;
                                 let dl: SockDeadline = SockDeadline.Unchecked;
                                 let green_done: Option<u64> = if can_slice && net_green_on_linux() {
+                                    // On Linux, an unbound UDP socket returns EAGAIN when no ephemeral
+                                    // port is available for implicit bind; waiting for POLLOUT would
+                                    // return writable at once and spin forever. Propagate EAGAIN when
+                                    // the socket still has no local port, matching PoolTasks.
+                                    let bound_port: u16 = try { std.os.port_of(fd)? } catch { std.os.Errno { .. } => 1u16 };
+                                    if bound_port == 0u16 { fail err }
                                     loop {
                                         let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_WRITE, true, dl)?;
                                         dl = next_dl;
@@ -1309,7 +1350,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                         let r: Result<u64, std.os.Errno> = try { Result.Ok(send_to_flags(fd, addr, bytes, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
                                         match r {
                                             .Ok(n) => break Option.Some(n),
-                                            .Err(e) if e.code == std.os.EAGAIN => continue,
+                                            .Err(e) if e.code == std.os.EAGAIN => {
+                                                let p2: u16 = try { std.os.port_of(fd)? } catch { std.os.Errno { .. } => 1u16 };
+                                                if p2 == 0u16 { fail e }
+                                                continue
+                                            },
                                             .Err(e) => fail e,
                                         }
                                     }

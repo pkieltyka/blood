@@ -981,7 +981,7 @@ pub fn green_completion_word(page: u64, live: u64) -> u64 {
 
 /// Counts one socket or poll call made on an active green carrier without switching tasks.
 /// Off a carrier (or on WebAssembly / BIR VM) this is a single TLS flag test and returns at once.
-/// Every 64 consecutive calls without a task switch, yields once and marks the carrier scheduler
+/// Every 16 consecutive calls without a task switch, yields once and marks the carrier scheduler
 /// loop to poll epoll, inbox, and timers before picking the next task.
 @inline
 @overflow(trap)

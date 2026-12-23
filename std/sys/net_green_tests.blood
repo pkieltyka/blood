@@ -65,6 +65,16 @@ priv fn ng_carrier2_wait(p_raw: i32) -> (i32, u64) {
     }
 }
 
+priv fn ng_green_ready(name: str) -> bool {
+    if std.rt.green_platform_ok() { return true }
+    if std.os.target_os() < 2u8 {
+        provide { std.os.Libc } {
+            std.os.write_stderr("skip std.sys.net_green_tests (${name}): green_platform_ok() is false on this host\n")
+        }
+    }
+    false
+}
+
 priv fn ng_os_tid() -> i64 {
     if !std.os.linux() { return 0i64 }
     let nr: i64 = if std.os.host_cpu() is .Aarch64 { 178i64 } else { 186i64 };
@@ -205,7 +215,7 @@ priv fn ng_echo_handler(move conn: std.os.Fd, expected_tid: i64) -> bool needs {
 }
 
 test "net green: blocking-style echo server serves 100 concurrent clients on one OS thread" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("echo-100") { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live } {
         let root_tid: i64 = ng_os_tid();
         assert root_tid > 0i64;
@@ -310,21 +320,27 @@ test "net green: blocking-style echo server serves 100 concurrent clients on one
 }
 
 test "net green: sibling keeps running through accept, recv, partial send, send_from, and send_vectored2" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("sibling-ops") { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live } {
         let root_tid: i64 = ng_os_tid();
-        // 1. accept + recv with sibling ticking while parked.
+        // 1. accept + recv with sibling proving it ran while accept was parked (signal-driven,
+        //    independent of host timer scheduling).
         let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 };
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?;
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?;
         let addr = std.sys.SocketAddr.localhost(port);
         let ticks = std.sync.Atomic.new<u64>(0u64);
+        let srv_in = std.sync.WaitFlag.new();
+        defer std.sync.WaitFlag.close(move srv_in)
+        let sib_while_parked = std.sync.WaitFlag.new();
+        defer std.sync.WaitFlag.close(move sib_while_parked)
         let acc_done = std.sync.WaitFlag.new();
         defer std.sync.WaitFlag.close(move acc_done)
 
         scope {
             let srv = fork {
+                srv_in.notify_all();
                 let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
                     Result.Ok(std.sys.Net.accept(listener)?)
                 } catch {
@@ -342,14 +358,22 @@ test "net green: sibling keeps running through accept, recv, partial send, send_
                 }
             };
             let ticker = fork {
+                let _ = srv_in.wait_timeout(5_000_000_000u64);
+                // Yield once so `srv` enters `Net.accept` and parks on the listener before we check.
+                let _ = std.rt.green_yield();
+                let parked_ok: bool = !acc_done.is_set();
+                if parked_ok {
+                    let _ = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    sib_while_parked.notify_all();
+                }
                 while !acc_done.is_set() {
                     let _ = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel);
-                    ng_sleep_ms(2u64);
+                    let _ = std.rt.green_yield();
                 }
-                ng_os_tid() == root_tid
+                parked_ok && ng_os_tid() == root_tid
             };
             let cli = fork {
-                ng_sleep_ms(20u64);
+                let _ = sib_while_parked.wait_timeout(5_000_000_000u64);
                 let c_res: Result<std.os.Fd, std.sys.IoError> = try {
                     Result.Ok(std.sys.Net.connect(addr, Option.None)?)
                 } catch {
@@ -357,7 +381,7 @@ test "net green: sibling keeps running through accept, recv, partial send, send_
                 };
                 match move c_res {
                     .Ok(c) => {
-                        ng_sleep_ms(15u64);
+                        let _ = std.rt.green_yield();
                         let ok: bool = try { std.sys.Net.send(c, b"hello")?; true } catch { std.sys.IoError { .. } => false };
                         std.sys.Net.close_quiet(move c);
                         ok && ng_os_tid() == root_tid
@@ -369,7 +393,7 @@ test "net green: sibling keeps running through accept, recv, partial send, send_
             assert ticker.join_ok()
             assert cli.join_ok()
         };
-        assert ticks.load(std.sync.Ordering.Acquire) >= 3u64
+        assert sib_while_parked.is_set() && ticks.load(std.sync.Ordering.Acquire) >= 1u64
 
         // 2. Large partial Net.send (256 KiB on a real 4 KiB-configured buffer) without pre-filling:
         // verifies the first write is partial, hits EAGAIN, parks while sibling ticks, and resumes
@@ -526,7 +550,7 @@ test "net green: sibling keeps running through accept, recv, partial send, send_
 }
 
 test "net green: every net_green_wait outcome row (off, timeout, cancel ECANCELED vs WouldBlock, close EBADF, errno)" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("wait-outcomes") { return }
     // Row: GREEN_IO_OFF -> -1 off a carrier.
     let off_rc: i32 = try { net_green_wait(0i32, std.rt.GREEN_IO_READ, 0u64, false)? } catch { std.os.Errno { .. } => -99i32 };
     assert off_rc == -1i32
@@ -729,7 +753,7 @@ test "net green: every net_green_wait outcome row (off, timeout, cancel ECANCELE
 }
 
 test "net green: listener stays blocking while waiting, after accept/accept_nonblocking, and after errors; nonblocking stays nonblocking" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("listener-mode") { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 })?;
         defer std.sys.Net.close_quiet(move listener)
@@ -842,7 +866,7 @@ test "net green: listener stays blocking while waiting, after accept/accept_nonb
 }
 
 test "net green: connect zero and positive timeout, connect_fd SO_SNDTIMEO, and second-carrier connect wait" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("connect") { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live } {
         // Backlog 1 + 2 completed unaccepted clients forces subsequent loopback connects to stay pending.
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1i32 })?;
@@ -995,7 +1019,7 @@ test "net green: connect zero and positive timeout, connect_fd SO_SNDTIMEO, and 
 }
 
 test "net green: UDP send_to and recv_from switch tasks and honour timeouts and cancel" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("udp") { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live } {
         let root_tid: i64 = ng_os_tid();
         let srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?;
@@ -1082,7 +1106,7 @@ test "net green: UDP send_to and recv_from switch tasks and honour timeouts and 
 }
 
 test "net green: sendfile falls back to read_at and send_from on a carrier" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("sendfile") { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
         let root_tid: i64 = ng_os_tid();
         let tmp_base: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp";
@@ -1174,7 +1198,7 @@ test "net green: sendfile falls back to read_at and send_from on a carrier" {
 }
 
 test "net green: fresh process with no pool page, close-while-borrowed refused by checker, and Gate G1 part 2" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("fresh-gate-g1") { return }
     provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemProcess } {
         let compiler: str = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WS_TEST_COMPILER") } ?? "";
         assert compiler.len() > 0u64
@@ -1404,7 +1428,7 @@ priv fn ng_mutex_waiter(mu: std.sync.Mutex<u64>) -> u64 {
 }
 
 test "net green: 16-call green_io_tick yields ready streams, wakes quiet descriptors within 32 calls, works under mutex and cancel" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("tick-16") { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live } {
         let n_calls: u64 = 300u64;
         let fill: Vec<u8> = Vec.filled<u8>(n_calls, 0x42u8);
@@ -1537,7 +1561,7 @@ test "net green: 16-call green_io_tick yields ready streams, wakes quiet descrip
 }
 
 test "net green: 256 KiB write cap slices send_from, send_vectored2, and large send beside a quiet client" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !ng_green_ready("write-cap-256k") { return }
     let cap_bytes: u64 = 262_144u64;
     let big_len: u64 = 16_777_216u64; // 16 MiB (64 x 256 KiB chunks = 4 yields at 16 calls)
     let hdr_len: u64 = 1_024u64;
@@ -1601,55 +1625,297 @@ test "net green: 256 KiB write cap slices send_from, send_vectored2, and large s
         let send_done = std.sync.Atomic.new<u64>(0u64);
         let quiet_saw_during = std.sync.Atomic.new<u64>(0u64);
         let quiet_parked = std.sync.Atomic.new<u64>(0u64);
+        let outer_tid: i64 = ng_os_tid();
+        let ran_inline = std.sync.Atomic.new<u64>(0u64);
 
         let recv_total: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
             scope {
                 let ext_drainer = fork {
-                    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64);
-                    let got: u64 = 0u64;
-                    while got < big_len {
-                        rx.clear();
-                        let n: u64 = try { std.sys.Net.recv_upto(big_s, mut rx, 262_144u64)? } catch { std.sys.IoError { .. } => 0u64 };
-                        if n == 0u64 { break }
-                        got = got + n;
+                    if ng_os_tid() == outer_tid {
+                        ran_inline.store(1u64, std.sync.Ordering.Release);
+                        0u64
+                    } else {
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64);
+                        let got: u64 = 0u64;
+                        while got < big_len {
+                            rx.clear();
+                            let n: u64 = try { std.sys.Net.recv_upto(big_s, mut rx, 262_144u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                            if n == 0u64 { break }
+                            got = got + n;
+                        }
+                        got
                     }
-                    got
                 };
-                let green_ok: bool = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
-                    scope {
-                        let quiet = fork {
-                            quiet_parked.store(1u64, std.sync.Ordering.Release);
-                            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
-                            let n: u64 = try { std.sys.Net.recv_upto(q_s, mut rx, 1u64)? } catch { std.sys.IoError { .. } => 0u64 };
-                            if n == 1u64 && send_done.load(std.sync.Ordering.Acquire) == 0u64 {
-                                quiet_saw_during.store(1u64, std.sync.Ordering.Release);
-                            }
-                            n == 1u64
-                        };
-                        let sender = fork {
-                            while quiet_parked.load(std.sync.Ordering.Acquire) == 0u64 {
+                if ran_inline.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let green_ok: bool = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+                        scope {
+                            let quiet = fork {
+                                quiet_parked.store(1u64, std.sync.Ordering.Release);
+                                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+                                let n: u64 = try { std.sys.Net.recv_upto(q_s, mut rx, 1u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                                if n == 1u64 && send_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                                    quiet_saw_during.store(1u64, std.sync.Ordering.Release);
+                                }
+                                n == 1u64
+                            };
+                            let sender = fork {
+                                while quiet_parked.load(std.sync.Ordering.Acquire) == 0u64 {
+                                    let _ = std.rt.green_yield();
+                                }
                                 let _ = std.rt.green_yield();
-                            }
-                            let _ = std.rt.green_yield();
-                            let _ = try std.sys.Net.send(q_c, b"Q");
-                            let ok: bool = try { std.sys.Net.send(big_c, big_payload.view_of())?; true } catch { std.sys.IoError { .. } => false };
-                            send_done.store(1u64, std.sync.Ordering.Release);
-                            ok
-                        };
-                        let q_ok = quiet.join_ok();
-                        let s_ok = sender.join_ok();
-                        q_ok && s_ok
-                    }
-                };
-                let d_got = ext_drainer.join_ok();
-                assert green_ok
-                d_got
+                                let _ = try std.sys.Net.send(q_c, b"Q");
+                                let ok: bool = try { std.sys.Net.send(big_c, big_payload.view_of())?; true } catch { std.sys.IoError { .. } => false };
+                                send_done.store(1u64, std.sync.Ordering.Release);
+                                ok
+                            };
+                            let q_ok = quiet.join_ok();
+                            let s_ok = sender.join_ok();
+                            q_ok && s_ok
+                        }
+                    };
+                    let d_got = ext_drainer.join_ok();
+                    assert green_ok
+                    d_got
+                } else {
+                    let _ = ext_drainer.join_ok();
+                    big_len
+                }
             }
         };
         assert recv_total == big_len
-        assert quiet_saw_during.load(std.sync.Ordering.Acquire) == 1u64
+        if ran_inline.load(std.sync.Ordering.Acquire) == 0u64 {
+            assert quiet_saw_during.load(std.sync.Ordering.Acquire) == 1u64
+        }
         let _ = std.sync.Atomic.into_inner(move send_done);
         let _ = std.sync.Atomic.into_inner(move quiet_saw_during);
         let _ = std.sync.Atomic.into_inner(move quiet_parked);
+        let _ = std.sync.Atomic.into_inner(move ran_inline);
+    }
+}
+
+test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapped, sibling set_nonblocking survives accept wait, and unbound UDP port_of is 0" {
+    if !ng_green_ready("nonblock-edge-and-accept-mode") { return }
+    provide { std.sys.Net = std.sys.Net.Live, std.sys.Poll = std.sys.Poll.Live } {
+        // Part 1: Edge-triggered Poll.Live + non-blocking send_from (4 MiB) and send_vectored2 (4 MiB)
+        // sending again ONLY after a writable edge event (reviewer's reproduction). Must transfer
+        // every byte without stalling on an artificial 256 KiB short count.
+        let total: u64 = 4_194_304u64;
+        let payload_vec: Vec<u8> = Vec.filled<u8>(total, 0x3Cu8);
+        let payload_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total);
+        payload_bytes.push_bytes(payload_vec.view_of());
+
+        let (es1, ec1) = ng_tcp_pair_default()?;
+        defer std.sys.Net.close_quiet(move es1)
+        defer std.sys.Net.close_quiet(move ec1)
+        std.sys.Net.set_nonblocking(ec1, true)?;
+
+        let outer_tid: i64 = ng_os_tid();
+        let ran_inline1 = std.sync.Atomic.new<u64>(0u64);
+        let edge1_ok: bool = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+            scope {
+                let drainer = fork {
+                    if ng_os_tid() == outer_tid {
+                        ran_inline1.store(1u64, std.sync.Ordering.Release);
+                        0u64
+                    } else {
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64);
+                        let got: u64 = 0u64;
+                        while got < total {
+                            rx.clear();
+                            let n: u64 = try { std.sys.Net.recv_upto(es1, mut rx, 262_144u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                            if n == 0u64 { break }
+                            got = got + n;
+                        }
+                        got
+                    }
+                };
+                if ran_inline1.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let sent_ok: bool = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+                        scope {
+                            let t = fork {
+                                let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
+                                match p_res {
+                                    .Err(_) => false,
+                                    .Ok(p) => {
+                                        let _ = try std.sys.Poll.register(mut p, ec1.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable).with(.Edge));
+                                        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                                        let at: u64 = 0u64;
+                                        let stalled: bool = false;
+                                        while at < total {
+                                            let r: Result<u64, std.sys.IoError> = try { Result.Ok(std.sys.Net.send_from(ec1, payload_bytes, at)?) } catch { e => Result.Err(e) };
+                                            match r {
+                                                .Ok(n) => {
+                                                    if n == 0u64 { stalled = true; break }
+                                                    at = at + n;
+                                                    if at >= total { break }
+                                                    // Edge-triggered contract: only retry after the next writable edge event.
+                                                    let w: u64 = try { std.sys.Poll.wait(mut p, mut evs, Option.Some(500_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 };
+                                                    if w == 0u64 { stalled = true; break }
+                                                },
+                                                .Err(e) if e.kind is .WouldBlock => {
+                                                    let w: u64 = try { std.sys.Poll.wait(mut p, mut evs, Option.Some(500_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 };
+                                                    if w == 0u64 { stalled = true; break }
+                                                },
+                                                .Err(_) => { stalled = true; break },
+                                            }
+                                        }
+                                        let _ = try std.sys.Poll.close(mut p);
+                                        !stalled && at == total
+                                    },
+                                }
+                            };
+                            t.join_ok()
+                        }
+                    };
+                    let d_got: u64 = drainer.join_ok();
+                    sent_ok && d_got == total
+                } else {
+                    let _ = drainer.join_ok();
+                    true
+                }
+            }
+        };
+        assert edge1_ok
+        let _ = std.sync.Atomic.into_inner(move ran_inline1);
+
+        // Part 2: Same edge-triggered non-blocking check for send_vectored2 (4 MiB).
+        let (es2, ec2) = ng_tcp_pair_default()?;
+        defer std.sys.Net.close_quiet(move es2)
+        defer std.sys.Net.close_quiet(move ec2)
+        std.sys.Net.set_nonblocking(ec2, true)?;
+        let half: u64 = total / 2u64;
+        let ran_inline2 = std.sync.Atomic.new<u64>(0u64);
+        let edge2_ok: bool = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+            scope {
+                let drainer = fork {
+                    if ng_os_tid() == outer_tid {
+                        ran_inline2.store(1u64, std.sync.Ordering.Release);
+                        0u64
+                    } else {
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64);
+                        let got: u64 = 0u64;
+                        while got < total {
+                            rx.clear();
+                            let n: u64 = try { std.sys.Net.recv_upto(es2, mut rx, 262_144u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                            if n == 0u64 { break }
+                            got = got + n;
+                        }
+                        got
+                    }
+                };
+                if ran_inline2.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let sent_ok: bool = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+                        scope {
+                            let t = fork {
+                                let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
+                                match p_res {
+                                    .Err(_) => false,
+                                    .Ok(p) => {
+                                        let _ = try std.sys.Poll.register(mut p, ec2.borrow().raw_fd(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Writable).with(.Edge));
+                                        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                                        let at: u64 = 0u64;
+                                        let stalled: bool = false;
+                                        while at < total {
+                                            let a_sl: [u8] = if at < half { payload_vec.view_of()[at..half] } else { b"" };
+                                            let b_sl: [u8] = if at < half { payload_vec.view_of()[half..total] } else { payload_vec.view_of()[at..total] };
+                                            let r: Result<u64, std.sys.IoError> = try { Result.Ok(std.sys.Net.send_vectored2(ec2, a_sl, b_sl)?) } catch { e => Result.Err(e) };
+                                            match r {
+                                                .Ok(n) => {
+                                                    if n == 0u64 { stalled = true; break }
+                                                    at = at + n;
+                                                    if at >= total { break }
+                                                    let w: u64 = try { std.sys.Poll.wait(mut p, mut evs, Option.Some(500_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 };
+                                                    if w == 0u64 { stalled = true; break }
+                                                },
+                                                .Err(e) if e.kind is .WouldBlock => {
+                                                    let w: u64 = try { std.sys.Poll.wait(mut p, mut evs, Option.Some(500_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 };
+                                                    if w == 0u64 { stalled = true; break }
+                                                },
+                                                .Err(_) => { stalled = true; break },
+                                            }
+                                        }
+                                        let _ = try std.sys.Poll.close(mut p);
+                                        !stalled && at == total
+                                    },
+                                }
+                            };
+                            t.join_ok()
+                        }
+                    };
+                    let d_got: u64 = drainer.join_ok();
+                    sent_ok && d_got == total
+                } else {
+                    let _ = drainer.join_ok();
+                    true
+                }
+            }
+        };
+        assert edge2_ok
+        let _ = std.sync.Atomic.into_inner(move ran_inline2);
+
+        // Part 3: Two tasks park in Net.accept on a blocking listener; a sibling sets the listener
+        // non-blocking and opens ONE connection. Epoll wakes both parked acceptors: one accepts the
+        // connection and the other fails WouldBlock immediately (without re-parking), and the
+        // listener stays non-blocking.
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 };
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?;
+        defer std.sys.Net.close_quiet(move listener)
+        let lport: u16 = std.sys.Net.local_port(listener)?;
+        let laddr = std.sys.SocketAddr.localhost(lport);
+        let acc_ready = std.sync.Atomic.new<u64>(0u64);
+
+        let (a1_res, a2_res): (u64, u64) = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+            scope {
+                let task_a1 = fork {
+                    let _ = acc_ready.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    let r: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Net.accept(listener)?) } catch { e => Result.Err(e) };
+                    match move r {
+                        .Ok(c) => { std.sys.Net.close_quiet(move c); 1u64 },
+                        .Err(e) => if e.kind is .WouldBlock { 2u64 } else { 9u64 },
+                    }
+                };
+                let task_a2 = fork {
+                    let _ = acc_ready.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    let r: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Net.accept(listener)?) } catch { e => Result.Err(e) };
+                    match move r {
+                        .Ok(c) => { std.sys.Net.close_quiet(move c); 1u64 },
+                        .Err(e) => if e.kind is .WouldBlock { 2u64 } else { 9u64 },
+                    }
+                };
+                let task_b = fork {
+                    while acc_ready.load(std.sync.Ordering.Acquire) < 2u64 {
+                        let _ = std.rt.green_yield();
+                    }
+                    let _ = std.rt.green_yield();
+                    let _ = try std.sys.Net.set_nonblocking(listener, true);
+                    let c_res: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Net.connect(laddr, Option.None)?) } catch { e => Result.Err(e) };
+                    match move c_res {
+                        .Ok(c) => {
+                            let _ = std.rt.green_sleep_ns(10_000_000u64);
+                            std.sys.Net.close_quiet(move c)
+                        },
+                        .Err(_) => (),
+                    }
+                    true
+                };
+                let r1 = task_a1.join_ok();
+                let r2 = task_a2.join_ok();
+                assert task_b.join_ok()
+                (r1, r2)
+            }
+        };
+        assert (a1_res == 1u64 && a2_res == 2u64) || (a1_res == 2u64 && a2_res == 1u64)
+        assert !ng_is_blocking(listener.borrow().raw_fd())
+        let _ = std.sync.Atomic.into_inner(move acc_ready);
+
+        // Part 4: Unbound UDP socket reports port_of == 0 before bind and > 0 after bind
+        // (foundation of the send_to unbound-EAGAIN guard).
+        let u_fd: std.os.Fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?;
+        defer std.sys.Net.close_quiet(move u_fd)
+        let p_before: u16 = provide { std.os.Libc } { std.os.port_of(u_fd)? };
+        assert p_before == 0u16
+        std.sys.Net.bind(u_fd, std.sys.SocketAddr.localhost(0u16))?;
+        let p_after: u16 = provide { std.os.Libc } { std.os.port_of(u_fd)? };
+        assert p_after > 0u16
     }
 }

@@ -329,7 +329,9 @@ priv shareable extern service NetSys {
 /// arguments. Returns `1` when ready, `0` when `end_ns` expires (`has_deadline == true`), or `-1`
 /// when not on a Linux green carrier so the caller falls through to its OS wait path. Fails
 /// `ECANCELED` on scope cancellation, `EBADF` when another task or thread closes `raw` through
-/// `std.os.close`, or the kernel errno on failure.
+/// `std.os.close`, or the kernel errno on failure. A carrier's first socket wait opens two
+/// descriptors (`epoll` and `eventfd`) for its poller and fails with that OS error (such as
+/// `EMFILE`/`ENFILE`) if no descriptors remain.
 priv fn std.net_green_wait(raw: i32, dir: u32, end_ns: u64, has_deadline: bool) -> i32 fails { std.os.Errno } {
     if !std.os.linux() || !std.rt.green_on_carrier() {
         return -1i32
