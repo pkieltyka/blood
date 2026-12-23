@@ -786,8 +786,9 @@ pub fn blocking_wait(live: u64, cell: u64, cap: u64) {
         if blocking_help_own(live) { continue }
         // A pool thread joining a blocking child gives its runnable token back meanwhile. The
         // handoff may trap: drop this waiter's registration before re-raising it, so an unwind
-        // never leaks a `BLK_WAITERS_OFF` count.
-        let pt: u8 = rt_try_run(rt_job_parts_fn(|| -> () { park_point(page + BLK_DONE_WAKE_OFF, seq, .None) }));
+        // never leaks a `BLK_WAITERS_OFF` count. Stay on `park_point_system`: `BLK_DONE_WAKE_OFF`
+        // is raw-woken by `pool_rescue_start_commit` and must not enter the green parking table.
+        let pt: u8 = rt_try_run(rt_job_parts_fn(|| -> () { park_point_system(page + BLK_DONE_WAKE_OFF, seq, .None) }));
         if pt != 0 {
             let _ = std.rt.atomic_fetch_add_at<u32>(page + BLK_WAITERS_OFF, 0xFFFF_FFFF, std.sync.Ordering.SeqCst);
             rt_trap(pt, 0)

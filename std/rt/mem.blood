@@ -776,6 +776,19 @@ pub fn det_sched_dispatch(op: u64, slot_a: u64, a0: u64, a1: u64, a2: u64) -> u6
     provide { DetHookCall } { DetHookCall.call(fp, op, run, a0, a1, a2) }
 }
 
+/// Stack-allocated request payload passed via `det_sched_dispatch(POOL_HOOK_GREEN, ..., GREEN_OP_PARK_POINT, req_a)`.
+/// Copied into locals inside `green_hook_run` before switching; no pointer is retained after return.
+@repr(C) @interior_mut
+pub struct GreenParkReq {
+    pub addr: u64 = 0u64,
+    pub expect: u64 = 0u64,
+    pub has_timeout: u64 = 0u64,
+    pub timeout_ns: u64 = 0u64,
+}
+
+/// Raw address of a stack-allocated [[GreenParkReq]].
+pub fn green_park_req_addr(r: GreenParkReq) -> u64 = @intrinsic("atomic_addr");
+
 /// Pool hook operation id for green-thread entry and shared dispatch (`blood_rt_pool_hook`).
 pub const POOL_HOOK_GREEN: u64 = 3u64;
 /// Pool-page offset of the green runtime's process-wide publication line (`POOL_HOOK_OFF + 1024`,

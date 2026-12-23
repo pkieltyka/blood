@@ -34,6 +34,125 @@ priv shareable extern service GreenTestThreadSym {
     @c_symbol("green_test_fresh_thread_entry") fn entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_fresh_overflow_entry") fn overflow_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_remote_waker_entry") fn waker_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_cross_owner_entry") fn cross_owner_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_delayed_wake_entry") fn delayed_wake_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_reuse_waker_entry") fn reuse_waker_entry() -> std.ffi.CFn<u64>;
+}
+
+/// Cross-thread entry that attempts `run_all`, `spawn`, or `destroy` on a `GreenSched` owned by
+/// another thread; every one must trap `TRAP_REQUIRES_VIOLATION`.
+@c_fn("green_test_cross_owner_entry")
+priv fn green_test_cross_owner_entry(ctx: u64) -> u64 {
+    if ctx == 0u64 || !std.os.linux() { return 0u64 }
+    let op: u64 = rt_load_u64(ctx, 0u64)
+    let sched: u64 = rt_load_u64(ctx, 8u64)
+    if op == 0u64 {
+        let _ = green_sched_run_all(sched)
+    } else if op == 1u64 {
+        let _ = green_sched_spawn(sched, || -> () {})
+    } else {
+        green_sched_destroy(sched)
+    }
+    0u64
+}
+
+/// System-thread helper: optionally waits on `gate_a != 0` or sleeps `delay_ns`, stores `1` to
+/// `word_a`, and calls `wake_one_u32(word_a)` or `wake_all_u32(word_a)`.
+/// Layout: +0 word_a, +8 delay_ns, +16 gate_a (0 = none), +24 all (0/1), +32 done_a (0 = none).
+@c_fn("green_test_delayed_wake_entry")
+priv fn green_test_delayed_wake_entry(ctx: u64) -> u64 {
+    if ctx == 0u64 || !std.os.linux() { return 0u64 }
+    let word_a: u64 = rt_load_u64(ctx, 0u64)
+    let delay_ns: u64 = rt_load_u64(ctx, 8u64)
+    let gate_a: u64 = rt_load_u64(ctx, 16u64)
+    let wake_all: u64 = rt_load_u64(ctx, 24u64)
+    let done_a: u64 = rt_load_u64(ctx, 32u64)
+    if gate_a != 0u64 {
+        while std.rt.atomic_load_at<u32>(gate_a, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+    }
+    if delay_ns > 0u64 {
+        let dummy = SpikeProbe {}
+        let dummy_a: u64 = spike_probe_addr(dummy)
+        park_u32_timeout_raw(dummy_a, 0u32, delay_ns)
+    }
+    std.rt.atomic_store_at<u32>(word_a, 1u32, std.sync.Ordering.Release)
+    if wake_all != 0u64 {
+        std.rt.wake_all_u32(word_a)
+    } else {
+        std.rt.wake_one_u32(word_a)
+    }
+    if done_a != 0u64 {
+        std.rt.atomic_store_at<u32>(done_a, 1u32, std.sync.Ordering.Release)
+    }
+    0u64
+}
+
+/// System-thread coordinator for the paused-waker / recycled-carrier test:
+/// waits for `u_reached` (waker paused after unlink), verifies root has not exited even past its
+/// short timer, releases `u_go`, waits for `p_reached` (waker paused after push), then waits for
+/// carrier 1 to destroy & recycle `sched1`, acquires `sched2 == sched1` on this thread, parks a
+/// task on `w2`, releases `p_go` (firing the stale `green_notify_carrier` onto `sched2`), and
+/// finishes cleanly.
+/// Layout: +0 wake_hook, +8 root_exited_a, +16 sched1_a, +24 w2_a, +32 ok_a, +40 ready_for_recycle_a.
+@c_fn("green_test_reuse_waker_entry")
+priv fn green_test_reuse_waker_entry(ctx: u64) -> u64 {
+    if ctx == 0u64 || !std.os.linux() { return 0u64 }
+    let wh: u64 = rt_load_u64(ctx, 0u64)
+    let root_exited_a: u64 = rt_load_u64(ctx, 8u64)
+    let sched1: u64 = rt_load_u64(ctx, 16u64)
+    let w2_a: u64 = rt_load_u64(ctx, 24u64)
+    let ok_a: u64 = rt_load_u64(ctx, 32u64)
+    let recycled_a: u64 = rt_load_u64(ctx, 40u64)
+
+    // 1. Wait until remote waker unlinked root and paused before inbox push.
+    while std.rt.atomic_load_at<u32>(wh + 0u64, std.sync.Ordering.Acquire) == 0u32 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    // Wait 10 ms (past root's 2 ms timer): root MUST NOT have exited while push is pending!
+    let nap = SpikeProbe {}
+    park_u32_timeout_raw(spike_probe_addr(nap), 0u32, 10_000_000u64)
+    if std.rt.atomic_load_at<u32>(root_exited_a, std.sync.Ordering.Acquire) != 0u32 {
+        std.rt.atomic_store_at<u64>(ok_a, 101u64, std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u32>(wh + 4u64, 1u32, std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u32>(wh + 12u64, 1u32, std.sync.Ordering.Release)
+        return 0u64
+    }
+    // Release waker to push root onto inbox, then wait for waker to pause before notify_carrier.
+    std.rt.atomic_store_at<u32>(wh + 4u64, 1u32, std.sync.Ordering.Release)
+    while std.rt.atomic_load_at<u32>(wh + 8u64, std.sync.Ordering.Acquire) == 0u32 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    // Wait until Carrier 1 consumed root from inbox, exited, and destroyed/recycled sched1.
+    while std.rt.atomic_load_at<u32>(recycled_a, std.sync.Ordering.Acquire) == 0u32 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    // Disarm wake hook before Carrier 2 runs, then pop the exact recycled GreenSched record.
+    let page: u64 = pool_page()
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, 0u64, std.sync.Ordering.SeqCst)
+    let sched2: u64 = green_sched_new()
+    if sched2 != sched1 {
+        std.rt.atomic_store_at<u64>(ok_a, 102u64, std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u32>(wh + 12u64, 1u32, std.sync.Ordering.Release)
+        if sched2 != 0u64 { green_sched_destroy(sched2) }
+        return 0u64
+    }
+    // Spawn a task on recycled sched2 that parks briefly on w2 with a 15ms timeout, while we
+    // release the stale remote waker to fire green_notify_carrier(sched1 == sched2)!
+    let ran = SpikeProbe {}
+    let ran_a: u64 = spike_probe_addr(ran)
+    let spawned: bool = green_sched_spawn(sched2, || -> () {
+        // Release stale waker's notify_carrier right as we park on w2.
+        std.rt.atomic_store_at<u32>(wh + 12u64, 1u32, std.sync.Ordering.Release)
+        park_point(w2_a, 0u32, .Some(15_000_000u64))
+        rt_store_u64(ran_a, 0u64, 1u64)
+    })
+    let (run_ok, _) = green_sched_run_all(sched2)
+    green_sched_destroy(sched2)
+    let code: u64 = if spawned && run_ok && rt_load_u64(ran_a, 0u64) == 1u64 { 1u64 } else { 103u64 }
+    std.rt.atomic_store_at<u64>(ok_a, code, std.sync.Ordering.Release)
+    0u64
 }
 
 /// Shared control block for deterministic system-thread wake placement tests (before link,
@@ -334,6 +453,9 @@ priv fn green_host_allows_green() -> bool {
     if tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64 || det_sched_slot() != 0u64 { return false }
     let _ = rt_sanitize_flags()
     if !green_lockdep_off() { return false }
+    if provide { RtSys } { RtSys.dlsym(LINUX_RTLD_DEFAULT, "__blood_export_unwind") } != 0u64 {
+        return false
+    }
     let g: u64 = provide { RtSys } { RtSys.dlsym(LINUX_RTLD_DEFAULT, "getcontext") }
     let s: u64 = provide { RtSys } { RtSys.dlsym(LINUX_RTLD_DEFAULT, "setcontext") }
     let mask: i64 = provide { GreenSys } { GreenSys.syscall2(324i64, 0i64, 0i64) }
@@ -1631,6 +1753,506 @@ test "green publish: failed membarrier disables green cleanly and keeps wake wra
         let word_a: u64 = spike_probe_addr(word)
         std.rt.wake_one_u32(word_a)
         std.rt.wake_all_u32(word_a)
+    })
+    assert st == 0i32
+}
+
+test "green timers: timeout racing wake and early wake followed by immediate second wait" {
+    if !green_tests_ready("timers_race_and_early") { return }
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+
+    // 1. 20 tasks waiting with short timeouts (100 us..2 ms) racing remote wakes.
+    let waker_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.delayed_wake_entry()) }
+    let words: u64 = rt_alloc(20u64 * 8u64)
+    assert words != 0u64
+    defer rt_free(words)
+    for i in 0..20u64 { std.rt.atomic_store_at<u32>(words + i * 8u64, 0u32, std.sync.Ordering.Relaxed) }
+    let done = SpikeProbe {}
+    let done_a: u64 = spike_probe_addr(done)
+    for i in 0..20u64 {
+        let wa: u64 = words + i * 8u64
+        let to_ns: u64 = (i + 1u64) * 100_000u64
+        assert green_sched_spawn(sched, || -> () {
+            park_point(wa, 0u32, .Some(to_ns))
+            rt_store_u64(done_a, 0u64, rt_load_u64(done_a, 0u64) + 1u64)
+        })
+    }
+    // Wake the odd-indexed words from a system thread after 200 us while even words time out.
+    let wctx: u64 = rt_alloc(40u64)
+    assert wctx != 0u64
+    defer rt_free(wctx)
+    rt_store_u64(wctx, 0u64, words + 8u64)
+    rt_store_u64(wctx, 8u64, 200_000u64)
+    rt_store_u64(wctx, 16u64, 0u64)
+    rt_store_u64(wctx, 24u64, 0u64)
+    rt_store_u64(wctx, 32u64, 0u64)
+    let tid: u64 = 0u64
+    assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(waker_fp), thread_ptr(wctx)) } == 0i32
+    let (ok1, _) = green_sched_run_all(sched)
+    assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+    assert ok1 && rt_load_u64(done_a, 0u64) == 20u64
+
+    // 2. Early wake followed by an immediate second untimed wait: the first 15ms timer must be
+    //    removed before resume so it cannot spuriously wake the second wait before w2 changes at 35ms.
+    let w1 = SpikeProbe {}
+    let w2 = SpikeProbe {}
+    let w1_a: u64 = spike_probe_addr(w1)
+    let w2_a: u64 = spike_probe_addr(w2)
+    let early_ok = SpikeProbe {}
+    let early_ok_a: u64 = spike_probe_addr(early_ok)
+    assert green_sched_spawn(sched, || -> () {
+        park_point(w1_a, 0u32, .Some(15_000_000u64))
+        assert std.rt.atomic_load_at<u32>(w1_a, std.sync.Ordering.Acquire) == 1u32
+        // Immediately enter a second untimed wait; must wait until w2 becomes 1 at 35ms.
+        park_point(w2_a, 0u32, .None)
+        assert std.rt.atomic_load_at<u32>(w2_a, std.sync.Ordering.Acquire) == 1u32
+        rt_store_u64(early_ok_a, 0u64, 1u64)
+    })
+    assert green_sched_spawn(sched, || -> () {
+        // Wake w1 early on the same carrier, then sleep 35ms (well past w1's 15ms deadline) before w2.
+        std.rt.atomic_store_at<u32>(w1_a, 1u32, std.sync.Ordering.Release)
+        std.rt.wake_one_u32(w1_a)
+        let dummy = SpikeProbe {}
+        park_point(spike_probe_addr(dummy), 0u32, .Some(35_000_000u64))
+        assert rt_load_u64(early_ok_a, 0u64) == 0u64
+        std.rt.atomic_store_at<u32>(w2_a, 1u32, std.sync.Ordering.Release)
+        std.rt.wake_one_u32(w2_a)
+    })
+    let (ok2, _) = green_sched_run_all(sched)
+    assert ok2 && rt_load_u64(early_ok_a, 0u64) == 1u64
+}
+
+test "green idle: notification arriving right after sleep-seq snapshot wakes carrier without blocking" {
+    if !green_tests_ready("idle_snapshot_window") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        let hook: u64 = rt_alloc(16u64)
+        let wctx: u64 = rt_alloc(40u64)
+        let word = SpikeProbe {}
+        let word_a: u64 = spike_probe_addr(word)
+        std.rt.atomic_store_at<u32>(hook + 0u64, 0u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(hook + 4u64, 0u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_IDLE_HOOK_OFF, hook, std.sync.Ordering.SeqCst)
+
+        // Remote waker waits until carrier has snapshotted seq and paused right before park_u32_raw,
+        // wakes the parked task (bumping GSCHED_SLEEP_SEQ), then releases hook+4 so carrier calls
+        // park_u32_raw(old_seq) and must return immediately!
+        let waker_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.delayed_wake_entry()) }
+        rt_store_u64(wctx, 0u64, word_a)
+        rt_store_u64(wctx, 8u64, 0u64)
+        rt_store_u64(wctx, 16u64, hook + 0u64)
+        rt_store_u64(wctx, 24u64, 0u64)
+        rt_store_u64(wctx, 32u64, hook + 4u64)
+        let tid: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(waker_fp), thread_ptr(wctx)) } == 0i32
+
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        let done = SpikeProbe {}
+        let done_a: u64 = spike_probe_addr(done)
+        assert green_sched_spawn(sched, || -> () {
+            park_point(word_a, 0u32, .None)
+            assert std.rt.atomic_load_at<u32>(word_a, std.sync.Ordering.Acquire) == 1u32
+            rt_store_u64(done_a, 0u64, 1u64)
+        })
+        let (ok, _) = green_sched_run_all(sched)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_IDLE_HOOK_OFF, 0u64, std.sync.Ordering.SeqCst)
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+        green_sched_destroy(sched)
+        rt_free(wctx)
+        rt_free(hook)
+        assert ok && rt_load_u64(done_a, 0u64) == 1u64
+    })
+    assert st == 0i32
+}
+
+test "green lifetime: remote waker paused after unlink and after push while root exits and carrier recycles record" {
+    if !green_tests_ready("paused_waker_recycle") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        let wh: u64 = rt_alloc(32u64)
+        for off in [0u64, 4u64, 8u64, 12u64] {
+            std.rt.atomic_store_at<u32>(wh + off, 0u32, std.sync.Ordering.Relaxed)
+        }
+        let sched1: u64 = green_sched_new()
+        assert sched1 != 0u64
+        let w1 = SpikeProbe {}
+        let w2 = SpikeProbe {}
+        let root_exited = SpikeProbe {}
+        let recycled = SpikeProbe {}
+        let coord_ok = SpikeProbe {}
+        let w1_a: u64 = spike_probe_addr(w1)
+        let w2_a: u64 = spike_probe_addr(w2)
+        let root_exited_a: u64 = spike_probe_addr(root_exited)
+        let recycled_a: u64 = spike_probe_addr(recycled)
+        let coord_ok_a: u64 = spike_probe_addr(coord_ok)
+
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, wh, std.sync.Ordering.SeqCst)
+
+        let root_linked = SpikeProbe {}
+        let root_linked_a: u64 = spike_probe_addr(root_linked)
+        // Start remote waker thread (waits until root is linked, then stores w1 = 1 and wakes w1).
+        let wctx: u64 = rt_alloc(40u64)
+        rt_store_u64(wctx, 0u64, w1_a)
+        rt_store_u64(wctx, 8u64, 0u64)
+        rt_store_u64(wctx, 16u64, root_linked_a)
+        rt_store_u64(wctx, 24u64, 0u64)
+        rt_store_u64(wctx, 32u64, 0u64)
+        let waker_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.delayed_wake_entry()) }
+        let tid_waker: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut tid_waker, std.Option.None, thread_ptr(waker_fp), thread_ptr(wctx)) } == 0i32
+
+        // Start coordinator/Carrier-2 thread.
+        let rctx: u64 = rt_alloc(48u64)
+        rt_store_u64(rctx, 0u64, wh)
+        rt_store_u64(rctx, 8u64, root_exited_a)
+        rt_store_u64(rctx, 16u64, sched1)
+        rt_store_u64(rctx, 24u64, w2_a)
+        rt_store_u64(rctx, 32u64, coord_ok_a)
+        rt_store_u64(rctx, 40u64, recycled_a)
+        let coord_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.reuse_waker_entry()) }
+        let tid_coord: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut tid_coord, std.Option.None, thread_ptr(coord_fp), thread_ptr(rctx)) } == 0i32
+
+        // Carrier 1: spawn a sibling that keeps yielding while root waits so Carrier 1 polls the
+        // inbox without blocking on `green_notify_carrier` (simulating an active carrier that
+        // consumes root's inbox entry and recycles `sched1` before the remote waker notifies).
+        assert green_sched_spawn(sched1, || -> () {
+            while std.rt.atomic_load_at<u32>(root_exited_a, std.sync.Ordering.Acquire) == 0u32 {
+                assert green_yield() == 1u64
+            }
+        })
+        // Root enters carrier, links on w1 with a 2ms timer, signals waker, and switches. Even
+        // after the 2ms timer fires, root MUST wait until the remote waker pushes root_task and
+        // Carrier 1 consumes it.
+        let (pf, ps, pt) = green_carrier_enter(sched1)
+        assert green_park_link_timed(w1_a, 0u32, 1u64, 2_000_000u64)
+        std.rt.atomic_store_at<u32>(root_linked_a, 1u32, std.sync.Ordering.Release)
+        green_park_switch()
+        std.rt.atomic_store_at<u32>(root_exited_a, 1u32, std.sync.Ordering.Release)
+        green_carrier_exit(sched1, pf, ps, pt)
+        let (drain_ok, _) = green_sched_run_all(sched1)
+        assert drain_ok
+        green_sched_destroy(sched1)
+        std.rt.atomic_store_at<u32>(recycled_a, 1u32, std.sync.Ordering.Release)
+
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid_coord), std.Option.None) } == 0i32
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid_waker), std.Option.None) } == 0i32
+        rt_free(rctx)
+        rt_free(wctx)
+        rt_free(wh)
+        assert std.rt.atomic_load_at<u64>(coord_ok_a, std.sync.Ordering.Acquire) == 1u64
+    })
+    assert st == 0i32
+}
+
+test "green fairness: timers and remote inbox wakes are served while two tasks only yield" {
+    if !green_tests_ready("fairness_yield_starve") { return }
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    let done = SpikeProbe {}
+    let done_a: u64 = spike_probe_addr(done)
+    let remote_w = SpikeProbe {}
+    let remote_w_a: u64 = spike_probe_addr(remote_w)
+    let timer_w = SpikeProbe {}
+    let timer_w_a: u64 = spike_probe_addr(timer_w)
+
+    // Two tasks spin-yielding continuously until both timer task and remote-inbox task complete.
+    for _ in 0..2u64 {
+        assert green_sched_spawn(sched, || -> () {
+            while rt_load_u64(done_a, 0u64) < 2u64 {
+                assert green_yield() == 1u64
+            }
+        })
+    }
+    // Timer task sleeps 5 ms.
+    assert green_sched_spawn(sched, || -> () {
+        park_point(timer_w_a, 0u32, .Some(5_000_000u64))
+        rt_store_u64(done_a, 0u64, rt_load_u64(done_a, 0u64) + 1u64)
+    })
+    // Inbox task parks on remote_w == 0, woken by a system thread after 3 ms.
+    assert green_sched_spawn(sched, || -> () {
+        park_point(remote_w_a, 0u32, .None)
+        assert std.rt.atomic_load_at<u32>(remote_w_a, std.sync.Ordering.Acquire) == 1u32
+        rt_store_u64(done_a, 0u64, rt_load_u64(done_a, 0u64) + 1u64)
+    })
+    let wctx: u64 = rt_alloc(40u64)
+    defer rt_free(wctx)
+    rt_store_u64(wctx, 0u64, remote_w_a)
+    rt_store_u64(wctx, 8u64, 3_000_000u64)
+    rt_store_u64(wctx, 16u64, 0u64)
+    rt_store_u64(wctx, 24u64, 0u64)
+    rt_store_u64(wctx, 32u64, 0u64)
+    let waker_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.delayed_wake_entry()) }
+    let tid: u64 = 0u64
+    assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(waker_fp), thread_ptr(wctx)) } == 0i32
+    let (ok, _) = green_sched_run_all(sched)
+    assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+    assert ok && rt_load_u64(done_a, 0u64) == 2u64
+}
+
+test "green pool race: first pool startup racing green publication and remote wakes loses no wake" {
+    if !green_tests_ready("pool_start_race") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let waker_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.delayed_wake_entry()) }
+        let word = SpikeProbe {}
+        let word_a: u64 = spike_probe_addr(word)
+        let wctx: u64 = rt_alloc(40u64)
+        rt_store_u64(wctx, 0u64, word_a)
+        rt_store_u64(wctx, 8u64, 2_000_000u64)
+        rt_store_u64(wctx, 16u64, 0u64)
+        rt_store_u64(wctx, 24u64, 1u64)
+        rt_store_u64(wctx, 32u64, 0u64)
+        let tid: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(waker_fp), thread_ptr(wctx)) } == 0i32
+
+        // Trigger PoolTasks alongside green scheduler setup and parked tasks.
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        let woke = SpikeProbe {}
+        let woke_a: u64 = spike_probe_addr(woke)
+        for _ in 0..8u64 {
+            assert green_sched_spawn(sched, || -> () {
+                park_point(word_a, 0u32, .None)
+                rt_store_u64(woke_a, 0u64, rt_load_u64(woke_a, 0u64) + 1u64)
+            })
+        }
+        provide { std.tasks.PoolTasks } {
+            let xs: [u64; 4] = [1u64, 2u64, 3u64, 4u64]
+            let res: Vec<u64> = std.tasks.par_map(xs, { x: u64 => x * 2u64 })
+            assert res[0u64] == 2u64 && res[3u64] == 8u64
+        }
+        let (ok, _) = green_sched_run_all(sched)
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+        green_sched_destroy(sched)
+        rt_free(wctx)
+        assert ok && rt_load_u64(woke_a, 0u64) == 8u64
+    })
+    assert st == 0i32
+}
+
+test "green owner: running, spawning, or destroying a scheduler from another thread traps cleanly" {
+    if !green_tests_ready("owner_thread_trap") { return }
+    let cross_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.cross_owner_entry()) }
+    for op in 0..3u64 {
+        let (st, msg) = green_test_child(|| -> () {
+            let sched: u64 = green_sched_new()
+            assert sched != 0u64
+            let ctx: u64 = rt_alloc(16u64)
+            rt_store_u64(ctx, 0u64, op)
+            rt_store_u64(ctx, 8u64, sched)
+            let tid: u64 = 0u64
+            assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(cross_fp), thread_ptr(ctx)) } == 0i32
+            let _ = provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) }
+        })
+        assert (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 101i32
+        assert msg.contains("blood trap: requires_violation")
+    }
+}
+
+test "green park_point: bounded Channel ping-pong and 100 parallel timed waits on one carrier" {
+    if !green_tests_ready("channel_and_parallel_timers") { return }
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+
+    // 1. Bounded Channel (cap = 1) ping-pong between two green tasks on one OS thread.
+    let ch = std.sync.Channel.new<u64>(1u64)
+    let sum = SpikeProbe {}
+    let sum_a: u64 = spike_probe_addr(sum)
+    assert green_sched_spawn(sched, || -> () {
+        for i in 1..101u64 {
+            assert ch.send(i) is .Ok
+        }
+        ch.close()
+    })
+    assert green_sched_spawn(sched, || -> () {
+        let acc: u64 = 0u64
+        while true {
+            let got: Option<u64> = try { .Some(ch.recv()?) } catch { std.sync.ChannelClosed => .None }
+            let .Some(v) = got else { break }
+            acc += v
+        }
+        rt_store_u64(sum_a, 0u64, acc)
+    })
+    let (ok1, _) = green_sched_run_all(sched)
+    assert std.sync.Channel.into_vec<u64>(move ch).len() == 0u64
+    assert ok1 && rt_load_u64(sum_a, 0u64) == 5050u64
+
+    // 2. 100 tasks sleeping 15 ms side-by-side via park_point finish concurrently (< 500 ms, not 1.5 s).
+    let t0: u64 = std.rt.monotonic_ns()
+    let slept = SpikeProbe {}
+    let slept_a: u64 = spike_probe_addr(slept)
+    let dummy = SpikeProbe {}
+    let dummy_a: u64 = spike_probe_addr(dummy)
+    for _ in 0..100u64 {
+        assert green_sched_spawn(sched, || -> () {
+            park_point(dummy_a, 0u32, .Some(15_000_000u64))
+            rt_store_u64(slept_a, 0u64, rt_load_u64(slept_a, 0u64) + 1u64)
+        })
+    }
+    let (ok2, _) = green_sched_run_all(sched)
+    let elapsed_ns: u64 = std.rt.monotonic_ns() - t0
+    assert ok2 && rt_load_u64(slept_a, 0u64) == 100u64
+    assert elapsed_ns < 500_000_000u64
+}
+
+test "green scale: 10,000 tasks asleep simultaneously wake cleanly with bounded memory per task" {
+    if !green_tests_ready("scale_10k_asleep") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        let cost: u64 = if green_guard_uses_madv(page) { GREEN_SLAB_COST_GUARD_MADV } else { GREEN_SLAB_COST_MPROTECT }
+        let lim: u64 = green_map_limit(page)
+        let used0: u64 = green_map_used()
+        let avail_slabs: u64 = if lim > used0 { (lim - used0) / cost } else { 0u64 }
+        let max_tasks: u64 = avail_slabs * GREEN_SLAB_STACKS
+        let n: u64 = if max_tasks < 10000u64 { max_tasks } else { 10000u64 }
+        assert n >= 1024u64
+
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        let word = SpikeProbe {}
+        let word_a: u64 = spike_probe_addr(word)
+        let asleep = SpikeProbe {}
+        let asleep_a: u64 = spike_probe_addr(asleep)
+        let woken = SpikeProbe {}
+        let woken_a: u64 = spike_probe_addr(woken)
+        let rss_before: u64 = green_rss_pages()
+        let rss_peak = SpikeProbe {}
+        let rss_peak_a: u64 = spike_probe_addr(rss_peak)
+
+        for _ in 0..n {
+            assert green_sched_spawn(sched, || -> () {
+                rt_store_u64(asleep_a, 0u64, rt_load_u64(asleep_a, 0u64) + 1u64)
+                park_point(word_a, 0u32, .None)
+                rt_store_u64(woken_a, 0u64, rt_load_u64(woken_a, 0u64) + 1u64)
+            })
+        }
+        // Sentinel task yields until all `n` tasks are asleep, samples RSS, then wakes all `n`.
+        assert green_sched_spawn(sched, || -> () {
+            while rt_load_u64(asleep_a, 0u64) < n {
+                assert green_yield() == 1u64
+            }
+            rt_store_u64(rss_peak_a, 0u64, green_rss_pages())
+            std.rt.atomic_store_at<u32>(word_a, 1u32, std.sync.Ordering.Release)
+            std.rt.wake_all_u32(word_a)
+        })
+        let (ok, _) = green_sched_run_all(sched)
+        green_sched_destroy(sched)
+        assert ok && rt_load_u64(woken_a, 0u64) == n
+        assert green_map_used() == used0
+        // Resident growth while all `n` tasks are parked stays well under 64 KiB (16 4KiB pages) per task.
+        let peak: u64 = rt_load_u64(rss_peak_a, 0u64)
+        let delta_pages: u64 = if peak > rss_before { peak - rss_before } else { 0u64 }
+        assert delta_pages < n * 16u64
+    })
+    assert st == 0i32
+}
+
+test "green destroy: failed run unlinks parked tasks, allows second scheduler on same word, and waits for in-flight waker" {
+    if !green_tests_ready("destroy_failed_run_parked") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        assert page != 0u64
+
+        // 1. Task A parks on word1; Task B fails to start via GREEN_FAULT_GETCTX_OFF; destroy must
+        //    unlink Task A from word1's bucket so the bucket is empty and wakes are safe.
+        let word1 = SpikeProbe {}
+        let word1_a: u64 = spike_probe_addr(word1)
+        let sched1: u64 = green_sched_new()
+        assert sched1 != 0u64
+        assert green_sched_spawn(sched1, || -> () {
+            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_GETCTX_OFF, 1u64, std.sync.Ordering.SeqCst)
+            green_park(word1_a, 0u32)
+        })
+        assert green_sched_spawn(sched1, || -> () {})
+        let (ok1, _) = green_sched_run_all(sched1)
+        assert !ok1
+        green_sched_destroy(sched1)
+        let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire)
+        assert table != 0u64
+        assert rt_load_u64(green_bucket_for(table, word1_a), GBKT_HEAD) == 0u64
+        std.rt.wake_all_u32(word1_a)
+
+        // 2. Second-scheduler variant on the exact same wait word (crashed with SIGSEGV in --release
+        //    when destroy left the freed Task A linked in word1's bucket).
+        let sched2: u64 = green_sched_new()
+        assert sched2 != 0u64
+        let done2 = SpikeProbe {}
+        let done2_a: u64 = spike_probe_addr(done2)
+        assert green_sched_spawn(sched2, || -> () {
+            park_point(word1_a, 0u32, .None)
+            assert std.rt.atomic_load_at<u32>(word1_a, std.sync.Ordering.Acquire) == 1u32
+            rt_store_u64(done2_a, 0u64, 1u64)
+        })
+        assert green_sched_spawn(sched2, || -> () {
+            std.rt.atomic_store_at<u32>(word1_a, 1u32, std.sync.Ordering.Release)
+            std.rt.wake_all_u32(word1_a)
+        })
+        let (ok2, _) = green_sched_run_all(sched2)
+        green_sched_destroy(sched2)
+        assert ok2 && rt_load_u64(done2_a, 0u64) == 1u64
+
+        // 3. Remote waker unlinks a parked task and pauses before `green_inbox_push` while
+        //    `green_sched_destroy` runs after a failed run: destroy must wait for the push to land
+        //    before disposing the task and recycling the scheduler record.
+        let word3 = SpikeProbe {}
+        let word3_a: u64 = spike_probe_addr(word3)
+        let dummy = SpikeProbe {}
+        let dummy_a: u64 = spike_probe_addr(dummy)
+        let sched3: u64 = green_sched_new()
+        assert sched3 != 0u64
+        assert green_sched_spawn(sched3, || -> () {
+            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_GETCTX_OFF, 1u64, std.sync.Ordering.SeqCst)
+            green_park(word3_a, 0u32)
+        })
+        assert green_sched_spawn(sched3, || -> () {})
+        let (ok3, _) = green_sched_run_all(sched3)
+        assert !ok3
+
+        let wh: u64 = rt_alloc(32u64)
+        std.rt.atomic_store_at<u32>(wh + 0u64, 0u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(wh + 4u64, 0u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(wh + 8u64, 0u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(wh + 12u64, 1u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, wh, std.sync.Ordering.SeqCst)
+
+        let waker_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.delayed_wake_entry()) }
+        let wctx1: u64 = rt_alloc(40u64)
+        rt_store_u64(wctx1, 0u64, word3_a)
+        rt_store_u64(wctx1, 8u64, 0u64)
+        rt_store_u64(wctx1, 16u64, 0u64)
+        rt_store_u64(wctx1, 24u64, 0u64)
+        rt_store_u64(wctx1, 32u64, 0u64)
+        let tid1: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut tid1, std.Option.None, thread_ptr(waker_fp), thread_ptr(wctx1)) } == 0i32
+        // Wait until Thread 1 has unlinked the parked task and paused before inbox push.
+        while std.rt.atomic_load_at<u32>(wh + 0u64, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        // Start Thread 2 to release Thread 1 after 5 ms while we are inside `green_sched_destroy`.
+        let wctx2: u64 = rt_alloc(40u64)
+        rt_store_u64(wctx2, 0u64, dummy_a)
+        rt_store_u64(wctx2, 8u64, 5_000_000u64)
+        rt_store_u64(wctx2, 16u64, 0u64)
+        rt_store_u64(wctx2, 24u64, 0u64)
+        rt_store_u64(wctx2, 32u64, wh + 4u64)
+        let tid2: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut tid2, std.Option.None, thread_ptr(waker_fp), thread_ptr(wctx2)) } == 0i32
+
+        green_sched_destroy(sched3)
+        // Destroy must not return before Thread 1 finished `green_inbox_push` (`wh + 8 == 1`).
+        assert std.rt.atomic_load_at<u32>(wh + 8u64, std.sync.Ordering.Acquire) == 1u32
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, 0u64, std.sync.Ordering.SeqCst)
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid2), std.Option.None) } == 0i32
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid1), std.Option.None) } == 0i32
+        assert rt_load_u64(green_bucket_for(table, word3_a), GBKT_HEAD) == 0u64
+        rt_free(wctx2)
+        rt_free(wctx1)
+        rt_free(wh)
     })
     assert st == 0i32
 }
