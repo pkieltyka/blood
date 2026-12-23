@@ -1353,3 +1353,163 @@ test "net green: fresh process with no pool page, close-while-borrowed refused b
         assert bad_diag.contains("[access]") && bad_diag.contains("fd")
     }
 }
+
+priv fn ng_stream_under_mutex(
+    mu: std.sync.Mutex<u64>,
+    fd: std.os.Fd,
+    n_calls: u64,
+    locked_flag: std.sync.Atomic<u64>,
+) -> u64 needs { std.sys.Net } {
+    mu.with(|mut v| {
+        locked_flag.store(1u64, std.sync.Ordering.Release);
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64);
+        let got: u64 = 0u64;
+        for _ in 0u64..n_calls {
+            rx.clear();
+            let n: u64 = try { std.sys.Net.recv_upto(fd, mut rx, 1u64)? } catch { std.sys.IoError { .. } => 0u64 };
+            got = got + n;
+        }
+        v = v + got;
+        got
+    })
+}
+
+priv fn ng_mutex_waiter(mu: std.sync.Mutex<u64>) -> u64 {
+    mu.with(|mut v| {
+        v = v + 1u64;
+        v
+    })
+}
+
+test "net green: 64-call green_io_tick yields ready streams, wakes quiet descriptors within 128 calls, works under mutex and cancel" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live } {
+        let n_calls: u64 = 300u64;
+        let fill: Vec<u8> = Vec.filled<u8>(n_calls, 0x42u8);
+
+        // Part 1: one streaming task makes 300 ready 1-byte recv_upto calls on a pre-filled
+        // socket; a ready sibling runs >= 4 times before it ends.
+        let (stream_s, stream_c) = ng_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move stream_s)
+        defer std.sys.Net.close_quiet(move stream_c)
+        std.sys.Net.send(stream_c, fill.view_of())?;
+
+        let call_count = std.sync.Atomic.new<u64>(0u64);
+        let stream_done = std.sync.Atomic.new<u64>(0u64);
+        let sib_runs = std.sync.Atomic.new<u64>(0u64);
+
+        scope {
+            let streamer = fork {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64);
+                let got: u64 = 0u64;
+                for i in 0u64..n_calls {
+                    call_count.store(i + 1u64, std.sync.Ordering.Release);
+                    rx.clear();
+                    let n: u64 = try { std.sys.Net.recv_upto(stream_s, mut rx, 1u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                    got = got + n;
+                }
+                stream_done.store(1u64, std.sync.Ordering.Release);
+                got == n_calls
+            };
+            let sibling = fork {
+                while stream_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    if call_count.load(std.sync.Ordering.Acquire) > 0u64 {
+                        let _ = sib_runs.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    }
+                    let _ = std.rt.green_yield();
+                }
+                true
+            };
+            assert streamer.join_ok()
+            assert sibling.join_ok()
+        };
+        assert sib_runs.load(std.sync.Ordering.Acquire) >= 4u64
+
+        // Part 2: ONLY `streamer` is runnable beside a parked `quiet` descriptor waiter (no other
+        // yielding sibling, so without `GSCHED_POLL_DUE` `since_poll` stays < 64 for all 300 calls).
+        // `quiet` must run within 128 calls (+1 in progress) after its byte arrives.
+        std.sys.Net.send(stream_c, fill.view_of())?;
+        let (quiet_s, quiet_c) = ng_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move quiet_s)
+        defer std.sys.Net.close_quiet(move quiet_c)
+        call_count.store(0u64, std.sync.Ordering.Release);
+        let quiet_saw_at = std.sync.Atomic.new<u64>(9999u64);
+        let quiet_parked = std.sync.Atomic.new<u64>(0u64);
+
+        scope {
+            let quiet = fork {
+                quiet_parked.store(1u64, std.sync.Ordering.Release);
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64);
+                let n: u64 = try { std.sys.Net.recv_upto(quiet_s, mut rx, 1u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                if n == 1u64 {
+                    quiet_saw_at.store(call_count.load(std.sync.Ordering.Acquire), std.sync.Ordering.Release);
+                }
+                n == 1u64
+            };
+            let streamer = fork {
+                while quiet_parked.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = std.rt.green_yield();
+                }
+                let _ = std.rt.green_yield();
+                let _ = try std.sys.Net.send(quiet_c, b"Q");
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64);
+                let got: u64 = 0u64;
+                for i in 0u64..n_calls {
+                    call_count.store(i + 1u64, std.sync.Ordering.Release);
+                    rx.clear();
+                    let n: u64 = try { std.sys.Net.recv_upto(stream_s, mut rx, 1u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                    got = got + n;
+                }
+                got == n_calls
+            };
+            assert quiet.join_ok()
+            assert streamer.join_ok()
+        };
+        let saw_at: u64 = quiet_saw_at.load(std.sync.Ordering.Acquire);
+        assert saw_at <= 129u64
+
+        // Part 3: streaming 300 ready recv calls while holding a std Mutex that a sibling wants.
+        std.sys.Net.send(stream_c, fill.view_of())?;
+        let mu: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64);
+        let locked_flag = std.sync.Atomic.new<u64>(0u64);
+        let (mu_got, mu_after): (u64, u64) = scope {
+            let holder = fork { ng_stream_under_mutex(mu, stream_s, n_calls, locked_flag) };
+            let contender = fork {
+                while locked_flag.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = std.rt.green_yield();
+                }
+                ng_mutex_waiter(mu)
+            };
+            let g = holder.join_ok();
+            let a = contender.join_ok();
+            (g, a)
+        };
+        let _ = std.sync.Mutex.into_inner<u64>(move mu);
+        assert mu_got == n_calls && mu_after == n_calls + 1u64
+
+        // Part 4: streaming 300 ready recv calls inside a cancelled scope succeeds without error.
+        std.sys.Net.send(stream_c, fill.view_of())?;
+        let cancel_got: u64 = scope {
+            std.tasks.scope_token().cancel();
+            let t = fork {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64);
+                let got: u64 = 0u64;
+                for _ in 0u64..n_calls {
+                    rx.clear();
+                    let n: u64 = try { std.sys.Net.recv_upto(stream_s, mut rx, 1u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                    got = got + n;
+                }
+                got
+            };
+            t.join_ok()
+        };
+        assert cancel_got == n_calls
+
+        let _ = std.sync.Atomic.into_inner(move call_count);
+        let _ = std.sync.Atomic.into_inner(move stream_done);
+        let _ = std.sync.Atomic.into_inner(move sib_runs);
+        let _ = std.sync.Atomic.into_inner(move quiet_saw_at);
+        let _ = std.sync.Atomic.into_inner(move quiet_parked);
+        let _ = std.sync.Atomic.into_inner(move locked_flag);
+    }
+}

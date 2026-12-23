@@ -737,6 +737,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if std.os.linux() { std.rt.green_io_tick() }
         let raw = listener.borrow().raw_fd();
         if net_green_on_linux() {
             let (bstate, _) = net_fd_block_state(raw);
@@ -770,6 +771,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if std.os.linux() { std.rt.green_io_tick() }
         let raw = listener.borrow().raw_fd();
         if net_green_on_linux() {
             let (bstate, _) = net_fd_block_state(raw);
@@ -860,6 +862,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                     let total = bytes.len;
                     let at: u64 = 0u64;
                     while at < total {
+                        if std.os.linux() { std.rt.green_io_tick() }
                         let first: Result<u64, std.os.Errno> = try {
                             Result.Ok(send_with_flags(fd, bytes[at..std.os.io_end(at, total)], std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?)
                         } catch {
@@ -882,6 +885,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                             let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_WRITE, true, dl)?;
                                             dl = next_dl;
                                             if gr < 0i32 { break }
+                                            std.rt.green_io_tick();
                                             let r: Result<u64, std.os.Errno> = try { Result.Ok(send_with_flags(fd, bytes[at..std.os.io_end(at, total)], std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
                                             match r {
                                                 .Ok(n) => {
@@ -961,6 +965,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         } else if (std.os.target() is .Linux | .MacOs) && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
+                    if std.os.linux() { std.rt.green_io_tick() }
                     let slice = tx.view_of()[from..end];
                     let first: Result<u64, std.os.Errno> = try {
                         Result.Ok(send_with_flags(fd, slice, std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?)
@@ -1046,6 +1051,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             if net_may_nonblock_try() {
                 try {
                     provide { std.os.Libc } {
+                        if std.os.linux() { std.rt.green_io_tick() }
                         let first: Result<u64, std.os.Errno> = try {
                             Result.Ok(send_vectored2_flags(fd.borrow(), a, b, NET_MSG_DONTWAIT)?)
                         } catch {
@@ -1136,6 +1142,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
+                    if std.os.linux() { std.rt.green_io_tick() }
                     let first: Result<u64, std.os.Errno> = try {
                         Result.Ok(net_recv_upto_flags(fd, mut into, max_bytes, NET_MSG_DONTWAIT)?)
                     } catch {
@@ -1247,6 +1254,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         if (std.os.target() is .Linux | .MacOs) && bytes.len <= std.os.IO_MAX && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
+                    if std.os.linux() { std.rt.green_io_tick() }
                     let first: Result<u64, std.os.Errno> = try {
                         Result.Ok(send_to_flags(fd, addr, bytes, NET_MSG_DONTWAIT)?)
                     } catch {
@@ -1324,6 +1332,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
+                    if std.os.linux() { std.rt.green_io_tick() }
                     let first: Result<std.sys.DatagramInfo, std.os.Errno> = try {
                         Result.Ok(recv_from_into_flags(fd, mut into, max, NET_MSG_DONTWAIT)?)
                     } catch {

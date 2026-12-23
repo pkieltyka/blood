@@ -428,9 +428,18 @@ priv const GSCHED_PWAIT2_MODE: u64 = GSCHED_INBOX_HEAD + 144u64;
 /// Process epoch under which `GSCHED_EPOLL_FD`/`GSCHED_EVENT_FD` were created (`0` = none).
 /// Valid only while equal to `table + GTBL_PROCESS_EPOCH_OFF`; stale in a forked child until repaired.
 priv const GSCHED_POLLER_EPOCH: u64 = GSCHED_INBOX_HEAD + 152u64;
+/// Consecutive ready socket/poll calls made since the carrier last switched tasks (reset on resume
+/// and root return; yields with `GSCHED_POLL_DUE = 1` every `GREEN_IO_TICK_LIMIT` calls).
+priv const GSCHED_IO_TICKS: u64 = GSCHED_INBOX_HEAD + 160u64;
+/// Set by `green_io_tick_hook` when a task yields at `GREEN_IO_TICK_LIMIT` so `green_sched_loop`
+/// polls epoll, inbox, and timers at the top of the next iteration even if `since_poll < 64`.
+priv const GSCHED_POLL_DUE: u64 = GSCHED_INBOX_HEAD + 168u64;
 /// Embedded `GreenTask` record for the carrier's root waiter (16-byte aligned).
-priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 160u64;
+priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 176u64;
 priv const GSCHED_BYTES: u64 = GSCHED_ROOT_TASK + GTASK_BYTES;
+
+/// Consecutive ready socket/poll calls a task (or carrier root) may make before yielding with a poll.
+priv const GREEN_IO_TICK_LIMIT: u64 = 64u64;
 
 /// Byte `i` of `"x86_Thread_features:"` (length 20), used by [[green_shstk_scan_step]].
 priv fn green_shstk_prefix_byte(i: u64) -> u8 {
@@ -2331,7 +2340,8 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
     let steps: u64 = 0u64;
     let since_poll: u64 = rt_load_u64(sched, GSCHED_SINCE_POLL);
     while true {
-        if since_poll >= 64u64 {
+        if since_poll >= 64u64 || rt_load_u64(sched, GSCHED_POLL_DUE) != 0u64 {
+            rt_store_u64(sched, GSCHED_POLL_DUE, 0u64);
             let _ = green_poller_poll_now(sched);
             let _ = green_inbox_drain(sched);
             let _ = green_timers_fire_due(sched);
@@ -2359,6 +2369,7 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
         }
         // Always remove any armed timer before resuming `task` (or returning to root).
         green_timer_remove(sched, task);
+        rt_store_u64(sched, GSCHED_IO_TICKS, 0u64);
         if wait_target != 0u64 && task == wait_target {
             since_poll = since_poll + 1u64;
             break
@@ -2907,19 +2918,42 @@ priv fn green_io_close_end_hook(fd: i32) {
     green_spin_unlock(entry + GFD_LOCK)
 }
 
+/// Yields the active green task (or carrier root) back to its scheduler loop.
+priv fn green_yield_current() {
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let task: u64 = green_current_waiter(sched);
+    if task != 0u64 && rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
+        green_ready_push(sched, task);
+        green_root_wait_until_consumed(sched, task)
+    } else {
+        green_task_switch_to_sched(true)
+    }
+}
+
+/// Dispatches `GREEN_OP_IO_TICK`: increments `GSCHED_IO_TICKS` on the active carrier and yields
+/// with `GSCHED_POLL_DUE = 1` every `GREEN_IO_TICK_LIMIT` (64) consecutive calls without a switch.
+@overflow(trap)
+priv fn green_io_tick_hook() {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return () }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return () }
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    if sched == 0u64 { return () }
+    let ticks: u64 = rt_load_u64(sched, GSCHED_IO_TICKS) + 1u64;
+    if ticks < GREEN_IO_TICK_LIMIT {
+        rt_store_u64(sched, GSCHED_IO_TICKS, ticks);
+        return ()
+    }
+    rt_store_u64(sched, GSCHED_IO_TICKS, 0u64);
+    rt_store_u64(sched, GSCHED_POLL_DUE, 1u64);
+    green_yield_current()
+}
+
 /// Shared hook job invoked through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, arg)`.
 priv fn green_hook_run() {
     let op: u64 = tls_get(TLS_GREEN_ARG0);
     let arg: u64 = tls_get(TLS_GREEN_ARG1);
     let res: u64 = if op == GREEN_OP_YIELD {
-        let sched: u64 = tls_get(TLS_GREEN_SCHED);
-        let task: u64 = green_current_waiter(sched);
-        if task != 0u64 && rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
-            green_ready_push(sched, task);
-            green_root_wait_until_consumed(sched, task)
-        } else {
-            green_task_switch_to_sched(true)
-        }
+        green_yield_current();
         1u64
     } else if op == GREEN_OP_PARK_SWITCH {
         green_park_switch_current();
@@ -2942,6 +2976,9 @@ priv fn green_hook_run() {
         green_io_close_begin_hook(arg.to_i32())
     } else if op == GREEN_OP_IO_CLOSE_END {
         green_io_close_end_hook(arg.to_i32());
+        1u64
+    } else if op == GREEN_OP_IO_TICK {
+        green_io_tick_hook();
         1u64
     } else {
         0u64
@@ -3122,6 +3159,8 @@ pub fn green_sched_new() -> u64 {
     rt_store_u64(sched, GSCHED_CLOCK_RAW, raw0);
     rt_store_u64(sched, GSCHED_PROF_INFLIGHT, 0u64);
     rt_store_u64(sched, GSCHED_IO_WAITERS, 0u64);
+    rt_store_u64(sched, GSCHED_IO_TICKS, 0u64);
+    rt_store_u64(sched, GSCHED_POLL_DUE, 0u64);
     green_state_init_fresh(sched + GSCHED_ROOT_STATE);
     green_state_init_fresh(sched + GSCHED_SCHED_STATE);
     // Initialize embedded root waiter record.
