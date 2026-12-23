@@ -75,6 +75,35 @@ test "on green: 20,220 forks nested three deep reach every leaf once" {
     assert cell_load(hits, std.sync.Ordering.Acquire) == 20000u64
 }
 
+/// Counts itself in `live`, records the most seen in `peak` and stays for 3 ms.
+priv fn stay_counted(live: u64, peak: u64) needs { Tasks } {
+    let now = std.rt.atomic_fetch_add_at<u64>(live, 1u64, std.sync.Ordering.AcqRel) + 1u64
+    if now > std.rt.atomic_load_at<u64>(peak, std.sync.Ordering.Acquire) { std.rt.atomic_store_at<u64>(peak, now, std.sync.Ordering.Release) }
+    let _ = helper_sleep_ok(std.time.millis(3))
+    let _ = std.rt.atomic_fetch_sub_at<u64>(live, 1u64, std.sync.Ordering.AcqRel)
+}
+
+test "on green: scope(max_concurrency = 2) runs exactly two sleeping children at once" {
+    if !green_tasks_supported() { return }
+    let live = ScopeCell { cell: 0u64 }
+    let peak = ScopeCell { cell: 0u64 }
+    let live_at = cell_addr(live)
+    let peak_at = cell_addr(peak)
+    provide { GreenTasks } {
+        scope(max_concurrency = 2) {
+            let a = fork { stay_counted(live_at, peak_at) }
+            let b = fork { stay_counted(live_at, peak_at) }
+            let c = fork { stay_counted(live_at, peak_at) }
+            let d = fork { stay_counted(live_at, peak_at) }
+            Task.join_ok(move a)
+            Task.join_ok(move b)
+            Task.join_ok(move c)
+            Task.join_ok(move d)
+        }
+    }
+    assert cell_load(live, std.sync.Ordering.Acquire) == 0u64 && cell_load(peak, std.sync.Ordering.Acquire) == 2u64
+}
+
 test "on green: a race returns the arm that published first and joins a sleeping loser" {
     if !green_tasks_supported() { return }
     provide { std.sys.Clock.Live, Tasks = GreenTasks } {
