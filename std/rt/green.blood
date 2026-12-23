@@ -39,10 +39,12 @@ priv struct GreenSigAltStack {
 priv fn green_sigaltstack_addr(s: GreenSigAltStack) -> u64 = @intrinsic("atomic_addr");
 priv const GREEN_SS_DISABLE: i32 = 2i32;
 
-/// Ensures the calling carrier thread has an active alternate signal stack so green stack
-/// overflows produce the standard crash report. Keeps any active signal stack already installed
-/// on the thread (for example by foreign/host code or an earlier Blood init), and calls
-/// [[ThreadSys.thread_init]] only when no alternate signal stack is active (`SS_DISABLE` or empty).
+/// Ensures the calling carrier thread has an active alternate signal stack. Keeps any active
+/// signal stack already installed on the thread (for example by foreign/host code or an earlier
+/// Blood init) rather than replacing it, and calls [[ThreadSys.thread_init]] only when no
+/// alternate signal stack is active (`SS_DISABLE` or empty). A kept signal stack smaller than
+/// about 12 KiB (or one unmapped/disabled by its owner) can lose the "possible stack overflow"
+/// report text; the process still terminates with `SIGSEGV`.
 priv fn green_ensure_altstack() {
     if !std.os.linux() { return () }
     let old = GreenSigAltStack {};
