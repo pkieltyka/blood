@@ -33,11 +33,39 @@ priv fn spread(mut out: Vec<Job>, workers: u64, load: Load, total: u64, rate: u6
     }
 }
 
+/// The rate of `wait-50k`, `wait-60k` and so on, also with `-sib` or `-few` behind it.
+priv fn paced_wait(load: str) -> Option<u64> {
+    let name = if load.ends_with("-sib") || load.ends_with("-few") { load[0u64..load.len() - 4u64] } else { load }
+    if !name.starts_with("wait-") || !name.ends_with("k") { return .None }
+    let thousands = std.num.parse_u64(name[5u64..name.len() - 1u64]) ?? 0u64
+    if thousands == 0u64 { .None } else { .Some(thousands * 1000u64) }
+}
+
+/// The stretches of the window in which late requests were due, as `from-to:count` in milliseconds.
+/// Up to 50 ms without a late request do not end a stretch.
+priv fn stretches(late: Vec<u64>) -> str {
+    let step = LATE_BIN / MS
+    let out: Vec<str> = []
+    let from = 0u64
+    let to = 0u64
+    let n = 0u64
+    for i in 0u64..late.len() {
+        if late[i] == 0u64 { continue }
+        if n > 0u64 && i * step > to + 50u64 { out.push("$from-$to:$n"); n = 0u64 }
+        if n == 0u64 { from = i * step }
+        n += late[i]
+        to = (i + 1u64) * step
+    }
+    if n > 0u64 { out.push("$from-$to:$n") }
+    std.text.join(out, ",")
+}
+
 priv fn jobs_of(load: str, one: bool, port: u16, warm: u64) -> Vec<Job> {
     let out: Vec<Job> = []
     let many = if one { 4u64 } else { 8u64 }
-    if load == "wait-open" { spread(mut out, many, .Wait, 10_000u64, 0u64, port) }
-    if load == "wait-50k" { spread(mut out, many, .Wait, 10_000u64, 50_000u64, port) }
+    if load == "wait-open" || load == "wait-open-sib" { spread(mut out, many, .Wait, 10_000u64, 0u64, port) }
+    if paced_wait(load) is .Some(rate) { spread(mut out, many, .Wait, if load.ends_with("-few") { 7_500u64 } else { 10_000u64 }, rate, port) }
+    if load.ends_with("-sib") && one { out.push(Job { load: .Burn, cpu: 18u64, port, conns: 0u64, first: 0u64, gap: 0u64, phase: warm + 2_000u64 * MS }) }
     if load == "echo-104" { spread(mut out, many, .Echo, 104u64, 0u64, port) }
     if load == "echo-1000" { spread(mut out, many, .Echo, 1_000u64, 0u64, port) }
     if load == "echo-64" { spread(mut out, many, .Echo, 64u64, 0u64, port) }
@@ -165,9 +193,9 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
         let lost = 0u64
         let dials = 1u64
         let least_idle = window
-        let late = 0u64
-        let late_from = std.u64.MAX
-        let late_to = 0u64
+        let owed = Hist.new()
+        let serve = Hist.new()
+        let late: Vec<u64> = []
         let client_gap = 0u64
         let down_cpu = 0u64
         let k = 0u64
@@ -178,8 +206,9 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
             dials += s.dials
             match jobs[k].load {
                 .Down => { got += s.bytes; down_cpu += s.cpu }
+                .Burn => {}
                 .Burst => { first.merge(s.delay); own.merge(s.own) }
-                _ => { delay.merge(s.delay); lag.merge(s.lag); done += s.done; least_idle = std.num.min<u64>(least_idle, s.idle); late += s.late; late_from = std.num.min<u64>(late_from, s.late_from); late_to = std.num.max<u64>(late_to, s.late_to); client_gap = std.num.max<u64>(client_gap, s.gap) }
+                _ => { delay.merge(s.delay); lag.merge(s.lag); done += s.done; least_idle = std.num.min<u64>(least_idle, s.idle); owed.merge(s.owed); serve.merge(s.serve); for i in 0u64..s.late.len() { if i == late.len() { late.push(0u64) }; late[i] += s.late[i] }; client_gap = std.num.max<u64>(client_gap, s.gap) }
             }
             k += 1u64
         }
@@ -194,10 +223,16 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
         if done > 0u64 { line.push(" core_us_each=${us(core * 10_000_000u64 / done)} cpu_us_each=${us(ticks * 10_000_000u64 / done)}") }
         if delay.n > 0u64 { line.push(" ${delay.fields("delay")}") }
         if lag.n > 0u64 { line.push(" ${lag.fields("lag")}") }
+        if serve.n > 0u64 { line.push(" ${serve.fields("serve")}") }
+        if owed.n > 0u64 { line.push(" ${owed.fields("owed")}") }
         if first.n > 0u64 { line.push(" ${first.fields("first")} ${own.fields("own")}") }
         if got > 0u64 { line.push(" down_mib_s=${got * 1000u64 / (window / MS) / 1_048_576u64} down_client_cpu_pct=${down_cpu * 100u64 / window}") }
         if delay.n > 0u64 { line.push(" client_idle_pct=${least_idle * 100u64 / window} client_gap_us=${client_gap / 1000u64}") }
-        if late > 0u64 { line.push(" late_n=$late late_from_ms=${late_from / MS} late_to_ms=${late_to / MS}") }
+        let late_n = 0u64
+        for n in late { late_n += n }
+        if late_n > 0u64 { line.push(" late_n=$late_n late_ms=${stretches(late)}") }
+        // To line up a record that the server keeps on the same clock.
+        line.push(" window_at_ns=${t0 + warm}")
         line.push(" rss_empty_kib=$empty rss_peak_kib=${status_kib(pid, "VmHWM:")} threads=$threads held_up_us=${(std.num.max<u64>(h0, h1) - h0) / 1000u64} sibling_pct=${sibling * 1_000_000_000u64 / span} foreign_pct=${foreign * 1_000_000_000u64 / span} loadavg=$load_before conntrack=$conntrack dials=$dials errors=$errors lost=$lost")
         line
     }
