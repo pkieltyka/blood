@@ -952,3 +952,12 @@ test "spawn_each on VM fibers: every item once, limit, cancel, stop and own scop
         se_own_scope()
     }
 }
+
+test "spawn_each_in on VM fibers: the inner cancel stops next, the outer one reaches the task" (seed: u64) {
+    fiber_seed(seed)
+    provide { Tasks.Deterministic } {
+        assert si_gentle() == 1u64
+        si_hard(false)
+        si_hard(true)
+    }
+}
