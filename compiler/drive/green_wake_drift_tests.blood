@@ -1,22 +1,33 @@
 /// A new raw wake can strand a task parked by GreenTasks even when the merge is clean.
-/// Review the word on both sides before changing these counts. Includes definitions.
+/// Review the word on both sides before changing these counts. Includes definitions and comments.
 namespace blood.drive;
-
-/// Files outside the counted user wait paths that already own kernel-only waits.
-priv fn green_system_waits(path: str) -> bool {
-    // Deterministic thread turns (also documented in the trace format).
-    path.ends_with("/rt/det/runtime.blood") || path.ends_with("/rt/det/trace.blood")
-        // The timed primitive, carrier idle wait, once commit and pool control words.
-        || path.ends_with("/rt/futex.blood") || path.ends_with("/rt/green.blood")
-        || path.ends_with("/rt/mem.blood") || path.ends_with("/rt/sync.blood")
-        // Runtime lock tracking and terminal cleanup cannot suspend into a user task.
-        || path.ends_with("/rt/lockdep.blood") || path.ends_with("/rt/lockdep/hooks.blood")
-        || path.ends_with("/rt/lockdep/init.blood") || path.ends_with("/rt/term_exit/host.blood")
-        || path.ends_with("/rt/term_exit/state.blood")
-}
 
 /// Direct parks, raw wakes and native WaitLine operations, respectively.
 priv fn green_wait_sites(path: str) -> (u64, u64, u64) {
+    // The carrier's idle word uses a raw wake. Task completion must reach green waiters.
+    if path.ends_with("/rt/green.blood") { return (1, 1, 0) }
+    // Pool control words, worker idle waits and park_point's system fallback.
+    if path.ends_with("/rt/sync.blood") { return (14, 4, 0) }
+    if path.ends_with("/rt/blocking.blood") { return (1, 0, 0) }
+    // Once commit, sanitizer latch and timed futex primitives.
+    if path.ends_with("/rt/mem.blood") { return (1, 5, 0) }
+    if path.ends_with("/rt/buf.blood") { return (4, 0, 0) }
+    if path.ends_with("/rt/futex.blood") { return (2, 0, 0) }
+    // Deterministic thread turns and their trace documentation.
+    if path.ends_with("/rt/det/runtime.blood") { return (4, 6, 0) }
+    if path.ends_with("/rt/det/trace.blood") { return (1, 2, 0) }
+    // Lock tracking and terminal cleanup cannot suspend into a user task.
+    if path.ends_with("/rt/lockdep.blood") { return (2, 3, 0) }
+    if path.ends_with("/rt/lockdep/hooks.blood") { return (0, 2, 0) }
+    if path.ends_with("/rt/lockdep/init.blood") { return (2, 4, 0) }
+    if path.ends_with("/rt/term_exit/host.blood") { return (5, 6, 0) }
+    if path.ends_with("/rt/term_exit/state.blood") { return (2, 1, 0) }
+    // In-flight Waker drain, signal locks and Windows descriptor and directory locks.
+    if path.ends_with("/sys/poll.blood") { return (1, 0, 0) }
+    if path.ends_with("/sys/signals.blood") { return (1, 0, 0) }
+    if path.ends_with("/sys/signals/linux_tid.blood") { return (1, 0, 0) }
+    if path.ends_with("/os/win_fd_table.blood") { return (2, 0, 0) }
+    if path.ends_with("/sys/pal/win/fs/dir.blood") { return (1, 0, 0) }
     // Intrinsics and their wrappers. Only the two wake wrappers dispatch to green.
     if path.ends_with("/sync/atomic.blood") { return (3, 4, 0) }
     // In-flight ring slot publication and the recoverable export unwind (green disabled).
@@ -49,10 +60,6 @@ test "green wakes: check new direct waits and raw wakes against the green parkin
             let src = std.bytes.to_str(bytes.view_of())?
             one = one + std.text.count(src, "@intrinsic(\"wake_one_u32\")")
             all_wakes = all_wakes + std.text.count(src, "@intrinsic(\"wake_all_u32\")")
-            if green_system_waits(path) { continue }
-            if !path.contains("std/sync/") && !path.ends_with("std/tasks.blood") && !path.ends_with("std/rt/cont.blood")
-                && !src.contains("u32_raw(") && !src.contains("park_u32_timeout_raw(")
-                && !src.contains("wait_line_push_back(") && !src.contains("wait_round_park_native(") { continue }
             let parks = std.text.count(src, "park_u32(") + std.text.count(src, "park_u32_raw(")
                 + std.text.count(src, "park_u32_timeout(") + std.text.count(src, "park_u32_timeout_raw(")
             let wakes = std.text.count(src, "wake_one_u32_raw(") + std.text.count(src, "wake_all_u32_raw(")
