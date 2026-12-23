@@ -3519,6 +3519,40 @@ pub fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
     (ok, steps)
 }
 
+/// Configured green carrier width for this process (`>= 1`), cached in `GreenTable` on first
+/// computation so cgroup quota is never read twice. Never calls `pool_width()` or `pool_start()`.
+@overflow(trap)
+priv fn green_width() -> u64 {
+    let page: u64 = pool_page();
+    let table: u64 = if page != 0u64 && green_publish(page) {
+        std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire)
+    } else {
+        0u64
+    };
+    if table != 0u64 {
+        let cached: u64 = std.rt.atomic_load_at<u64>(table + GTBL_HELPERS_WIDTH_OFF, std.sync.Ordering.Acquire);
+        if cached != 0u64 { return cached }
+    }
+    let _ = rt_sanitize_flags();
+    let limit: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire);
+    let base_want: u64 = pool_base_want(cpu_count(), limit);
+    let want: u64 = if limit == 0u64 {
+        let quota: u64 = cgroup_cpu_quota_cpus();
+        if quota > 0u64 && quota < base_want { quota } else { base_want }
+    } else {
+        base_want
+    };
+    let w: u64 = if want < 1u64 { 1u64 } else { want };
+    if table != 0u64 {
+        let (prev, won) = std.rt.atomic_cas_at<u64>(
+            table + GTBL_HELPERS_WIDTH_OFF, 0u64, w,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        );
+        if !won && prev != 0u64 { return prev }
+    }
+    w
+}
+
 /// Returns the running task's `(stack_base, stack_top)` on a carrier, or `(0, 0)`.
 pub fn green_current_stack_bounds() -> (u64, u64) {
     if !rt_tls_has_ext512() { return (0u64, 0u64) }

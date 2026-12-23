@@ -3586,3 +3586,101 @@ test "green profiler: exiting while the root waits inside a carrier keeps its co
     })
     assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
 }
+
+/// Allocates a NUL-terminated copy of `text` for synthetic child `STATE_ENVIRON` vectors.
+priv fn green_test_cstr(text: str) -> u64 {
+    let n: u64 = text.len()
+    let p: u64 = rt_alloc(n + 1u64)
+    assert p != 0u64
+    for i in 0..n {
+        rt_store_u8(p, i, text.byte(i))
+    }
+    rt_store_u8(p, n, 0u8)
+    p
+}
+
+/// Resets process sanitizer/pool state in a freshly forked single-threaded child so
+/// `rt_sanitize_flags()` latches `BLOOD_THREADS` from `threads_val` (empty = unset) and
+/// preserves the parent's `SCRUB`/`NOCACHE` bits.
+priv fn green_test_reset_child_env(threads_val: str) {
+    let keep_scrub: bool = rt_scrub_enabled()
+    let keep_nocache: bool = rt_nocache_enabled()
+    let envp: u64 = rt_alloc(32u64)
+    assert envp != 0u64
+    let idx: u64 = 0u64
+    if threads_val.len() > 0u64 {
+        rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_THREADS=${threads_val}"))
+        idx = idx + 1u64
+    }
+    if keep_scrub {
+        rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_RT_SCRUB=1"))
+        idx = idx + 1u64
+    }
+    if keep_nocache {
+        rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_RT_NOCACHE=1"))
+        idx = idx + 1u64
+    }
+    rt_store_u64(envp, idx * 8u64, 0u64)
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 0u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), 0u32, std.sync.Ordering.SeqCst)
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_EXT_512 | TLS_FLAG_UNWIND_LOCKS_MASK))
+    rt_state_set(STATE_ENVIRON, envp)
+}
+
+test "green helpers: green_width reads BLOOD_THREADS, caches result, and leaves pool idle" {
+    if !green_tests_ready("helper_green_width") { return }
+    let base_unset: u64 = pool_base_want(cpu_count(), 0u64)
+    let q: u64 = cgroup_cpu_quota_cpus()
+    let want_unset: u64 = if q > 0u64 && q < base_unset { q } else { base_unset }
+    let want_unset_eff: u64 = if want_unset < 1u64 { 1u64 } else { want_unset }
+
+    // 1. Unset
+    let (st0, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("")
+        let w1: u64 = green_width()
+        assert w1 == want_unset_eff
+        assert pool_state() == POOL_IDLE
+        // Mutating ROOT_POOL_LIMIT afterwards must not change the cached width.
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 17u64, std.sync.Ordering.SeqCst)
+        assert green_width() == w1
+        assert pool_state() == POOL_IDLE
+    })
+    assert st0 == 0i32
+
+    // 2. BLOOD_THREADS=1
+    let (st1, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("1")
+        let w1: u64 = green_width()
+        assert w1 == 1u64
+        assert pool_state() == POOL_IDLE
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 9u64, std.sync.Ordering.SeqCst)
+        assert green_width() == 1u64
+        assert pool_state() == POOL_IDLE
+    })
+    assert st1 == 0i32
+
+    // 3. BLOOD_THREADS=4
+    let (st4, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        let w1: u64 = green_width()
+        assert w1 == 4u64
+        assert pool_state() == POOL_IDLE
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 1u64, std.sync.Ordering.SeqCst)
+        assert green_width() == 4u64
+        assert pool_state() == POOL_IDLE
+    })
+    assert st4 == 0i32
+
+    // 4. BLOOD_THREADS=invalid
+    let (sti, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("notanumber")
+        let w1: u64 = green_width()
+        assert w1 == want_unset_eff
+        assert pool_state() == POOL_IDLE
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 13u64, std.sync.Ordering.SeqCst)
+        assert green_width() == w1
+        assert pool_state() == POOL_IDLE
+    })
+    assert sti == 0i32
+}
