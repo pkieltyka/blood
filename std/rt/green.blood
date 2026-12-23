@@ -227,12 +227,11 @@ priv fn green_shstk_scan_ok(line_st: u64, tok_st: u64, found: bool, eof: bool, i
 }
 
 /// Checks whether the current thread has x86-64 shadow stack disabled by reading
-/// `/proc/thread-self/status`. Fails closed (`false`) if the file cannot be opened or read to EOF,
-/// exceeds [[GREEN_PROC_STATUS_MAX_BYTES]], or if `x86_Thread_features:` lists `shstk`. Called per
-/// carrier because shadow stack is per thread.
+/// `/proc/thread-self/status` up to `max_bytes`. Fails closed (`false`) if the file cannot be
+/// opened or read to EOF within `max_bytes`, or if `x86_Thread_features:` lists `shstk`.
 @overflow(trap)
-priv fn green_thread_shstk_ok() -> bool {
-    if !std.os.linux() { return false }
+priv fn green_thread_shstk_ok_capped(max_bytes: u64) -> bool {
+    if !std.os.linux() || max_bytes == 0u64 { return false }
     let fd: i32 = provide { GreenSys } {
         GreenSys.open_ro("/proc/thread-self/status", GREEN_O_RDONLY_CLOEXEC, 0u32)
     };
@@ -245,9 +244,11 @@ priv fn green_thread_shstk_ok() -> bool {
     let eintr: u64 = 0u64;
     let io_ok: bool = true;
     let eof: bool = false;
-    while total < GREEN_PROC_STATUS_MAX_BYTES {
-        let n: i64 = provide { GreenSys } { GreenSys.read_buf(fd, mut buf, 512u64) };
-        if n > 512i64 {
+    while total < max_bytes {
+        let rem: u64 = max_bytes - total;
+        let want: u64 = if rem < 512u64 { rem } else { 512u64 };
+        let n: i64 = provide { GreenSys } { GreenSys.read_buf(fd, mut buf, want) };
+        if n > want.to_i64() {
             io_ok = false;
             break
         } else if n > 0i64 {
@@ -276,6 +277,13 @@ priv fn green_thread_shstk_ok() -> bool {
     }
     let _ = provide { GreenSys } { GreenSys.close_fd(fd) };
     green_shstk_scan_ok(line_st, tok_st, found, eof, io_ok, total)
+}
+
+/// Checks whether the current thread has x86-64 shadow stack disabled by reading
+/// `/proc/thread-self/status` up to [[GREEN_PROC_STATUS_MAX_BYTES]]. Called per carrier because
+/// shadow stack is per thread.
+priv fn green_thread_shstk_ok() -> bool {
+    green_thread_shstk_ok_capped(GREEN_PROC_STATUS_MAX_BYTES)
 }
 
 /// Parses an unsigned decimal integer from the first token of `buf[0..len]`, returning `0` on
