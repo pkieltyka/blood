@@ -348,33 +348,22 @@ priv fn chan_handle_release<T: ?Discard + std.Portable>(ptr: u64, rx: bool) -> (
 pub fn std.rt.sink_clone_at<T: ?Discard + std.Portable>(chan_a: u64) -> Sink<T> { sink_inc<T>(chan_a) }
 /// Raw block address of `ch` for `std.tasks` unwind cleanup thunks (sealed to `std`).
 pub fn std.rt.channel_addr<T: ?Discard + std.Portable>(ch: Channel<T>) -> u64 { ch.ptr }
-/// Closes the channel at raw block address `chan_a`, drops every queued item in place, wakes any
-/// parked peers and waiters, and drops the channel's reference (what [[Channel.release]] does, for
-/// post-quiescence `std.tasks` unwind cleanup thunks).
+/// Closes, drains, drops queued items, and releases the channel's reference at raw block address
+/// `chan_a` (what [[Channel.release]] does, for post-quiescence `std.tasks` unwind cleanup thunks).
 ///
-/// Performs zero heap allocation even when queued items remain in the Vyukov ring or either queue
-/// buffer, so it is safe during `@export` trap unwind under an exhausted heap budget.
+/// Takes waiting items with non-blocking `try_recv` until empty before [[chan_into_vec_at]], so it
+/// performs zero heap allocation when the channel is empty or holds at most one waiting item (such
+/// as `spawn_each`'s 1-slot answer channel during `@export` trap unwind under an exhausted heap
+/// budget). On a sealed channel with multiple items in `in_buf`, the first `try_recv` may still
+/// flip into `out_buf` and allocate.
 pub fn std.rt.channel_release_at<T: std.Portable>(chan_a: u64) {
-    let a = chan_addrs<T>(chan_a);
-    let rp = chan_ring_ptr<T>(chan_a);
-    let closed_a = chan_closed_addr<T>(chan_a);
-    ring_prepare_demote(a, rp);
-    let (newly_closed, fire) = chan_with_lock<T, (bool, u64)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (bool, u64)) {
-        ring_drop_locked<T>(rp);
-        while chan_buf_len<T>(q.out_buf) > 0u64 {
-            let _dead: T = chan_buf_pop<T>(mut q.out_buf);
+    loop {
+        match chan_try_recv_ptr<T>(chan_a) {
+            std.Result.Ok { value: _ } => continue,
+            std.Result.Err { .. } => break,
         }
-        while chan_buf_len<T>(q.in_buf) > 0u64 {
-            let _dead: T = chan_buf_pop<T>(mut q.in_buf);
-        }
-        let was_open = !q.closed;
-        let fire = if was_open { chan_close_locked<T>(rp, closed_a, mut q) } else { 0u64 };
-        q.senders = 0u64;
-        q.receivers = 0u64;
-        (q, (was_open, fire))
-    });
-    if newly_closed { let _ = chan_wake_closed(a, fire); }
-    chan_unref<T>(chan_a);
+    }
+    let _ = chan_into_vec_at<T>(chan_a);
 }
 
 pub fn Channel.new<T: ?Discard + std.Portable>(cap: u64) -> Channel<T> {
@@ -945,33 +934,6 @@ priv fn ring_demote_some_locked<T: ?Discard>(rp: u64, mut q: ChanQueue<T>, parti
 @inline
 priv fn ring_demote_locked<T: ?Discard>(rp: u64, mut q: ChanQueue<T>) {
     let _ = ring_demote_some_locked<T>(rp, mut q, false)
-}
-
-/// Seals `rp` and drops every published item in `h0..target` in place under `chan_with_lock`,
-/// advancing `head` to `target` without pushing to `q.in_buf` (zero heap allocation).
-priv fn ring_drop_locked<T>(rp: u64) {
-    if rp == 0 { return }
-    let target: u64 = ring_seal_both(rp);
-    let head_a: u64 = rp + RING_HEAD_OFF;
-    let h0: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire) & RING_POS_MASK;
-    if h0 >= target { return }
-    let mask: u64 = std.rt.atomic_load_at<u64>(rp + RING_MASK_OFF, Ordering.Relaxed);
-    let stride: u64 = std.rt.atomic_load_at<u64>(rp + RING_STRIDE_OFF, Ordering.Relaxed);
-    let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed);
-    let pos: u64 = h0;
-    while pos < target {
-        let slot: u64 = rp + RING_SLOTS_OFF + (pos & mask) * stride;
-        let want: u64 = (pos << 1) | 1;
-        let wait_i: u32 = 0;
-        while std.rt.atomic_load_at<u64>(slot, Ordering.Acquire) != want {
-            chan_spin_step(slot, wait_i);
-            wait_i = if wait_i < CHAN_SPIN_RETRIES { wait_i + 1 } else { CHAN_SPIN_RETRIES };
-        }
-        let _dead: T = std.rt.cell_load_at<T>(slot + vo);
-        std.rt.atomic_store_at<u64>(slot, (pos + mask + 1) << 1, Ordering.Release);
-        pos = pos + 1;
-        std.rt.atomic_store_at<u64>(head_a, pos | RING_SLOW_BIT, Ordering.Release);
-    }
 }
 /// Tight alternating `head`/`tail` snapshot retries before backing off via [[std.rt.park_point]]
 /// (strictly outside `chan_with_lock`).
@@ -1988,10 +1950,10 @@ pub fn Channel.close_drain<T: ?Discard + std.Portable>(move ch: Channel<T>, drop
     }
 }
 
-/// Closes `ch`, atomically drains every buffered item, and drops them in place with zero heap
-/// allocation; live sinks then receive `SendError.Closed`.
+/// Closes `ch`, atomically drains every buffered item in FIFO order, and drops them without
+/// allocating a buffer when the queue is empty; live sinks then receive `SendError.Closed`.
 /// For linear (`?Discard`) payloads, use [[Channel.close_drain]] or [[Channel.into_vec]].
 @inline
 pub fn Channel.release<T: std.Portable>(move ch: Channel<T>) {
-    std.rt.channel_release_at<T>(chan_unwrap_ptr<T>(move ch));
+    let _ = Channel.into_vec<T>(move ch);
 }
