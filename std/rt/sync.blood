@@ -387,9 +387,11 @@ priv const WIN_WAIT_OBJECT_0: u32 = 0
 priv const WIN_WAIT_FAILED: u32 = 0xFFFF_FFFF
 priv const WIN_ERROR_INVALID_HANDLE: u32 = 6
 /// Low tag bits on a page address passed as a thread argument: `1` starts [[pool_rescue_main]],
-/// `2` a `std.rt.OffPoolTasks` worker bound to that page ([[blocking_worker_main_on]]).
+/// `2` a `std.rt.OffPoolTasks` worker bound to that page ([[blocking_worker_main_on]]), and `3`
+/// a green helper carrier dispatched through `POOL_HOOK_GREEN` ([[pool_green_helper_entry]]).
 priv const POOL_RESCUE_ARG_TAG: u64 = 1
 priv const POOL_BLOCKING_ARG_TAG: u64 = 2
+priv const POOL_GREEN_HELPER_ARG_TAG: u64 = 3
 pub const POOL_TIDS_OFF: u64 = 256u64;
 pub const POOL_DEQUES_OFF: u64 = 1024u64;
 /// Inline chunk-0 slot count (and slots per overflow chunk).
@@ -6155,11 +6157,34 @@ priv fn pool_worker_recover(slot: u64, ctx_a: u64, step_trap: u8) {
     }
 }
 
+/// Entry for a green helper carrier thread (`POOL_GREEN_HELPER_ARG_TAG`): initializes thread
+/// state and dispatches `GREEN_OP_HELPER_MAIN` through `POOL_HOOK_GREEN` without referencing any
+/// `std/rt/green.blood` symbol directly so non-`GreenTasks` binaries link zero green code.
+/// Normal helpers never return; returning means startup failed, so the thread tears down its TLS
+/// caches and gives its reserved budget unit back via [[pool_thread_exit_hook]].
+@overflow(wrap)
+priv fn pool_green_helper_entry(page: u64) -> u64 {
+    provide { ThreadSys } { ThreadSys.thread_init() };
+    if page != 0u64 {
+        let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+        if code != 0u64 {
+            let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_HELPER_MAIN, page);
+        }
+    }
+    let _ = rt_try_run(rt_job_parts_fn(|| -> () { worker_teardown(true) }));
+    if rt_state_get(STATE_ARENA_BASE) != 0u64 {
+        let _ = rt_try_run(rt_job_parts_fn(|| -> () { worker_teardown(false) }))
+    }
+    pool_thread_exit_hook(page, true);
+    0u64
+}
+
 /// The OS-thread entry of every pool-owned thread (`pthread_create` / [[pool_worker_main_win]]):
 /// dispatches on its argument to a compute carrier ([[pool_worker_run]]), a `std.rt.OffPoolTasks` worker
 /// ([[blocking_worker_main_on]], bound to the page tagged in its argument, or the root page for the
-/// legacy [[BLOCKING_ENTRY_ARG]]) or the rescue thread ([[pool_rescue_main]]). Each ends with
-/// [[pool_thread_exit_hook]], so a budget unit it still owes is released only after it has exited.
+/// legacy [[BLOCKING_ENTRY_ARG]]), the rescue thread ([[pool_rescue_main]]), or a green helper
+/// carrier ([[pool_green_helper_entry]]). Each ends with [[pool_thread_exit_hook]], so a budget
+/// unit it still owes is released only after it has exited.
 @c_fn("blood_rt_pool_entry") @overflow(trap)
 pub fn pool_thread_entry(arg: u64) -> u64 {
     defer if std.rt.lockdep_active_tls() { std.rt.lockdep_thread_exit() };
@@ -6168,6 +6193,7 @@ pub fn pool_thread_entry(arg: u64) -> u64 {
         let tag: u64 = arg & 3;
         if tag == POOL_RESCUE_ARG_TAG { return pool_rescue_main(arg - tag) }
         if tag == POOL_BLOCKING_ARG_TAG { return blocking_worker_main_on(arg - tag, true) }
+        if tag == POOL_GREEN_HELPER_ARG_TAG { return pool_green_helper_entry(arg - tag) }
     }
     pool_worker_run(arg, true)
 }

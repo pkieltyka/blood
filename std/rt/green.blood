@@ -230,6 +230,45 @@ priv const GREEN_FAULT_MADV_GUARD_FAIL_OFF: u64 = GREEN_LINE_OFF + 200u64;
 /// One-shot test fault switch: forces `green_poller_ensure`'s creation `epoll_wait(0)` probe to
 /// fail with the stored errno (`u64`) without publishing the poller.
 priv const GREEN_FAULT_EPOLL_PROBE_OFF: u64 = GREEN_LINE_OFF + 208u64;
+/// Test fault switches for helper carrier startup and remote task start:
+/// - `HELPER_SPAWN`: 1-based helper attempt index at which thread creation fails without spawning.
+/// - `HELPER_ALLOC`: countdown (`1` = fail next helper/remote `rt_alloc`, `k > 1` = decrement).
+/// - `HELPER_INIT_HOOK`: one-shot 2-`u32` pause hook `[reached, go]` after claiming state `1`.
+/// - `HELPER_SCHED`: one-shot switch forcing `green_helper_main` to observe `green_sched_new() == 0`.
+/// - `SPAWN_HOOK`: optional 4-`u32` pause hook for `green_helper_spawn` (before push / before notify).
+priv const GREEN_FAULT_HELPER_SPAWN_OFF: u64 = GREEN_LINE_OFF + 216u64;
+priv const GREEN_FAULT_HELPER_ALLOC_OFF: u64 = GREEN_LINE_OFF + 224u64;
+priv const GREEN_FAULT_HELPER_INIT_HOOK_OFF: u64 = GREEN_LINE_OFF + 232u64;
+priv const GREEN_FAULT_HELPER_SCHED_OFF: u64 = GREEN_LINE_OFF + 240u64;
+priv const GREEN_FAULT_SPAWN_HOOK_OFF: u64 = GREEN_LINE_OFF + 248u64;
+
+/// Decrements the test-only `GREEN_FAULT_HELPER_ALLOC_OFF` countdown and returns `true` when it
+/// reaches `1 -> 0` (plain `Relaxed` zero check on the normal path).
+@inline
+@overflow(wrap)
+priv fn green_fault_alloc_fail(page: u64) -> bool {
+    if std.rt.atomic_load_at<u64>(page + GREEN_FAULT_HELPER_ALLOC_OFF, std.sync.Ordering.Relaxed) == 0u64 {
+        return false
+    }
+    while true {
+        let v: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_HELPER_ALLOC_OFF, std.sync.Ordering.Acquire);
+        if v == 0u64 { return false }
+        let (_, won) = std.rt.atomic_cas_at<u64>(
+            page + GREEN_FAULT_HELPER_ALLOC_OFF, v, v - 1u64,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        );
+        if won { return v == 1u64 }
+    }
+    false
+}
+
+/// One-word stack cell passed to `spawn_worker_raw` as `created_a` during helper carrier startup.
+@repr(C) @interior_mut
+priv struct GreenCreatedCell {
+    created: u64 = 0u64,
+}
+
+priv fn green_created_cell_addr(c: GreenCreatedCell) -> u64 = @intrinsic("atomic_addr");
 
 /// Reads a one-shot test fault switch with a plain `Relaxed` load and issues an `AcqRel` swap
 /// only when non-zero, avoiding atomic RMWs (`lock xchg`) on hot task start and slab paths.
@@ -3018,6 +3057,9 @@ priv fn green_hook_run() {
     } else if op == GREEN_OP_YIELD_SECOND {
         green_yield_second_current();
         1u64
+    } else if op == GREEN_OP_HELPER_MAIN {
+        green_helper_main(arg);
+        1u64
     } else {
         0u64
     };
@@ -3562,6 +3604,137 @@ priv fn green_width() -> u64 {
         if !won && prev != 0u64 { return prev }
     }
     w
+}
+
+/// Publishes final helper count `count`, transitions helper startup state to `2`, and wakes any
+/// threads parked on `GTBL_HELPERS_STATE_OFF`.
+@overflow(wrap)
+priv fn green_helpers_finish(table: u64, count: u64) -> u64 {
+    std.rt.atomic_store_at<u64>(table + GTBL_HELPERS_COUNT_OFF, count, std.sync.Ordering.Release);
+    std.rt.atomic_store_at<u32>(table + GTBL_HELPERS_STATE_OFF, 2u32, std.sync.Ordering.Release);
+    std.rt.wake_all_u32_raw(table + GTBL_HELPERS_STATE_OFF);
+    count
+}
+
+/// Reports one helper thread's boot (success or startup failure) to the thread waiting inside
+/// [[green_helpers_ensure]].
+@overflow(wrap)
+priv fn green_helper_report_boot(table: u64) {
+    let boot_a: u64 = table + GTBL_HELPERS_BOOT_OFF;
+    let _ = std.rt.atomic_fetch_add_at<u32>(boot_a, 1u32, std.sync.Ordering.AcqRel);
+    std.rt.wake_all_u32_raw(boot_a)
+}
+
+/// Body of a helper carrier thread entered through `GREEN_OP_HELPER_MAIN`. Publishes its
+/// scheduler record in `GreenTable`, reports boot to [[green_helpers_ensure]], and runs its
+/// scheduler loop forever. Returns only if `green_sched_new()` fails (after reporting boot).
+@overflow(trap)
+priv fn green_helper_main(page: u64) {
+    if page == 0u64 { return () }
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { return () }
+    let sched: u64 = if green_fault_take(page, GREEN_FAULT_HELPER_SCHED_OFF) != 0u64 {
+        0u64
+    } else {
+        green_sched_new()
+    };
+    if sched == 0u64 {
+        green_helper_report_boot(table);
+        return ()
+    }
+    let _ = green_carrier_enter(sched);
+    let spin_a: u64 = table + GTBL_HELPERS_SPIN_OFF;
+    green_spin_lock(spin_a);
+    let arr: u64 = std.rt.atomic_load_at<u64>(table + GTBL_HELPERS_ARR_OFF, std.sync.Ordering.Acquire);
+    let idx: u64 = rt_load_u64(table, GTBL_HELPERS_COUNT_OFF);
+    rt_store_u64(arr, idx * 8u64, sched);
+    std.rt.atomic_store_at<u64>(table + GTBL_HELPERS_COUNT_OFF, idx + 1u64, std.sync.Ordering.Release);
+    green_spin_unlock(spin_a);
+    green_helper_report_boot(table);
+    let root_task: u64 = sched + GSCHED_ROOT_TASK;
+    while true {
+        green_root_wait_until_consumed(sched, root_task)
+    }
+}
+
+/// Starts the helper carriers once per process and returns how many are published
+/// (`0` to the configured width `- 1`). Later calls return the same number.
+@overflow(trap)
+pub fn green_helpers_ensure() -> u64 {
+    if !green_platform_ok() { return 0u64 }
+    let page: u64 = pool_page();
+    if page == 0u64 || !green_publish(page) { return 0u64 }
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { return 0u64 }
+    let state_a: u64 = table + GTBL_HELPERS_STATE_OFF;
+    if std.rt.atomic_load_at<u32>(state_a, std.sync.Ordering.Acquire) == 2u32 {
+        return std.rt.atomic_load_at<u64>(table + GTBL_HELPERS_COUNT_OFF, std.sync.Ordering.Acquire)
+    }
+    // Latch shared OS-thread budget before claiming state 1 (reading host limits can trap).
+    blocking_ensure_budget(page);
+    loop {
+        let st: u32 = std.rt.atomic_load_at<u32>(state_a, std.sync.Ordering.Acquire);
+        if st == 2u32 {
+            return std.rt.atomic_load_at<u64>(table + GTBL_HELPERS_COUNT_OFF, std.sync.Ordering.Acquire)
+        }
+        if st == 0u32 {
+            let (_, won) = std.rt.atomic_cas_at<u32>(
+                state_a, 0u32, 1u32,
+                std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+            );
+            if won { break }
+            continue
+        }
+        std.rt.park_u32_raw(state_a, 1u32)
+    }
+    let init_hook: u64 = green_fault_take(page, GREEN_FAULT_HELPER_INIT_HOOK_OFF);
+    if init_hook != 0u64 {
+        std.rt.atomic_store_at<u32>(init_hook + 0u64, 1u32, std.sync.Ordering.Release);
+        while std.rt.atomic_load_at<u32>(init_hook + 4u64, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+    }
+    let width: u64 = green_width();
+    if width < 2u64 {
+        return green_helpers_finish(table, 0u64)
+    }
+    let want: u64 = width - 1u64;
+    let arr: u64 = if green_fault_alloc_fail(page) { 0u64 } else { rt_alloc(want * 8u64) };
+    if arr == 0u64 {
+        return green_helpers_finish(table, 0u64)
+    }
+    for i in 0..want {
+        rt_store_u64(arr, i * 8u64, 0u64)
+    }
+    std.rt.atomic_store_at<u64>(table + GTBL_HELPERS_ARR_OFF, arr, std.sync.Ordering.Release);
+    let created_count: u64 = 0u64;
+    for i in 0..want {
+        if !shared_budget_try_reserve(page) { break }
+        let cell = GreenCreatedCell { created: 0u64 };
+        let created_a: u64 = green_created_cell_addr(cell);
+        let fail_at: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_HELPER_SPAWN_OFF, std.sync.Ordering.Relaxed);
+        let injected: bool = fail_at != 0u64 && fail_at == i + 1u64;
+        if injected {
+            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_HELPER_SPAWN_OFF, 0u64, std.sync.Ordering.Release)
+        } else {
+            let _ = spawn_worker_raw(page | POOL_GREEN_HELPER_ARG_TAG, created_a);
+        }
+        let made: bool = std.rt.atomic_load_at<u64>(created_a, std.sync.Ordering.Acquire) != 0u64;
+        let _ = std.u64.black_box(created_a);
+        if !made {
+            pool_budget_release(page, 1u64);
+            break
+        }
+        created_count = created_count + 1u64
+    }
+    let boot_a: u64 = table + GTBL_HELPERS_BOOT_OFF;
+    while true {
+        let cur_boot: u32 = std.rt.atomic_load_at<u32>(boot_a, std.sync.Ordering.Acquire);
+        if cur_boot.to_u64() >= created_count { break }
+        std.rt.park_u32_raw(boot_a, cur_boot)
+    }
+    let published: u64 = std.rt.atomic_load_at<u64>(table + GTBL_HELPERS_COUNT_OFF, std.sync.Ordering.Acquire);
+    green_helpers_finish(table, published)
 }
 
 /// Returns the running task's `(stack_base, stack_top)` on a carrier, or `(0, 0)`.

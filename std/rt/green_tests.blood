@@ -43,6 +43,14 @@ priv shareable extern service GreenTestThreadSym {
     @c_symbol("green_test_recycle_hammer_entry") fn recycle_hammer_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_publish_race_entry") fn publish_race_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_prof_peer_carrier_entry") fn prof_peer_carrier_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_ensure_race_entry") fn ensure_race_entry() -> std.ffi.CFn<u64>;
+}
+
+/// Test-only binding to libc `exit` so the helper-carrier exit test exercises the full process
+/// exit path (including `atexit` handlers) rather than `_exit`.
+@target(os: "linux")
+priv shareable extern service GreenTestExitSys {
+    fn exit(code: i32) = "exit";
 }
 
 /// Scans a profiler site table (`PROF_SITE_SLOTS` slots) and returns the count recorded for
@@ -3683,4 +3691,313 @@ test "green helpers: green_width reads BLOOD_THREADS, caches result, and leaves 
         assert pool_state() == POOL_IDLE
     })
     assert sti == 0i32
+}
+
+/// Thread entry for concurrent `green_helpers_ensure()` tests.
+/// Layout (`u64` words): `+0 go_a` (`0` = no wait), `+8 arrived_a` (`0` = no signal), `+16 out_a`.
+@c_fn("green_test_ensure_race_entry")
+priv fn green_test_ensure_race_entry(ctx: u64) -> u64 {
+    if ctx == 0u64 || !std.os.linux() { return 0u64 }
+    let go_a: u64 = rt_load_u64(ctx, 0u64)
+    let arrived_a: u64 = rt_load_u64(ctx, 8u64)
+    let out_a: u64 = rt_load_u64(ctx, 16u64)
+    if arrived_a != 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u32>(arrived_a, 1u32, std.sync.Ordering.AcqRel)
+    }
+    if go_a != 0u64 {
+        while std.rt.atomic_load_at<u32>(go_a, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+    }
+    let n: u64 = green_helpers_ensure()
+    std.rt.atomic_store_at<u64>(out_a, n + 1u64, std.sync.Ordering.Release)
+    0u64
+}
+
+/// Reads the `Threads:` count from `/proc/self/status` on Linux (returns `0` on failure).
+priv fn green_test_proc_threads() -> u64 {
+    if !std.os.linux() { return 0u64 }
+    let fd: i32 = provide { GreenSys } {
+        GreenSys.open_ro("/proc/self/status", GREEN_O_RDONLY_CLOEXEC, 0u32)
+    }
+    if fd < 0i32 { return 0u64 }
+    let cap: u64 = 4096u64
+    let buf: u64 = rt_alloc(cap)
+    if buf == 0u64 {
+        let _ = provide { GreenSys } { GreenSys.close_fd(fd) }
+        return 0u64
+    }
+    let total: u64 = 0u64
+    let eintr: u64 = 0u64
+    while total < cap {
+        let n: i64 = provide { GreenSys } { GreenSys.read_ptr(fd, buf + total, cap - total) }
+        if n > 0i64 {
+            total = total + n.to_u64()
+            eintr = 0u64
+        } else if n == 0i64 {
+            break
+        } else if rt_posix_errno(0i32) == std.os.EINTR && eintr < GREEN_PROC_EINTR_MAX {
+            eintr = eintr + 1u64
+        } else {
+            break
+        }
+    }
+    let _ = provide { GreenSys } { GreenSys.close_fd(fd) }
+    // Scan for line prefix "Threads:" (8 bytes: 'T','h','r','e','a','d','s',':').
+    let result: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 8u64 < total {
+        let at_bol: bool = i == 0u64 || rt_load_u8(buf, i - 1u64) == '\n'
+        if at_bol
+            && rt_load_u8(buf, i + 0u64) == 'T'
+            && rt_load_u8(buf, i + 1u64) == 'h'
+            && rt_load_u8(buf, i + 2u64) == 'r'
+            && rt_load_u8(buf, i + 3u64) == 'e'
+            && rt_load_u8(buf, i + 4u64) == 'a'
+            && rt_load_u8(buf, i + 5u64) == 'd'
+            && rt_load_u8(buf, i + 6u64) == 's'
+            && rt_load_u8(buf, i + 7u64) == ':'
+        {
+            let j: u64 = i + 8u64
+            while j < total && (rt_load_u8(buf, j) == ' ' || rt_load_u8(buf, j) == '\t') {
+                j = j + 1u64
+            }
+            let val: u64 = 0u64
+            while j < total {
+                let c: u8 = rt_load_u8(buf, j)
+                if c >= '0' && c <= '9' {
+                    val = val * 10u64 + (c - '0').to_u64()
+                    j = j + 1u64
+                } else {
+                    break
+                }
+            }
+            result = val
+            break
+        }
+        i = i + 1u64
+    }
+    rt_free(buf)
+    result
+}
+
+/// Returns published helper `k`'s `GreenSched` address from `GreenTable` (test helper).
+priv fn green_test_helper_sched(k: u64) -> u64 {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64)
+    if page == 0u64 { return 0u64 }
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire)
+    if table == 0u64 { return 0u64 }
+    let arr: u64 = std.rt.atomic_load_at<u64>(table + GTBL_HELPERS_ARR_OFF, std.sync.Ordering.Acquire)
+    if arr == 0u64 { return 0u64 }
+    rt_load_u64(arr, k * 8u64)
+}
+
+/// Waits until published helper `k` has entered at least `min_waits` idle sleeps.
+priv fn green_test_wait_helper_idle(k: u64, min_waits: u64) {
+    let s: u64 = green_test_helper_sched(k)
+    assert s != 0u64
+    while std.rt.atomic_load_at<u64>(s + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire) < min_waits {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+}
+
+test "green helpers: process with three idle helpers exits at once with its status" {
+    if !green_tests_ready("helper_exit_idle") { return }
+    let t0: u64 = std.rt.monotonic_ns()
+    let (status, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        assert green_helpers_ensure() == 3u64
+        for k in 0..3u64 {
+            green_test_wait_helper_idle(k, 1u64)
+        }
+        // Call libc `exit(42)` so the full process exit path (atexit handlers included) runs.
+        provide { GreenTestExitSys } { GreenTestExitSys.exit(42i32) }
+    })
+    let elapsed_ns: u64 = std.rt.monotonic_ns() - t0
+    assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 42i32
+    assert elapsed_ns < 2_000_000_000u64
+}
+
+test "green helpers: width 4 starts three distinct helper threads and concurrent calls share them" {
+    if !green_tests_ready("helper_width_4") { return }
+    // 1. Single caller: 3 distinct non-caller thread IDs; second call returns same count & adds no threads.
+    let (st1, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        let t_before: u64 = green_test_proc_threads()
+        assert t_before == 1u64
+        assert green_helpers_ensure() == 3u64
+        let me: u64 = pool_tid()
+        let tid0: u64 = rt_load_u64(green_test_helper_sched(0u64), GSCHED_OWNER_TID)
+        let tid1: u64 = rt_load_u64(green_test_helper_sched(1u64), GSCHED_OWNER_TID)
+        let tid2: u64 = rt_load_u64(green_test_helper_sched(2u64), GSCHED_OWNER_TID)
+        assert tid0 != 0u64 && tid1 != 0u64 && tid2 != 0u64
+        assert tid0 != me && tid1 != me && tid2 != me
+        assert tid0 != tid1 && tid0 != tid2 && tid1 != tid2
+        let t_after1: u64 = green_test_proc_threads()
+        assert t_after1 == 4u64
+        assert green_helpers_ensure() == 3u64
+        assert green_test_proc_threads() == 4u64
+    })
+    assert st1 == 0i32
+
+    // 2. Four threads calling green_helpers_ensure() at once: all get 3, only 3 helper threads exist.
+    let (st2, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        let _ = rt_sanitize_flags()
+        let go = SpikeProbe {}
+        let arrived = SpikeProbe {}
+        let go_a: u64 = spike_probe_addr(go)
+        let arrived_a: u64 = spike_probe_addr(arrived)
+        let outs: u64 = rt_alloc(32u64)
+        let ctxs: u64 = rt_alloc(96u64)
+        for i in 0..4u64 {
+            std.rt.atomic_store_at<u64>(outs + i * 8u64, 0u64, std.sync.Ordering.Relaxed)
+            let c: u64 = ctxs + i * 24u64
+            rt_store_u64(c, 0u64, go_a)
+            rt_store_u64(c, 8u64, arrived_a)
+            rt_store_u64(c, 16u64, outs + i * 8u64)
+        }
+        let fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.ensure_race_entry()) }
+        let tids: [u64; 4] = [0u64; 4]
+        for i in 0..4u64 {
+            let tid: u64 = 0u64
+            assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(fp), thread_ptr(ctxs + i * 24u64)) } == 0i32
+            tids[i] = tid
+        }
+        while std.rt.atomic_load_at<u32>(arrived_a, std.sync.Ordering.Acquire) < 4u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        std.rt.atomic_store_at<u32>(go_a, 1u32, std.sync.Ordering.Release)
+        for i in 0..4u64 {
+            assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tids[i]), std.Option.None) } == 0i32
+            assert std.rt.atomic_load_at<u64>(outs + i * 8u64, std.sync.Ordering.Acquire) == 4u64
+        }
+        assert green_helpers_ensure() == 3u64
+        assert green_test_proc_threads() == 4u64
+        rt_free(ctxs)
+        rt_free(outs)
+    })
+    assert st2 == 0i32
+}
+
+test "green helpers: width 1 starts no helper threads" {
+    if !green_tests_ready("helper_width_1") { return }
+    let (st, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("1")
+        let t0: u64 = green_test_proc_threads()
+        assert t0 == 1u64
+        assert green_helpers_ensure() == 0u64
+        assert green_helpers_ensure() == 0u64
+        assert green_test_proc_threads() == t0
+    })
+    assert st == 0i32
+}
+
+test "green helpers: thread creation failure, sched failure, tight budget, and failed array alloc" {
+    if !green_tests_ready("helper_failures") { return }
+    // A. Thread creation fails on 2nd helper -> count is 1, failed attempt's budget unit is back.
+    let (st_spawn, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        let _ = rt_sanitize_flags()
+        let page: u64 = pool_page()
+        assert page != 0u64 && green_publish(page)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_HELPER_SPAWN_OFF, 2u64, std.sync.Ordering.SeqCst)
+        assert green_helpers_ensure() == 1u64
+        assert std.rt.atomic_load_at<u64>(page + GREEN_FAULT_HELPER_SPAWN_OFF, std.sync.Ordering.Acquire) == 0u64
+        assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst) == 1u64
+    })
+    assert st_spawn == 0i32
+
+    // B. Helper startup fails in green_sched_new() -> reports boot, count is 0, exits and returns budget unit.
+    let (st_sched, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        let _ = rt_sanitize_flags()
+        let page: u64 = pool_page()
+        assert page != 0u64 && green_publish(page)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_HELPER_SCHED_OFF, 1u64, std.sync.Ordering.SeqCst)
+        assert green_helpers_ensure() == 0u64
+        let deadline: u64 = std.rt.monotonic_ns() + 1_000_000_000u64
+        while std.rt.monotonic_ns() < deadline {
+            if pool_reap_retired(page) > 0u64 { break }
+            if std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst) == 0u64 { break }
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst) == 0u64
+    })
+    assert st_sched == 0i32
+
+    // C. Budget of 2 units set before either pool has started -> 1 helper (slot 0 + 1 helper = 2).
+    let (st_budget, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        let _ = rt_sanitize_flags()
+        let page: u64 = pool_page()
+        assert page != 0u64 && pool_state() == POOL_IDLE
+        std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 2u64, std.sync.Ordering.SeqCst)
+        assert green_helpers_ensure() == 1u64
+        assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst) == 1u64
+    })
+    assert st_budget == 0i32
+
+    // D. Failed array allocation gives 0 and wakes a waiting second caller parked on state 1.
+    let (st_arr, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        let _ = rt_sanitize_flags()
+        let page: u64 = pool_page()
+        assert page != 0u64 && green_publish(page)
+        let hook: u64 = rt_alloc(16u64)
+        std.rt.atomic_store_at<u32>(hook + 0u64, 0u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(hook + 4u64, 0u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_HELPER_INIT_HOOK_OFF, hook, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_HELPER_ALLOC_OFF, 1u64, std.sync.Ordering.SeqCst)
+
+        let out1 = SpikeProbe {}
+        let out2 = SpikeProbe {}
+        let ctx1: u64 = rt_alloc(24u64)
+        let ctx2: u64 = rt_alloc(24u64)
+        rt_store_u64(ctx1, 0u64, 0u64)
+        rt_store_u64(ctx1, 8u64, 0u64)
+        rt_store_u64(ctx1, 16u64, spike_probe_addr(out1))
+        rt_store_u64(ctx2, 0u64, 0u64)
+        rt_store_u64(ctx2, 8u64, 0u64)
+        rt_store_u64(ctx2, 16u64, spike_probe_addr(out2))
+
+        let fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.ensure_race_entry()) }
+        let t1: u64 = 0u64
+        let t2: u64 = 0u64
+        assert provide { ThreadSys } { ThreadSys.create(mut t1, std.Option.None, thread_ptr(fp), thread_ptr(ctx1)) } == 0i32
+        while std.rt.atomic_load_at<u32>(hook + 0u64, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        // Thread 1 now holds state 1; start thread 2 so it parks on GTBL_HELPERS_STATE_OFF.
+        assert provide { ThreadSys } { ThreadSys.create(mut t2, std.Option.None, thread_ptr(fp), thread_ptr(ctx2)) } == 0i32
+        let nap = SpikeProbe {}
+        park_u32_timeout_raw(spike_probe_addr(nap), 0u32, 15_000_000u64)
+        // Release thread 1: array alloc fails, state becomes 2 with count 0, thread 2 wakes.
+        std.rt.atomic_store_at<u32>(hook + 4u64, 1u32, std.sync.Ordering.Release)
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(t1), std.Option.None) } == 0i32
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(t2), std.Option.None) } == 0i32
+        assert std.rt.atomic_load_at<u64>(spike_probe_addr(out1), std.sync.Ordering.Acquire) == 1u64
+        assert std.rt.atomic_load_at<u64>(spike_probe_addr(out2), std.sync.Ordering.Acquire) == 1u64
+        assert green_helpers_ensure() == 0u64
+        rt_free(ctx1)
+        rt_free(ctx2)
+        rt_free(hook)
+    })
+    assert st_arr == 0i32
+}
+
+test "green helpers: idle helper stays asleep when compute and blocking pools are quiet" {
+    if !green_tests_ready("helper_idle_quiet") { return }
+    let (st, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        assert green_helpers_ensure() == 1u64
+        green_test_wait_helper_idle(0u64, 1u64)
+        let h0: u64 = green_test_helper_sched(0u64)
+        let w0: u64 = std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
+        let nap = SpikeProbe {}
+        park_u32_timeout_raw(spike_probe_addr(nap), 0u32, 1_000_000_000u64)
+        let w1: u64 = std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
+        assert w1 >= w0 && (w1 - w0) <= 5u64
+    })
+    assert st == 0i32
 }
