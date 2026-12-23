@@ -1,0 +1,8 @@
+/// Blood tasks against Go on one TCP protocol: the servers, the load client and the runner.
+/// Linux x86-64. Opt-in: not a workspace member, and no CI job runs it. See README.md.
+Package {
+    name: "net-tasks-bench"
+    src: "."
+    entry: "bench.net.main"
+    ffi: Ffi { symbols: ["clock_gettime", "sched_setaffinity"] }
+}
