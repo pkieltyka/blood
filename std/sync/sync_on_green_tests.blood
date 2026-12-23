@@ -1763,7 +1763,7 @@ priv fn sog_run_close_storm(cap: u64, per: u64) needs { std.test.Asserts } {
 
 /// Starts once every consumer has its own `Receiver`, then receives as [[rx_consume]] does until the
 /// channel is closed or `quota` items are taken, letting the other consumers run between items.
-priv fn sog_rx_consume(job: RxJob) -> MpmcOut {
+priv fn sog_rx_consume(seen_m: Mutex<Vec<u64>>, job: RxJob) -> MpmcOut {
     let local: Vec<u64> = Vec.new<u64>();
     let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
     if job.linear {
@@ -1784,7 +1784,7 @@ priv fn sog_rx_consume(job: RxJob) -> MpmcOut {
         Receiver.release<u64>(move r);
     }
     let count = local.len();
-    rx_record(job, local);
+    record_seen(seen_m, local);
     MpmcOut { count, sum: 0u64, xsum: 0u64, errs: 0u64 }
 }
 
@@ -1808,9 +1808,6 @@ priv fn sog_run_rx_mpmc(cap: u64, per: u64, linear: bool) needs { std.tasks.Task
     let keep_l = ch_l.sink();
     let job = RxJob {
         id: 0u64, producers, per, chan_a,
-        seen_sa: mutex_state_addr<Vec<u64>>(seen_m),
-        seen_oa: mutex_owner_addr<Vec<u64>>(seen_m),
-        seen_va: mutex_value_addr<Vec<u64>>(seen_m),
         ready_a: atomic_addr_of(ready), done_a: atomic_addr_of(done), ticket_a: atomic_addr_of(tickets),
         need: consumers.to_u32(), quota: 0u64, linear,
     };
@@ -1819,7 +1816,7 @@ priv fn sog_run_rx_mpmc(cap: u64, per: u64, linear: bool) needs { std.tasks.Task
             sog_assert_green();
             let mine = job;
             mine.quota = if i == 0u64 { 10u64 } else { 0u64 };
-            sog_rx_consume(mine)
+            sog_rx_consume(seen_m, mine)
         } for i in 0u64..consumers];
         // `need: 0` turns off `rx_produce`'s start barrier, which spins and would hold the carrier.
         let tx = [fork {

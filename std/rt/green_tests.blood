@@ -74,9 +74,9 @@ priv fn green_test_prof_site_count(tbl: u64, site: u64, elem_size: u64) -> u64 {
 @c_fn("green_test_prof_peer_carrier_entry")
 priv fn green_test_prof_peer_carrier_entry(ctx: u64) -> u64 {
     if ctx == 0u64 || !std.os.linux() { return 0u64 }
-    let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_FULL_BYTES)
+    let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_BYTES)
     if site_tbl == 0u64 { return 0u64 }
-    zero_bytes(site_tbl, PROF_SITE_TBL_FULL_BYTES)
+    zero_bytes(site_tbl, PROF_SITE_TBL_BYTES)
     prof_table_insert(site_tbl, 0x5678u64, 16u64, 55u64, 880u64)
     let prev_tbl: u64 = tls_get(TLS_PROF_SITES)
     tls_set(TLS_PROF_SITES, site_tbl)
@@ -3297,12 +3297,12 @@ test "green profiler: pause keeps TLS_PROF_SITES while carrier exit flushes site
     if !green_tests_ready("prof_counters_only") { return }
     let (st, _) = green_test_child(|| -> () {
         // Enable scalar counters only (clear PROF_CTL_SITES so runtime allocs do not perturb site_tbl)
-        // and allocate a full-size site table (`PROF_SITE_TBL_FULL_BYTES`).
+        // and allocate a full-size site table (`PROF_SITE_TBL_BYTES`).
         let prev_ctl: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Acquire)
         std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), PROF_CTL_COUNTERS, std.sync.Ordering.SeqCst)
-        let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_FULL_BYTES)
+        let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_BYTES)
         assert site_tbl != 0u64
-        zero_bytes(site_tbl, PROF_SITE_TBL_FULL_BYTES)
+        zero_bytes(site_tbl, PROF_SITE_TBL_BYTES)
         prof_table_insert(site_tbl, 0x1234u64, 8u64, 77u64, 616u64)
         let prev_tbl: u64 = tls_get(TLS_PROF_SITES)
         tls_set(TLS_PROF_SITES, site_tbl)

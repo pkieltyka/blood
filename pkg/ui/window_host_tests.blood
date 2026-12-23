@@ -1251,7 +1251,7 @@ test "Retina backing-scale sync_next_present, same-size live_relayout_cb Paint, 
         assert sync_pos > 0 && disp_pos > sync_pos
 
         // 3. Linux push_locked coalesces consecutive EV_RESIZE entries and blood_ui_poll_live clamps <= 16384.0f.
-        let p_ix = lin_c.find("static bool push_core_locked(") ?? 0
+        let p_ix = lin_c.find("static bool push_ring_locked(") ?? 0
         let p_end = lin_c.find("static bool flush_quit_locked(") ?? 0
         assert p_ix > 0 && p_end > p_ix
         let p_body: str = lin_c[p_ix..p_end].clone()
@@ -1449,6 +1449,68 @@ test "HostText measures UTF-8 lines and wraps with 0 heap allocs, and Linux ui_t
         let built = run(["clang-23", "-std=c23", "-Wall", "-Wextra", "-Werror", "-DUI_LINUX_HAS_TEXT=1", "-DUI_LINUX_HAS_WGPU=0", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac", "pkg/ui/linux/wgpu_linux.c", cpath, "-lm", "-o", bpath.clone()])?
         assert built.status is std.sys.Exit.Code { code: 0 }
         let ran = run([bpath])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "Linux and Windows draw the last line when a word fits but the next space does not" {
+    let os = std.os.target_os()
+    if os != 0u8 && os != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_wrap_space")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let src = td.join("wrap.c")?
+        let bin = td.join(host_bin_name("wrap"))?
+        std.sys.write_text(src, r##"#ifdef _WIN32
+#include "pkg/ui/win/ui_win.h"
+#else
+#include "pkg/ui/linux/ui_linux.h"
+#endif
+
+int main(void) {
+    UiText *t = ui_text_create(1.0f);
+    float metrics[4];
+    if (!t || !ui_text_font_metrics(t, 20.0f, UI_FACE_MONO, metrics)) return 1;
+    float pitch = metrics[0] + metrics[1] + metrics[2];
+    const uint8_t text[] = "xx xx xxx";
+    float width = ui_text_measure(t, 1.0f, text, 5, 20.0f, UI_FACE_MONO, NULL, 0);
+    float space = ui_text_measure(t, 1.0f, text + 5, 1, 20.0f, UI_FACE_MONO, NULL, 0);
+    if (!(width > 0 && space > 0)) return 2;
+
+    // A second space stays on the next line when the first fits and becomes the break.
+    for (int fit = 0; fit <= 1; fit++) {
+        const uint8_t *bytes = fit ? (const uint8_t *)"xx xx  xxx" : text;
+        TextRun run = { .rect = {0, 0, width + (fit + 0.5f) * space, 2.5f * pitch},
+                        .face = UI_FACE_MONO, .size_milli = 20 * 16, .rgba = {255, 255, 255, 255},
+                        .byte_len = sizeof(text) - 1 + fit };
+        GlyphInst out[10];
+        ClipRect clip;
+        uint32_t clips = 0;
+        uint32_t n = ui_text_shape(t, &run, 1, bytes, run.byte_len, false, out, 0, 10, &clip, &clips, 1, 0);
+        if (n != 7 || out[3].pos[1] != out[0].pos[1] || out[4].pos[1] <= out[3].pos[1]) return 3;
+        if ((out[4].pos[0] > out[0].pos[0]) != (fit == 1)) return 4;
+    }
+    ui_text_destroy(t);
+    return 0;
+}"##)?
+        let args: Vec<str> = ["-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", src, "-o", bin.clone()]
+        if os == 0u8 {
+            let flags = run(["pkg-config", "--cflags", "--libs", "freetype2", "harfbuzz", "fontconfig"])?
+            if !(flags.status is std.sys.Exit.Code { code: 0 }) { return }
+            args.push("-DUI_LINUX_HAS_WGPU=0")
+            args.push("pkg/ui/linux/text_linux.c")
+            args.push("pkg/ui/linux/wgpu_linux.c")
+            for f in std.text.split_whitespace(flags.stdout) { args.push(f.clone()) }
+            args.push("-lm")
+        } else {
+            args.push("pkg/ui/win/text_win.c")
+            args.push("-ldwrite")
+            args.push("-lole32")
+            args.push("-luser32")
+        }
+        let built = host_cc_run(args)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run([bin])?
         assert ran.status is std.sys.Exit.Code { code: 0 }
     }
 }
@@ -1840,7 +1902,9 @@ test "ios Surface.frame builds spliced fb.text on active IME preedit and forward
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let ios_b: str = std.sys.Fs.read_text("pkg/ui/ios/surface.blood")?
         assert ios_b.contains("let frame_text: [u8] = if fb.text.len() > 0u64 { fb.text.view_of() } else { s.window.slab.v.decl.bytes.view_of() }")
-        assert ios_b.contains("fb.runs.view_of(), frame_text,")
+        assert ios_b.contains("let runs_out: [ui.engine.TextRun] = if use_expanded { s.expanded_runs.view_of() } else { fb.runs.view_of() }")
+        assert ios_b.contains("runs_out, frame_text,")
+        assert !ios_b.contains("runs_out, s.window.slab.v.decl.bytes.view_of()")
         assert !ios_b.contains("fb.runs.view_of(), s.window.slab.v.decl.bytes.view_of()")
     }
 }
@@ -2132,7 +2196,7 @@ test "Window.watch_fd and FdWake fail closed on headless/negative/invalid handle
         if sh.is_open() {
             assert sh.watch_fd(-1i32) is Option.None
             assert sh.watch_fd(-1i32, 77u32) is Option.None
-            if std.os.target_os() != 1u8 {
+            if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 {
                 assert sh.watch_fd(0i32) is Option.None
                 assert sh.watch_fd(0i32, 77u32) is Option.None
             } else {
