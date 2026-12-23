@@ -1,0 +1,182 @@
+/// A server's accept loop on top of [[std.tasks.spawn_each]].
+namespace std;
+
+/// A server: accepts connections on `listener` and calls `handle(conn)` for each in a task of its
+/// own, at most `max_connections` at a time. The connection is closed when `handle` returns. An echo
+/// server:
+///
+/// ```blood
+/// let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8080u16), std.sys.ListenOptions { backlog: 4096 })?
+/// defer std.sys.Net.close_quiet(move listener)
+/// std.sys.Net.serve_each(listener, 10_000u64) { conn =>
+///     let _ = try {
+///         let buf = std.bytes.Bytes.new()
+///         while std.sys.Net.recv(conn, mut buf)? > 0u64 { std.sys.Net.send(conn, buf.view_of())?; buf.clear() }
+///     }
+/// }?
+/// ```
+///
+/// - **Limit.** With `max_connections` handlers running, nobody accepts. Further clients wait in the
+///   listener's backlog until a handler returns.
+/// - **Stop.** Another task cancels the scope that `serve_each` is called in, with its
+///   [[std.tasks.scope_token]]. Where [[std.tasks.GreenTasks]] runs on green threads, that wakes a
+///   waiting accept at once, and the waiting socket calls of the handlers fail `ECANCELED`. Elsewhere
+///   the point about `PoolTasks` below applies. `serve_each` returns when all handlers have ended.
+///   The listener stays open, and another process that shares it goes on accepting.
+/// - **Stop gently.** With a `grace` time the cancel only stops accepting. The handlers have that long
+///   to finish, then they are cancelled too. This server stops when `stop` is set:
+///
+///   ```blood
+///   fn serve_until(listener: std.os.Fd, stop: std.sync.WaitFlag) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+///       let ended = scope {
+///           let server = std.tasks.scope_token()
+///           let stopper = fork { if stop.wait_cancel(.None) { server.cancel() } }
+///           let r = try std.sys.Net.serve_each(listener, 10_000u64, std.time.seconds(10)) { conn => serve(conn) }
+///           server.cancel()   // ends `stopper` after an accept error
+///           stopper.join_ok()
+///           r
+///       }
+///       ended?
+///   }
+///   ```
+///
+///   Nothing cancels the handlers before the grace time ends, so let a second stop signal end the
+///   process. The time runs from the cancel only: after an accept error the handlers finish without a
+///   limit. It needs a task that runs beside the loop, so `grace` fails `IoKind.Invalid` under
+///   [[std.tasks.Tasks.Deterministic]], inside an `@export`, and when no thread can start.
+/// - **Stop under [[std.tasks.PoolTasks]],** and under `GreenTasks` where that runs on `PoolTasks`,
+///   such as on macOS and Windows. A cancel does not wake a blocked accept or `recv`. The
+///   accept ends with the next connection, which is closed unanswered. To end it without one:
+///   - Make the listener non-blocking with [[std.sys.Net.set_nonblocking]]. The loop then looks for a
+///     cancel every 10 ms. On macOS and Windows a connection starts in the listener's mode, so call
+///     `set_nonblocking(conn, false)` first in `handle`.
+///   - On Linux only, a receive timeout on the listener works too ([[std.sys.Net.set_timeouts]]). The
+///     loop looks once per timeout and pauses 10 ms before it accepts again. Each connection starts
+///     with the listener's timeouts, so a quiet client would be cut off after the same time: set the
+///     connection's own timeouts first in `handle`.
+///
+///   Both also apply to every other process that shares the listener. Connections need timeouts of
+///   their own in any case: the cancel after a grace time does not wake a handler blocked in `recv`
+///   either, and the server can outlast it.
+/// - **Slow clients.** A handler waits for its client without a limit. [[std.sys.Net.set_timeouts]]
+///   limits each single wait, so a client that sends or takes one byte in time, again and again,
+///   still keeps its handler. For a deadline on the whole request, put its calls into
+///   `with_timeout(std.time.seconds(30)) { ... }` on green threads.
+/// - **Order on `GreenTasks`.** A new connection is accepted, and its handler runs to its first wait,
+///   before tasks that are ready already. While more connections are waiting, that is up to 64 in a
+///   row, so do not compute long before the first `recv`. A single new client costs the others one
+///   accept and its first request.
+/// - **Errors.** `handle` cannot fail and handles its own errors. An accept that fails because the
+///   client is already gone is skipped. When descriptors or memory run out, the loop silently tries
+///   again every 10 ms: running handlers go on, and new clients wait in the backlog or time out.
+///   Keep `max_connections` below the open-file limit, minus what the handlers open, to avoid it.
+///   Any other accept error stops the loop and is raised after the last handler ends.
+/// - **Traps.** A trap in `handle` ends the program. Inside a recoverable `@export` it ends the server
+///   instead, and that connection stays open, because a trap skips every close and `defer`. Repeated
+///   traps use up the descriptors of the host process.
+/// - **Why not a loop of accept and `fork`.** A `fork` cannot move the connection into its task, so
+///   the loop would stay its owner. The loop would also keep a handle, about 100 bytes, for every
+///   connection until the server ends.
+/// - **Tested** on Linux only.
+pub fn std.sys.Net.serve_each(listener: std.os.Fd, max_connections: u64, grace: std.time.Duration = std.time.Duration { ns: 0 }, handle: |std.os.Fd| -> () from {}) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } requires max_connections > 0u64 {
+    if grace.ns > 0 { serve_grace(listener, max_connections, grace.ns.to_u64(), handle)? } else { serve_run(listener, max_connections, std.rt.exchange_scope(.None), handle)? }
+}
+
+/// The handlers run under `hard`, which no scope encloses. A helper task passes the caller's cancel on to it after `grace_ns`.
+priv fn serve_grace(listener: std.os.Fd, max_connections: u64, grace_ns: u64, handle: |std.os.Fd| -> () from {}) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    // The test that `spawn_each` uses: there a trap would skip the end of this function, and leave the helper and `hard` behind.
+    if std.rt.fibers_active() || std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    let hard = std.tasks.CancelSource.new()
+    let ended = std.sync.WaitFlag.new()
+    let began = std.sync.WaitFlag.new()
+    let forked = std.sync.Atomic.new<u64>(0u64)
+    let inline = std.sync.Atomic.new<u64>(0u64)
+    let me = std.perf.thread_id()
+    let result: Option<std.sys.IoError> = scope {
+        let helper = fork { serve_hard_stop(hard, grace_ns, me, forked, inline, began, ended) }
+        forked.store(1u64, std.sync.Ordering.Release)
+        let r: Option<std.sys.IoError> = if !began.wait_cancel(.None) { .None } else if inline.load(std.sync.Ordering.Acquire) != 0u64 { .Some(std.sys.io(std.sys.IoKind.Invalid, "")) } else {
+            try { serve_run(listener, max_connections, hard.token(), handle)?; .None } catch { e => .Some(e) }
+        }
+        ended.notify_all()
+        helper.join_ok()
+        r
+    }
+    std.tasks.CancelSource.close(move hard)
+    if result is .Some(e) { fail e }
+}
+
+/// The helper of `serve_grace`: cancels `hard` when the scope was cancelled `grace_ns` ago and the loop has not `ended`.
+priv fn serve_hard_stop(hard: std.tasks.CancelSource, grace_ns: u64, loop_thread: u64, forked: std.sync.Atomic<u64>, inline: std.sync.Atomic<u64>, began: std.sync.WaitFlag, ended: std.sync.WaitFlag) {
+    // Run on the loop's own thread, it would wait there for a cancel, and the loop would never run.
+    // Only green tasks take turns on one thread, and those start after `fork` has returned. A `fork`
+    // of the native `Tasks.Deterministic` runs this before it returns, on a carrier too.
+    if std.perf.thread_id() == loop_thread && (forked.load(std.sync.Ordering.Acquire) == 0u64 || !std.rt.green_on_carrier()) { inline.store(1u64, std.sync.Ordering.Release) }
+    began.notify_all()
+    if inline.load(std.sync.Ordering.Acquire) != 0u64 || ended.wait_cancel(.None) { return }
+    // The scope is cancelled. That does not end this second wait.
+    if !ended.wait_timeout(grace_ns) { hard.cancel() }
+}
+
+priv fn serve_run(listener: std.os.Fd, max_connections: u64, handlers: std.tasks.CancelToken, handle: |std.os.Fd| -> () from {}) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    // In this frame and not on the heap: a trap inside a recoverable `@export` skips every release.
+    let fatal = std.sync.Mutex.new<Option<std.sys.IoError>>(.None)
+    std.rt.spawn_each_in<std.os.Fd>(handlers, max_connections, || -> Option<std.os.Fd> { serve_next(listener, fatal) }, |move conn: std.os.Fd| -> () {
+        std.sys.Net.close_quiet(move conn)
+    }, handle)
+    if std.sync.Mutex.into_inner(move fatal) is .Some(e) { fail e }
+}
+
+/// The next connection, or `.None` to stop: the scope is cancelled, or accept failed for good, which `fatal` then holds.
+priv fn serve_next(listener: std.os.Fd, fatal: std.sync.Mutex<Option<std.sys.IoError>>) -> Option<std.os.Fd> needs { std.tasks.Tasks, std.sys.Net } {
+    loop {
+        if std.tasks.scope_cancelled() { return .None }
+        try {
+            let conn = std.sys.Net.accept(listener)?
+            // The connection that woke an accept after a cancel gets no handler.
+            if std.tasks.scope_cancelled() { std.sys.Net.close_quiet(move conn); return .None }
+            return .Some(move conn)
+        } catch {
+            e => {
+                if std.tasks.scope_cancelled() { return .None }
+                match serve_accept_error(e) {
+                    .Skip => (),
+                    // The sleep fails only on a cancel.
+                    .Wait => if try { std.tasks.sleep(std.time.millis(SERVE_BUSY_MS))? } is .Err(_) { return .None },
+                    .Stop => { fatal.with { mut v => v = .Some(e.clone()) }; return .None },
+                }
+            }
+        }
+    }
+}
+
+priv const SERVE_BUSY_MS: i64 = 10
+
+@derive(std.Eq, Copy)
+priv enum ServeError { Skip, Wait, Stop }
+
+/// What an accept error means for the server, after accept(2) and the network errors it lists:
+///
+/// - `Skip`: this one client is gone, and its error came out of accept (on Windows
+///   as `ECONNRESET`). Only errors that use up one waiting connection each belong here, because
+///   nothing pauses between them.
+/// - `Wait`: nothing to accept now (accept timeout or non-blocking listener), no descriptors or
+///   memory for now, or a firewall rule (`EPERM`), which can also be permanent.
+/// - `Stop`: the listener does not work, or the code is unknown. `ENOTSUP` is here although accept(2)
+///   lists it as a network error too: it also means a socket that can never accept.
+priv fn serve_accept_error(e: std.sys.IoError) -> ServeError {
+    match e.kind {
+        std.sys.IoKind.WouldBlock | std.sys.IoKind.Denied | std.sys.IoKind.TimedOut => .Wait,
+        std.sys.IoKind.Other { code } => {
+            // Names that this system lacks are -1 in the lists.
+            if code <= 0i32 { return .Stop }
+            for c in SERVE_CLIENT_GONE { if code == c { return .Skip } }
+            for c in SERVE_NO_ROOM { if code == c { return .Wait } }
+            .Stop
+        }
+        _ => .Stop,
+    }
+}
+
+priv const SERVE_CLIENT_GONE: [i32; 9] = [std.os.ECONNABORTED, std.os.ECONNRESET, std.os.EPROTO, std.os.ENETDOWN, std.os.ENOPROTOOPT, std.os.EHOSTDOWN, std.os.ENONET, std.os.EHOSTUNREACH, std.os.ENETUNREACH]
+priv const SERVE_NO_ROOM: [i32; 4] = [std.os.EMFILE, std.os.ENFILE, std.os.ENOBUFS, std.os.ENOMEM]

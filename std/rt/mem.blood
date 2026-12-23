@@ -888,6 +888,7 @@ pub const GREEN_OP_IO_WAIT: u64 = 7u64;
 pub const GREEN_OP_IO_CLOSE_BEGIN: u64 = 8u64;
 pub const GREEN_OP_IO_CLOSE_END: u64 = 9u64;
 pub const GREEN_OP_IO_TICK: u64 = 10u64;
+pub const GREEN_OP_YIELD_SECOND: u64 = 11u64;
 
 /// Direction flags and result codes for [[green_io_wait]].
 pub const GREEN_IO_READ: u32 = 1u32;

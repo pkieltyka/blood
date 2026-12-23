@@ -266,6 +266,9 @@ pub struct ScopeFrame {
     priv sched: u64 = 0u64
     /// True only on the outermost `GreenTasks` scope that created and entered `sched`.
     priv owns_carrier: bool = false
+    /// On a green carrier, a forked child runs at once and its forker directly after it, ahead of
+    /// every other ready task ([[spawn_each_scoped]]). No other layer reads it.
+    priv fork_first: bool = false
     priv _pin: std.Pinned
 }
 /// `{ prev, cancel cell, live cell }`, written only through its address; `@interior_mut` so a
@@ -2394,11 +2397,12 @@ priv fn green_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     } else {
         let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
     }
-    if !std.rt.green_sched_spawn_parts(frame.sched, live_addr, code, env, pay) {
+    if !std.rt.green_sched_spawn_parts(frame.sched, live_addr, code, env, pay, frame.fork_first) {
         let _ = cell_add(frame.live, std.rt.LIVE_DONE, std.sync.Ordering.AcqRel)
         std.rt.scope_oom_trap()
     }
     let _ = std.u64.black_box(env)
+    if frame.fork_first { std.rt.green_yield_second() }
     live_addr | std.rt.TASK_ID_SCHED_GREEN
 }
 
@@ -3650,15 +3654,15 @@ pub fn for_n_unordered(n: u64, max_concurrency: u64, f: |u64| -> () from {}) nee
 priv const SPAWN_EACH_TRAP_POLL_NS: u64 = 10_000_000u64
 
 /// Runs each item that `next` returns in a task of its own, at most `max_concurrency` at a time,
-/// until `next` returns `.None`. Returns once every task has ended. This is a server's accept loop:
+/// until `next` returns `.None`. Returns once every task has ended. For a server that accepts
+/// connections, use [[std.sys.Net.serve_each]]. This runs every job that comes out of a channel until
+/// the channel is closed:
 ///
 /// ```blood
-/// spawn_each<std.os.Fd>(1000u64, || -> Option<std.os.Fd> {
-///     try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
-/// }, |move conn: std.os.Fd| -> () {
-///     std.sys.Net.close_quiet(move conn)
-/// }, |conn: std.os.Fd| -> () {
-///     serve(conn)
+/// spawn_each<u64>(8u64, || -> Option<u64> {
+///     try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+/// }, |move _job: u64| -> () {}, |job: u64| -> () {
+///     work(job)
 /// })
 /// ```
 ///
@@ -3677,12 +3681,31 @@ priv const SPAWN_EACH_TRAP_POLL_NS: u64 = 10_000_000u64
 ///   tasks then have no thread and the program hangs ([[GreenTasks]] has no such limit where it
 ///   runs on green threads). The native [[Tasks.Deterministic]] runs one item at a time.
 ///   [[GreenTasks]] suits many items that wait.
+/// - **Order on GreenTasks.** A new task runs at once, before tasks that are ready already. After 64
+///   items in a row whose `next` did not wait, the ready tasks get their turn. So a `run` that
+///   computes long before its first wait delays them up to 64 times that long.
 /// - **Inside a recoverable `@export`** the loop wakes 100 times a second while `next` waits, to
 ///   notice a task that trapped. It then cancels the others and raises the trap once `next`
 ///   returns (unless `next` itself trapped or wakes on cancel).
 pub fn spawn_each<T: ?Discard + std.Portable>(max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
-    let parent = Tasks.scope_context(.None)
-    if Tasks.is_cancelled(parent) { return }
+    spawn_each_scoped<T>(Tasks.scope_context(.None), max_concurrency, next, finish, run)
+}
+
+/// [[spawn_each]] with two scopes, for a server that stops accepting and lets its tasks finish:
+/// `next` runs under the calling scope, `run` and `finish` under the scope that `handlers` names.
+/// Cancelling the calling scope ends the loop and leaves the running tasks alone. When `handlers`
+/// encloses the call, cancelling it ends them and the loop. When it does not, cancelling it reaches
+/// the tasks but does not wake a waiting `next`: the loop ends with the next item, which is still run
+/// and finished. Nothing else cancels the tasks then, and the call returns only after they have
+/// ended by themselves.
+pub fn std.rt.spawn_each_in<T: ?Discard + std.Portable>(handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
+    spawn_each_scoped<T>(handlers, max_concurrency, next, finish, run)
+}
+
+/// The loop of [[spawn_each]] and [[std.rt.spawn_each_in]]. Only a function of `std.tasks` may call the scope operations of `Tasks`.
+priv fn spawn_each_scoped<T: ?Discard + std.Portable>(handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
+    let caller = Tasks.scope_context(.None)
+    if Tasks.is_cancelled(caller) || Tasks.is_cancelled(handlers) { return }
     // One slot, so a job that ran inline inside `Tasks.fork` never waits here.
     let more = std.sync.Channel.new<bool>(1u64)
     let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
@@ -3702,13 +3725,20 @@ pub fn spawn_each<T: ?Discard + std.Portable>(max_concurrency: u64, next: || -> 
         })
         if ccode != 0u64 { std.rt.unwind_cleanup_push(cleanup_at, ccode, if cpay == 0u64 { 0u64 } else { cenv }) }
     }
-    let frame = Tasks.scope_enter(parent, .Some(max_concurrency))
+    // A frame of the loop's own around every `next`, so that a trap can cancel a waiting one.
+    let accept = Tasks.scope_enter(caller, .None)
+    let accepting = Tasks.token(accept)
+    let frame = Tasks.scope_enter(handlers, .Some(max_concurrency))
     frame.on_exit = .Drain
+    // Otherwise each item costs two rounds of a carrier's ready queue: one until its task runs, and
+    // one until the loop runs again.
+    frame.fork_first = true
     let live_addr = cell_addr(frame.live)
     let dispatch = Tasks.token(frame)
+    let at_once = 0u64
     loop {
         task_forget(Tasks.fork(frame, || -> () {
-            if Tasks.is_cancelled(dispatch) {
+            if Tasks.is_cancelled(accepting) || Tasks.is_cancelled(dispatch) {
                 let _ = more.send(false)
                 return
             }
@@ -3716,7 +3746,7 @@ pub fn spawn_each<T: ?Discard + std.Portable>(max_concurrency: u64, next: || -> 
             defer par_scope_exit(local)
             let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
             defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            let .Some(item) = next() else {
+            let .Some(item) = spawn_each_next<T>(accepting, next) else {
                 let _ = more.send(false)
                 return
             }
@@ -3724,9 +3754,16 @@ pub fn spawn_each<T: ?Discard + std.Portable>(max_concurrency: u64, next: || -> 
             run(item)
             finish(move item)
         }))
-        if !spawn_each_more(more, live_addr, dispatch) { break }
+        // On a carrier an answer is here already when `next` did not wait.
+        at_once = if frame.sched != 0u64 && more.len() > 0u64 { at_once + 1u64 } else { 0u64 }
+        if at_once == SPAWN_EACH_BURST {
+            at_once = 0u64
+            let _ = Tasks.yield_now(frame)
+        }
+        if !spawn_each_more(more, live_addr, dispatch, accepting) { break }
     }
-    par_scope_exit(frame)
+    let quiet = par_scope_exit_quiet(frame)
+    par_scope_exit(accept)
     if tracked {
         cell_store(chan_cell, 0u64, std.sync.Ordering.Release)
         std.rt.unwind_cleanup_pop(cleanup_at)
@@ -3734,13 +3771,27 @@ pub fn spawn_each<T: ?Discard + std.Portable>(max_concurrency: u64, next: || -> 
     let _ = std.u64.black_box(par_cleanup_addr(cleanup_node))
     let _ = std.u64.black_box(chan_cell_at)
     std.sync.Channel.release(move more)
+    task_box_check(quiet)
+}
+
+/// How many items whose `next` did not wait [[spawn_each_scoped]] starts on a carrier before every other
+/// ready task gets its turn.
+priv const SPAWN_EACH_BURST: u64 = 64u64
+
+/// Calls `next` in a scope of its own under `accepting`.
+priv fn spawn_each_next<T: ?Discard + std.Portable>(accepting: CancelToken, next: || -> Option<T> from {}) -> Option<T> needs { Tasks } {
+    let local = Tasks.scope_enter(accepting, .None)
+    defer par_scope_exit(local)
+    let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+    defer { let _ = Tasks.scope_context(.Some(displaced)) }
+    next()
 }
 
 /// The newest task's answer: whether it got an item. Inside a recoverable `@export` a task that
 /// traps in `next` never answers, and one that traps in `run` has answered already. So there this
 /// also looks for a trap on the scope's live word, after each answer and between them, and cancels
 /// the scope; the scope's exit then raises that trap.
-priv fn spawn_each_more(more: std.sync.Channel<bool>, live_addr: u64, dispatch: CancelToken) -> bool needs { Tasks } {
+priv fn spawn_each_more(more: std.sync.Channel<bool>, live_addr: u64, dispatch: CancelToken, accepting: CancelToken) -> bool needs { Tasks } {
     if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64 {
         return try { more.recv()? } catch { std.sync.ChannelClosed {} => false }
     }
@@ -3749,6 +3800,7 @@ priv fn spawn_each_more(more: std.sync.Channel<bool>, live_addr: u64, dispatch: 
         let (_, trap) = std.rt.pool_live_state(live_addr)
         if trap != 0u8 {
             Tasks.cancel(dispatch)
+            Tasks.cancel(accepting)
             return false
         }
         if answer is .Ok(got) { return got }
