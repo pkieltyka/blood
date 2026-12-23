@@ -2807,3 +2807,96 @@ test "net_wait_slice_deadline skips SO_RCVTIMEO only for macOS accept (b2184)" {
         net_b2184_check_preconnected(listener, raw, port, true)?;
     }
 }
+
+priv fn timeouts_err_kind(fd: std.os.Fd, recv: Option<std.os.Timespec>, send: Option<std.os.Timespec>) -> Option<std.sys.IoKind> needs { std.sys.Net } {
+    try { std.sys.Net.set_timeouts(fd, recv, send)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+}
+priv fn timeouts_ms(ms: i64) -> Option<std.os.Timespec> { .Some(std.os.Timespec { sec: ms / 1000i64, nsec: (ms % 1000i64) * 1_000_000i64 }) }
+
+/// The limit that the kernel holds for `raw`, in milliseconds rounded up, or 0 for none.
+priv fn timeouts_read_ms(raw: i32, is_send: bool) -> u64 {
+    match provide { std.os.Libc } { net_sock_timeout_end_ns(raw, is_send) } {
+        .Some(end) => { let now = std.rt.monotonic_ns(); if end > now { (end - now + 999_999u64) / 1_000_000u64 } else { 1u64 } }
+        .None => 0u64,
+    }
+}
+
+/// A `recv` on a silent connection and a `send` that nobody reads end at their limits.
+priv fn timeouts_end_waits() -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move b)
+    std.sys.Net.set_timeouts(a, timeouts_ms(30i64), timeouts_ms(60i64))?
+    let rx = std.bytes.Bytes.new()
+    let t0 = std.rt.monotonic_ns()
+    let recv_kind: Option<std.sys.IoKind> = try { let _ = std.sys.Net.recv(a, mut rx)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+    let t1 = std.rt.monotonic_ns()
+    let big = std.bytes.Bytes.with_capacity(65536u64)
+    for _ in 0..65536u64 { big.push_byte(1u8) }
+    let send_kind: Option<std.sys.IoKind> = try { for _ in 0..1000u64 { std.sys.Net.send(a, big.view_of())? }; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+    let t2 = std.rt.monotonic_ns()
+    let in_time = t1 - t0 >= 29_000_000u64 && t1 - t0 < 1_000_000_000u64 && t2 - t1 >= 59_000_000u64 && t2 - t1 < 2_000_000_000u64
+    recv_kind is .Some(.WouldBlock) && send_kind is .Some(.WouldBlock) && in_time
+}
+
+test "Net.Live set_timeouts sets, clears and refuses limits, and they end a waiting recv and send" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Net.Live } {
+        let s = std.sys.Net.socket(.V4, std.sys.SockKind.Stream)?
+        defer std.sys.Net.close_quiet(move s)
+        let raw = s.borrow().raw_fd()
+        std.sys.Net.set_timeouts(s, timeouts_ms(60_000i64), timeouts_ms(90_500i64))?
+        let (r, w) = (timeouts_read_ms(raw, false), timeouts_read_ms(raw, true))
+        assert r > 59_000u64 && r <= 60_000u64 && w > 89_500u64 && w <= 90_500u64
+        // Refused as a whole: the valid receive limit is not set either.
+        let invalid: Option<std.sys.IoKind> = .Some(std.sys.IoKind.Invalid)
+        for bad in [std.os.Timespec { sec: 0i64, nsec: 0i64 }, std.os.Timespec { sec: -1i64, nsec: 0i64 }, std.os.Timespec { sec: 0i64, nsec: -1i64 }, std.os.Timespec { sec: 0i64, nsec: 1_000_000_000i64 }] {
+            assert timeouts_err_kind(s, timeouts_ms(1000i64), .Some(bad)) == invalid
+        }
+        assert timeouts_read_ms(raw, false) > 59_000u64
+        std.sys.Net.set_timeouts(s, .None, .Some(std.os.Timespec { sec: 0i64, nsec: 1i64 }))?
+        // One nanosecond rounds up and does not become "no limit".
+        assert timeouts_read_ms(raw, false) == 0u64 && timeouts_read_ms(raw, true) > 0u64
+        std.sys.Net.set_timeouts(s, .None, .Some(std.os.Timespec { sec: std.i64.MAX, nsec: 0i64 }))?
+        assert timeouts_read_ms(raw, true) > 60_000u64
+        let bad: std.os.Fd = std.os.from_raw(-1i32)
+        defer { let _ = std.os.into_raw(move bad) }
+        assert timeouts_err_kind(bad, .None, .None) == .Some(std.sys.io_of(std.os.EBADF, "").kind)
+        assert timeouts_end_waits()?
+        assert provide { std.tasks.GreenTasks } { scope { try { timeouts_end_waits()? } catch { std.sys.IoError { .. } => false } } }
+    }
+}
+
+test "Net set_timeouts fails ENOTSUP on a layer that does not override it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet } {
+        let s = std.sys.Net.socket(.V4, std.sys.SockKind.Stream)?
+        defer std.sys.Net.close_quiet(move s)
+        assert timeouts_err_kind(s, timeouts_ms(10i64), .None) == .Some(std.sys.io_of(std.os.ENOTSUP, "").kind)
+    }
+}
+
+test "Net.set_timeouts: on Linux a connection starts with its listener's limits, and .None removes them" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Net.Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l)
+        std.sys.Net.set_timeouts(l, timeouts_ms(50i64), timeouts_ms(60_000i64))?
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        let s = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move s)
+        let raw = s.borrow().raw_fd()
+        // The kernel rounds a limit up to its clock tick.
+        let (r, w) = (timeouts_read_ms(raw, false), timeouts_read_ms(raw, true))
+        assert r > 0u64 && r <= 60u64 && w > 59_000u64 && w <= 60_010u64
+        let rx = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv(s, mut rx)?; false } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock })
+        std.sys.Net.set_timeouts(s, .None, .None)?
+        assert timeouts_read_ms(raw, false) == 0u64 && timeouts_read_ms(raw, true) == 0u64
+        std.sys.Net.send(c, [7u8])?
+        assert std.sys.Net.recv(s, mut rx)? == 1u64
+    }
+}

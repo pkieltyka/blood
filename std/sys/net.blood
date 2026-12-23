@@ -156,6 +156,18 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     fn set_mark(_fd: std.os.Fd, _mark: u32) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
+    /// Limits how long one `recv` and one `send` on socket `fd` wait; `.None` waits without a limit,
+    /// as a new socket does. A call that runs out of time fails `IoKind.WouldBlock`. Rounds up to
+    /// microseconds (milliseconds on Windows), and fails `IoKind.Invalid`, changing nothing, when a
+    /// limit is zero or negative. Every call sets both limits:
+    /// `set_timeouts(conn, .Some(std.os.Timespec { sec: 30, nsec: 0 }), .None)` limits `recv` to 30
+    /// seconds and removes a limit on `send`. The limits belong to the socket, so a process that
+    /// inherited it has them too. On Linux a connection starts with the limits of the listener it was
+    /// accepted from. Layers that do not override this op fail `std.os.ENOTSUP`; WASM
+    /// fails `std.os.ENOSYS`. Tested on Linux only.
+    fn set_timeouts(_fd: std.os.Fd, _recv: Option<std.os.Timespec>, _send: Option<std.os.Timespec>) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
     /// Connects an existing IPv4 (`AF_INET`) or IPv6 (`AF_INET6`) socket `fd` (stream or datagram)
     /// to `addr`, leaving `fd` open on failure (`std.os.connect_fd`). Completes `EINTR` via `poll`
     /// / `WSAPoll` and `SO_ERROR`; on a non-blocking socket, an in-progress handshake fails
@@ -300,13 +312,14 @@ priv fn net_push_unique_u32(mut out: Vec<u32>, addr: u32) {
 @overflow(trap)
 priv fn sys_net_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8")
 
-/// POSIX `getifaddrs(3)`, `freeifaddrs(3)`, and `setsockopt(2)` for `struct ip_mreq`.
+/// POSIX `getifaddrs(3)`, `freeifaddrs(3)`, and `setsockopt(2)` for `struct ip_mreq` and `struct timeval`.
 /// `shareable`: all three are thread-safe on Linux and Darwin.
 @target(os: "linux", os: "macos")
 priv shareable extern service NetHostSys {
     fn getifaddrs(mut ifap: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "getifaddrs";
     fn freeifaddrs(ifap: std.ffi.Ptr<u8>) = "freeifaddrs";
     fn setsockopt_mreq(fd: i32, level: i32, name: i32, value: NetIpMreq, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn setsockopt_timeval(fd: i32, level: i32, name: i32, value: NetTimeval, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
 }
 
 priv fn posix_local_addrs() -> Vec<u32> fails { std.os.Errno } {
@@ -348,6 +361,32 @@ priv fn posix_local_addrs() -> Vec<u32> fails { std.os.Errno } {
         cur = std.rt.dns_read_u64(cur, IFADDRS_OFF_NEXT)
     }
     out
+}
+
+/// C `struct timeval`. macOS has a 4-byte `usec` and 4 bytes of padding, which one little-endian `i64` fills alike.
+@derive(Copy)
+@repr(C)
+priv struct NetTimeval { sec: i64, usec: i64 }
+
+/// A socket timeout in microseconds, rounded up; 0 is the kernel's "no limit". Fails `EINVAL` when it is not above zero.
+priv fn net_timeout_us(d: Option<std.os.Timespec>) -> i64 fails { std.os.Errno } {
+    let .Some(t) = d else { return 0i64 }
+    if t.sec < 0i64 || t.nsec < 0i64 || t.nsec > 999_999_999i64 || (t.sec == 0i64 && t.nsec == 0i64) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    // Far beyond any useful limit, and far from an overflow.
+    std.num.min<i64>(t.sec, 1_000_000_000i64) * 1_000_000i64 + (t.nsec + 999i64) / 1000i64
+}
+
+/// Sets `SO_RCVTIMEO` or `SO_SNDTIMEO` (`name`): a `timeval` on Linux and macOS, milliseconds on Windows.
+priv fn net_set_timeout(fd: std.os.Fd, name: i32, us: i64) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let ms = std.num.min<i64>((us + 999i64) / 1000i64, 2_147_483_647i64)
+        provide { std.os.Libc } { std.os.set_option(fd, std.os.SOL_SOCKET, name, ms.to_i32())? }
+        return
+    }
+    let value = NetTimeval { sec: us / 1_000_000i64, usec: us % 1_000_000i64 }
+    provide { NetHostSys } { let _ = NetHostSys.setsockopt_timeval(fd.borrow().raw_fd(), std.os.SOL_SOCKET, name, value, 16u32)? }
 }
 
 priv fn posix_join_multicast_v4(raw: i32, mreq: NetIpMreq) fails { std.os.Errno } {
@@ -1540,6 +1579,18 @@ pub layer std.sys.Net.Live: std.sys.Net {
                     }
                 },
             }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn set_timeouts(fd: std.os.Fd, recv: Option<std.os.Timespec>, send: Option<std.os.Timespec>) fails { std.sys.IoError } {
+        try {
+            if std.os.target() is .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
+            if fd.borrow().raw_fd() < 0 { fail std.os.Errno { code: std.os.EBADF } }
+            let recv_us = net_timeout_us(recv)?
+            let send_us = net_timeout_us(send)?
+            net_set_timeout(fd, NET_SO_RCVTIMEO, recv_us)?
+            net_set_timeout(fd, NET_SO_SNDTIMEO, send_us)?
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
         }
