@@ -3608,48 +3608,42 @@ priv fn green_test_cstr(text: str) -> u64 {
     p
 }
 
-/// Resets process sanitizer/pool state in a freshly forked single-threaded child so
-/// `rt_sanitize_flags()` latches `BLOOD_THREADS` from `threads_val` (empty = unset) and
-/// preserves the parent's `SCRUB`/`NOCACHE` bits.
+/// Resets the pool page and sets `ROOT_POOL_LIMIT` in a freshly forked child by parsing
+/// `BLOOD_THREADS` through `pool_env_limit`, leaving the existing sanitizer latch (`SCRUB`,
+/// `NOCACHE`) intact even when earlier tests in the parent process created pthreads.
 priv fn green_test_reset_child_env(threads_val: str) {
-    let keep_scrub: bool = rt_scrub_enabled()
-    let keep_nocache: bool = rt_nocache_enabled()
-    let envp: u64 = rt_alloc(32u64)
+    let envp: u64 = rt_alloc(16u64)
     assert envp != 0u64
-    let idx: u64 = 0u64
-    if threads_val.len() > 0u64 {
-        rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_THREADS=${threads_val}"))
-        idx = idx + 1u64
+    let entry: u64 = if threads_val.len() > 0u64 {
+        green_test_cstr("BLOOD_THREADS=${threads_val}")
+    } else {
+        0u64
     }
-    if keep_scrub {
-        rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_RT_SCRUB=1"))
-        idx = idx + 1u64
-    }
-    if keep_nocache {
-        rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_RT_NOCACHE=1"))
-        idx = idx + 1u64
-    }
-    rt_store_u64(envp, idx * 8u64, 0u64)
+    rt_store_u64(envp, 0u64, entry)
+    rt_store_u64(envp, 8u64, 0u64)
+    let limit: u64 = pool_env_limit(envp)
+    if entry != 0u64 { rt_free(entry) }
+    rt_free(envp)
     std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
-    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 0u64, std.sync.Ordering.SeqCst)
-    std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), 0u32, std.sync.Ordering.SeqCst)
-    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (SAN_LATCH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64))
-    rt_state_set(STATE_ENVIRON, envp)
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), limit, std.sync.Ordering.SeqCst)
 }
 
 test "green helpers: green_width reads BLOOD_THREADS, caches result, and leaves pool idle" {
     if !green_tests_ready("helper_green_width") { return }
+    let parent_scrub: bool = rt_scrub_enabled()
+    let parent_nocache: bool = rt_nocache_enabled()
     let base_unset: u64 = pool_base_want(cpu_count(), 0u64)
     let q: u64 = cgroup_cpu_quota_cpus()
     let want_unset: u64 = if q > 0u64 && q < base_unset { q } else { base_unset }
     let want_unset_eff: u64 = if want_unset < 1u64 { 1u64 } else { want_unset }
 
-    // 1. Unset
+    // 1. Unset (and verify parent SCRUB/NOCACHE flags survive in child)
     let (st0, _) = green_test_child(|| -> () {
         green_test_reset_child_env("")
         let w1: u64 = green_width()
         assert w1 == want_unset_eff
         assert pool_state() == POOL_IDLE
+        assert rt_scrub_enabled() == parent_scrub && rt_nocache_enabled() == parent_nocache
         // Mutating ROOT_POOL_LIMIT afterwards must not change the cached width.
         std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 17u64, std.sync.Ordering.SeqCst)
         assert green_width() == w1
@@ -3692,6 +3686,34 @@ test "green helpers: green_width reads BLOOD_THREADS, caches result, and leaves 
         assert pool_state() == POOL_IDLE
     })
     assert sti == 0i32
+
+    // 5. Direct rt_sanitize_flags() latching from STATE_ENVIRON when the child is single-threaded.
+    let (stl, _) = green_test_child(|| -> () {
+        if host_multi_threaded() { return () }
+        let envp: u64 = rt_alloc(32u64)
+        assert envp != 0u64
+        let idx: u64 = 0u64
+        rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_THREADS=4"))
+        idx = idx + 1u64
+        if parent_scrub {
+            rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_RT_SCRUB=1"))
+            idx = idx + 1u64
+        }
+        if parent_nocache {
+            rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_RT_NOCACHE=1"))
+            idx = idx + 1u64
+        }
+        rt_store_u64(envp, idx * 8u64, 0u64)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 0u64, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), 0u32, std.sync.Ordering.SeqCst)
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (SAN_LATCH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+        rt_state_set(STATE_ENVIRON, envp)
+        assert green_width() == 4u64
+        assert pool_state() == POOL_IDLE
+        assert rt_scrub_enabled() == parent_scrub && rt_nocache_enabled() == parent_nocache
+    })
+    assert stl == 0i32
 }
 
 /// Thread entry for concurrent `green_helpers_ensure()` tests.
@@ -3939,6 +3961,19 @@ test "green helpers: thread creation failure, sched failure, tight budget, and f
     })
     assert st_budget == 0i32
 
+    // C2. Unseeded child before either pool starts: green_helpers_ensure() latches BLK_BUDGET_OFF from 0 to non-zero.
+    let (st_latch, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        let _ = rt_sanitize_flags()
+        let page: u64 = pool_page()
+        assert page != 0u64 && pool_state() == POOL_IDLE
+        assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.Acquire) == 0u64
+        let _ = green_helpers_ensure()
+        assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.Acquire) != 0u64
+        assert pool_state() == POOL_IDLE
+    })
+    assert st_latch == 0i32
+
     // D. Failed array allocation gives 0 and wakes a waiting second caller parked on state 1.
     let (st_arr, _) = green_test_child(|| -> () {
         green_test_reset_child_env("4")
@@ -4165,17 +4200,17 @@ priv fn green_test_spawn_hook_round(mode: u64) {
         assert green_test_spawn_on_helper(0u64, bg_live_a, || -> () {
             let cur_w: u64 = std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
             std.rt.atomic_store_at<u64>(waits_target_a, cur_w + 1u64, std.sync.Ordering.Release)
-            let _ = green_io_wait(efd_v, GREEN_IO_READ, 0u64)
+            assert green_io_wait(efd_v, GREEN_IO_READ, 0u64) == GREEN_IO_READY
         })
         while std.rt.atomic_load_at<u64>(waits_target_a, std.sync.Ordering.Acquire) == 0u64 {
             let _ = provide { ThreadSys } { ThreadSys.yield_now() }
         }
         let target_w: u64 = std.rt.atomic_load_at<u64>(waits_target_a, std.sync.Ordering.Acquire)
-        while std.rt.atomic_load_at<u64>(h0 + GSCHED_IO_WAITERS, std.sync.Ordering.Acquire) == 0u64
-            || std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire) < target_w
-        {
+        while std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire) < target_w {
             let _ = provide { ThreadSys } { ThreadSys.yield_now() }
         }
+        // Background epoll waiter must still be parked (not returned early on failed registration).
+        assert std.rt.atomic_load_at<u64>(bg_live_a, std.sync.Ordering.Acquire) == 1u64
     } else {
         assert green_test_spawn_on_helper(0u64, bg_live_a, || -> () {
             std.rt.atomic_store_at<u32>(spin_ready_a, 1u32, std.sync.Ordering.Release)
@@ -4329,6 +4364,11 @@ test "green helpers: fork wipes helpers, ample budget starts fresh helpers, exha
     // 1. Forked child sees wiped table (0 helpers), starts its own with ample budget, and runs a remote task.
     let (st_ample, _) = green_test_child(|| -> () {
         green_test_reset_child_env("4")
+        let _ = rt_sanitize_flags()
+        let outer_page: u64 = pool_page()
+        assert outer_page != 0u64 && pool_state() == POOL_IDLE
+        // Seed explicit ample budget (>= 7: slot 0 + 3 parent helpers + 3 child helpers) independent of host limits.
+        std.rt.atomic_store_at<u64>(outer_page + BLK_BUDGET_OFF, 8u64, std.sync.Ordering.SeqCst)
         assert green_helpers_ensure() == 3u64
         let (cst, _) = green_test_child(|| -> () {
             let page: u64 = pool_page()
