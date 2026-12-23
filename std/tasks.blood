@@ -3751,6 +3751,9 @@ priv fn spawn_each_more(more: std.sync.Channel<bool>, live_addr: u64, dispatch: 
             return false
         }
         if answer is .Ok(got) { return got }
+        // Cancellation answers Closed immediately. Drain the outstanding task instead of
+        // polling for its answer with no delay while it finishes `next`.
+        if answer is .Err(.Closed) { return false }
     }
 }
 
