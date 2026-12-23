@@ -1,0 +1,20 @@
+/// `net-tasks-bench green|pool PORT` serves; `net-tasks-bench run ...` measures.
+namespace bench.net;
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Affinity } {
+        let what = std.sys.Env.arg(0u64) ?? ""
+        let port = std.num.parse_u64(std.sys.Env.arg(1u64) ?? "") ?? 0u64
+        let serves = port > 0u64 && port < 65536u64
+        if what == "green" && serves {
+            provide { std.tasks.Tasks = std.tasks.GreenTasks } { run_server(port.to_u16()) }
+        } else if what == "pool" && serves {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } { run_server(port.to_u16()) }
+        } else if what == "run" {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } { run_points() }
+        } else {
+            std.sys.Stdio.eprintln("usage: net-tasks-bench green|pool PORT\n       net-tasks-bench run BIN_DIR FIRST_PORT WARM_S WINDOW_S SERVER:LOAD ...")
+            2u8
+        }
+    }
+}

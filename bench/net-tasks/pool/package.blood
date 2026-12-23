@@ -1,0 +1,7 @@
+/// The echo server on a hand-written accept loop under PoolTasks. It uses nothing that is newer
+/// than GreenTasks, so that it also builds with the standard library from before.
+Package {
+    name: "net-tasks-pool"
+    src: "."
+    entry: "bench.netpool.main"
+}

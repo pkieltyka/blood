@@ -1,0 +1,227 @@
+/// The runner: starts a server for each point, loads it from this process, reads the server's CPU
+/// time and memory from /proc, stops it and prints one line of `key=value` fields.
+namespace bench.net;
+
+/// CPUs of a one-core server, and of a server that may use half the machine.
+priv const ONE: str = "2"
+priv const HALF: str = "0-7,16-23"
+/// Client workers sit on CPUs 8 to 14, a burst or a download on 15. On 16 cores with two threads
+/// that leaves no core with both a server and a client.
+priv const CLIENTS: u64 = 8u64
+priv const EXTRA: u64 = 15u64
+/// New connections allowed in any 120 seconds, over all points.
+priv const DIALS: u64 = 100_000u64
+
+priv struct Server { priv argv: Vec<str>, priv one: bool }
+
+priv fn server_of(name: str, dir: str, port: u16) -> Option<Server> {
+    let own = "$dir/net-tasks-bench"
+    if name == "green" { return .Some(Server { argv: ["taskset", "-c", ONE, own, "green", "$port"], one: true }) }
+    if name == "go1" { return .Some(Server { argv: ["GOMAXPROCS=1", "taskset", "-c", ONE, "$dir/netserver", "--port=$port"], one: true }) }
+    if name == "go" { return .Some(Server { argv: ["taskset", "-c", HALF, "$dir/netserver", "--port=$port"], one: false }) }
+    if name == "pool" { return .Some(Server { argv: ["BLOOD_THREADS=1200", "taskset", "-c", HALF, own, "pool", "$port"], one: false }) }
+    if name == "pool-before" || name == "pool-now" { return .Some(Server { argv: ["BLOOD_THREADS=200", "taskset", "-c", ONE, "$dir/$name", "$port"], one: true }) }
+    .None
+}
+
+/// Splits `total` connections and `rate` requests per second (0: unpaced) over `workers`.
+priv fn spread(mut out: Vec<Job>, workers: u64, load: Load, total: u64, rate: u64, port: u16) {
+    let each = total / workers
+    let gap = if rate == 0u64 { 0u64 } else { 1_000_000_000u64 * workers / rate }
+    for w in 0u64..workers {
+        out.push(Job { load, cpu: CLIENTS + w, port, conns: each, first: w * 1_000_000u64, gap, phase: gap * w / workers })
+    }
+}
+
+priv fn jobs_of(load: str, one: bool, port: u16, warm: u64) -> Vec<Job> {
+    let out: Vec<Job> = []
+    let many = if one { 4u64 } else { 8u64 }
+    if load == "wait-open" { spread(mut out, many, .Wait, 10_000u64, 0u64, port) }
+    if load == "wait-50k" { spread(mut out, many, .Wait, 10_000u64, 50_000u64, port) }
+    if load == "echo-104" { spread(mut out, many, .Echo, 104u64, 0u64, port) }
+    if load == "echo-1000" { spread(mut out, many, .Echo, 1_000u64, 0u64, port) }
+    if load == "echo-64" { spread(mut out, many, .Echo, 64u64, 0u64, port) }
+    if load == "short" { spread(mut out, 4u64, .Short, 0u64, 2_500u64, port) }
+    if load == "new" { spread(mut out, 4u64, .Echo, 1_000u64, 0u64, port) }
+    if load == "quiet" || load == "mixed" { spread(mut out, 4u64, .Echo, 1_000u64, 5_000u64, port) }
+    if load == "new" { out.push(Job { load: .Burst, cpu: EXTRA, port, conns: 1_000u64, first: 9_000_000u64, gap: 0u64, phase: warm + 1_000u64 * MS }) }
+    if load == "down" || load == "mixed" { out.push(Job { load: .Down, cpu: EXTRA, port, conns: 1u64, first: 0u64, gap: 0u64, phase: 0u64 }) }
+    out
+}
+
+/// A field of /proc/PID/status in KiB.
+priv fn status_kib(pid: u32, key: str) -> u64 needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/$pid/status") ?? "").split("\n") {
+        if line.starts_with(key) { return std.num.parse_u64(line[key.len()..line.len()].trim().split(" ")[0u64].trim()) ?? 0u64 }
+    }
+    0u64
+}
+
+/// User and system time of the server in clock ticks of 10 ms, without soft interrupts.
+priv fn cpu_ticks(pid: u32) -> (u64, u64) needs { std.sys.Fs } {
+    let f = (std.sys.Fs.read_text("/proc/$pid/stat") ?? "").trim().split(" ")
+    if f.len() < 15u64 { return (0u64, 0u64) }
+    (std.num.parse_u64(f[13u64]) ?? 0u64, std.num.parse_u64(f[14u64]) ?? 0u64)
+}
+
+/// Time that the server's threads were ready to run but another thread had their CPU.
+priv fn held_up_ns(pid: u32) -> u64 needs { std.sys.Fs } {
+    let sum = 0u64
+    let tasks = std.sys.Fs.list("/proc/$pid/task") ?? []
+    for t in tasks {
+        let f = (std.sys.Fs.read_text("/proc/$pid/task/${t.name}/schedstat") ?? "").trim().split(" ")
+        if f.len() > 1u64 { sum += std.num.parse_u64(f[1u64]) ?? 0u64 }
+    }
+    sum
+}
+
+/// Busy clock ticks of every CPU since the machine started.
+priv fn machine_ticks() -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for line in (std.sys.Fs.read_text("/proc/stat") ?? "").split("\n") {
+        if !line.starts_with("cpu") || line.starts_with("cpu ") { continue }
+        let f = line.split(" ")
+        let busy = 0u64
+        for k in [1u64, 2u64, 3u64, 6u64, 7u64] { busy += std.num.parse_u64(f[k]) ?? 0u64 }
+        out.push(busy)
+    }
+    out
+}
+
+/// Whether the point itself uses `cpu`.
+priv fn ours(cpu: u64, one: bool, jobs: Vec<Job>) -> bool {
+    if one { if cpu == 2u64 { return true } } else if cpu < 8u64 || (cpu >= 16u64 && cpu < 24u64) { return true }
+    for j in jobs { if j.cpu == cpu { return true } }
+    false
+}
+
+priv fn first_word(path: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "-").trim().split(" ")[0u64].trim() }
+
+priv fn wait_listening(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd); return true }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    false
+}
+
+/// Waits until `more` new connections fit into the budget of the last 120 seconds.
+priv fn await_budget(mut ledger: Vec<(u64, u64)>, more: u64) -> u64 needs { std.sys.Clock } {
+    let begin = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        let used = 0u64
+        for (at, n) in ledger { if at + 120_000u64 * MS > now { used += n } }
+        if used + more <= DIALS { return (now - begin) / MS }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+priv fn sleep_until(at: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if at > now { std.sys.Clock.sleep(std.time.nanos(at - now)) }
+}
+
+/// Runs one point against a fresh server and answers its line of results.
+priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, window: u64) -> str
+    needs { std.tasks.Tasks, Affinity, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command("env")
+    for a in server.argv { cmd.args.push(a.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move child)
+    let pid = std.sys.IoChild.pid(child)
+    if !wait_listening(jobs[0u64].port) { return "server=$name load=$load FAILED=not-listening" }
+    std.sys.Clock.sleep(std.time.millis(200))
+    let empty = status_kib(pid, "VmRSS:")
+    let gate = Gate { ready: std.sync.Atomic.new(0u64), start: std.sync.Atomic.new(0u64), failed: std.sync.Atomic.new(0u64), warm, window }
+    let load_before = first_word("/proc/loadavg")
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Seen, std.tasks.NoError>>()
+        for i in 0u64..jobs.len() { tasks.push_linear(fork { work(jobs[i], gate) }) }
+        while gate.ready.load(std.sync.Ordering.Acquire) < jobs.len() && gate.failed.load(std.sync.Ordering.Acquire) == 0u64 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let t0 = std.sys.Clock.now() + 50u64 * MS
+        gate.start.store(t0, std.sync.Ordering.Release)
+        sleep_until(t0 + warm)
+        let (u0, k0) = cpu_ticks(pid)
+        let m0 = machine_ticks()
+        let h0 = held_up_ns(pid)
+        let a0 = std.sys.Clock.now()
+        sleep_until(t0 + warm + window)
+        let (u1, k1) = cpu_ticks(pid)
+        let m1 = machine_ticks()
+        let h1 = held_up_ns(pid)
+        let span = std.sys.Clock.now() - a0
+        let threads = status_kib(pid, "Threads:")
+        let conntrack = first_word("/proc/sys/net/netfilter/nf_conntrack_count")
+        let delay = Hist.new()
+        let lag = Hist.new()
+        let first = Hist.new()
+        let own = Hist.new()
+        let done = 0u64
+        let got = 0u64
+        let errors = 0u64
+        let lost = 0u64
+        let dials = 1u64
+        let least_idle = window
+        let k = 0u64
+        Vec.drain_with<std.tasks.Task<Seen, std.tasks.NoError>>(move tasks) { move task =>
+            let s = task.join_ok()
+            errors += s.errors
+            lost += s.lost
+            dials += s.dials
+            match jobs[k].load {
+                .Down => { got += s.bytes }
+                .Burst => { first.merge(s.delay); own.merge(s.own) }
+                _ => { delay.merge(s.delay); lag.merge(s.lag); done += s.done; least_idle = std.num.min<u64>(least_idle, s.idle) }
+            }
+            k += 1u64
+        }
+        let foreign = 0u64
+        for c in 0u64..m1.len() { if !ours(c, server.one, jobs) { foreign += m1[c] - m0[c] } }
+        // Time in the network's soft interrupts is not in the process's own time, but in its CPU's.
+        let core = 0u64
+        for c in 0u64..m1.len() { if ours(c, server.one, []) { core += m1[c] - m0[c] } }
+        let sibling = if server.one { m1[18u64] - m0[18u64] } else { 0u64 }
+        let ticks = u1 + k1 - u0 - k0
+        let line = "server=$name load=$load warm_s=${warm / MS / 1000u64} window_s=${window / MS / 1000u64} rps=${done * 1_000_000_000u64 / window} core_pct=${core * 1_000_000_000u64 / span} cpu_pct=${ticks * 1_000_000_000u64 / span} user_pct=${(u1 - u0) * 1_000_000_000u64 / span}"
+        if done > 0u64 { line.push(" core_us_each=${us(core * 10_000_000u64 / done)} cpu_us_each=${us(ticks * 10_000_000u64 / done)}") }
+        if delay.n > 0u64 { line.push(" ${delay.fields("delay")}") }
+        if lag.n > 0u64 { line.push(" ${lag.fields("lag")}") }
+        if first.n > 0u64 { line.push(" ${first.fields("first")} ${own.fields("own")}") }
+        if got > 0u64 { line.push(" down_mib_s=${got * 1000u64 / (window / MS) / 1_048_576u64}") }
+        line.push(" rss_empty_kib=$empty rss_peak_kib=${status_kib(pid, "VmHWM:")} threads=$threads client_idle_pct=${least_idle * 100u64 / window} held_up_pct=${(std.num.max<u64>(h0, h1) - h0) * 100u64 / span} sibling_pct=${sibling * 1_000_000_000u64 / span} foreign_pct=${foreign * 1_000_000_000u64 / span} loadavg=$load_before conntrack=$conntrack dials=$dials errors=$errors lost=$lost")
+        line
+    }
+}
+
+/// `run BIN_DIR FIRST_PORT WARM_S WINDOW_S SERVER:LOAD ...`: runs the points in the given order.
+pub fn run_points() -> u8 needs { std.tasks.Tasks, Affinity, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let dir = std.sys.Env.arg(1u64) ?? ""
+    let port = std.num.parse_u64(std.sys.Env.arg(2u64) ?? "") ?? 0u64
+    let warm = (std.num.parse_u64(std.sys.Env.arg(3u64) ?? "") ?? 0u64) * 1000u64 * MS
+    let window = (std.num.parse_u64(std.sys.Env.arg(4u64) ?? "") ?? 0u64) * 1000u64 * MS
+    if port < 1024u64 || port > 60_000u64 || window == 0u64 { std.sys.Stdio.eprintln("run: bad port or window"); return 2u8 }
+    let ledger: Vec<(u64, u64)> = []
+    let bad = 0u64
+    let k = 5u64
+    while std.sys.Env.arg(k) is .Some(spec) {
+        k += 1u64
+        let p = (port + k).to_u16()
+        let parts = spec.split(":")
+        if parts.len() != 2u64 { std.sys.Stdio.eprintln("run: not SERVER:LOAD: $spec"); return 2u8 }
+        let server = server_of(parts[0u64], dir, p)
+        if server is .Some(srv) {
+            let jobs = jobs_of(parts[1u64], srv.one, p, warm)
+            if jobs.len() == 0u64 { std.sys.Stdio.eprintln("run: no such load: $spec"); return 2u8 }
+            let dials = 1u64
+            for j in jobs { dials += if j.load is .Short { (warm + window) / j.gap } else { j.conns } }
+            let waited = await_budget(mut ledger, dials)
+            let line = try { point(parts[0u64], parts[1u64], srv, jobs, warm, window)? } catch { std.sys.IoError { kind, .. } => "server=${parts[0u64]} load=${parts[1u64]} FAILED=${kind.message()}" }
+            ledger.push((std.sys.Clock.now(), dials))
+            if std.text.contains(line, "FAILED") || !line.ends_with("errors=0 lost=0") { bad += 1u64 }
+            let _ = std.sys.Stdio.write_out("$line budget_wait_ms=$waited\n") ?? ()
+        } else { std.sys.Stdio.eprintln("run: no such server: $spec"); return 2u8 }
+    }
+    if bad == 0u64 { 0u8 } else { 1u8 }
+}
