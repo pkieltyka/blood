@@ -598,6 +598,12 @@ Two rare limits:
 - If C code gave the thread its own signal stack, it is kept. One below about 12 KiB, or one that its owner has freed or turned off, can lose the `possible stack overflow` text; the program still ends with `SIGSEGV`.
 - If the system clock stops, fails or jumps, a sleep can end early or late. When the thread goes idle, it still ends.
 
+## Servers
+`std.sys.Net.serve_each(listener, 10_000u64, std.time.seconds(10)) { conn => ... }?` accepts connections, handles each in a task (at most 10,000 at once), then closes it. Examples: `blood show --docs std.sys.Net.serve_each`.
+- **Stop:** cancel the calling scope's `scope_token()`. Handlers are cancelled after the grace time (third argument).
+- **Under `PoolTasks`,** or `GreenTasks` running on it, a cancel wakes no blocked `accept` or `recv`: make the listener non-blocking, and limit `recv` with `Net.set_timeouts` (on Linux `accept` too).
+- Don't `fork` per `accept`: it can't own the `Fd`. Other items: `std.tasks.spawn_each`.
+
 ## Atomics, Mutex, Shared
 - `std.sync.Atomic<T>`: inline `Portable + Shareable` int/bool. `Atomic.new(move v)`, `a.load(o)`, `a.store(v, o)`, `Atomic.into_inner(move a)`; ints add `fetch_add(v, o)`; `a.compare_exchange(expected, desired, ok, fail) -> (T, bool)`; `std.sync.Ordering.{Relaxed,Acquire,Release,AcqRel,SeqCst}`. Borrow across scoped `fork`s; `Shared.new_atomic<u64>(0)` escapes.
 - `std.sync.Mutex<T>`: inline linear zero-heap lock. `Mutex.new(move v)`, `m.with { mut v => ... }` (borrows without `mut`), `Mutex.into_inner(move m)`. Re-entry/poison trap; failure unlocks.
