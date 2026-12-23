@@ -824,8 +824,9 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
     /// ready (often nothing), once that scope or an enclosing one is cancelled, and in a scope
     /// already cancelled it blocks at most 20 ms: see [[system_wait_cancellable]]. On a Linux
     /// [[std.tasks.GreenTasks]] carrier, a signal does not end the wait (the carrier takes the
-    /// interruption and keeps waiting); on an OS thread, `wait` returns `0` with
-    /// [[std.sys.Poller.was_interrupted]] set.
+    /// interruption and keeps waiting); use [[std.sys.Signals]] (whose `signalfd` wakes the queue
+    /// like any descriptor) or a timeout, as a signal handler's flag alone does not end the wait.
+    /// On an OS thread, `wait` returns `0` with [[std.sys.Poller.was_interrupted]] set.
     fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear();
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };

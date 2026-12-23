@@ -6,6 +6,16 @@ priv shareable extern service PollGreenSys {
     fn gettid(nr: i64) -> i64 fails { std.os.Errno } = "syscall";
 }
 
+priv fn pg_green_ready(name: str) -> bool {
+    if std.os.linux() && std.perf.steps() == 0u64 && std.rt.green_platform_ok() { return true }
+    if std.os.target_os() < 2u8 && std.perf.steps() == 0u64 {
+        provide { std.os.Libc } {
+            std.os.write_stderr("skip std.sys.poll_green_tests (${name}): green_platform_ok() is false on this host\n")
+        }
+    }
+    false
+}
+
 priv fn pg_os_tid() -> i64 {
     if !std.os.linux() { return 0i64 }
     let nr: i64 = if std.os.host_cpu() is .Aarch64 { 178i64 } else { 186i64 };
@@ -44,7 +54,7 @@ priv fn pg_tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { st
 }
 
 test "poll green: Poll.Live.wait switches tasks for descriptor readiness, Waker, and timeout" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !pg_green_ready("wait-basic") { return }
     provide {
         std.tasks.Tasks = std.tasks.GreenTasks,
         std.sys.Poll = std.sys.Poll.Live,
@@ -70,10 +80,16 @@ test "poll green: Poll.Live.wait switches tasks for descriptor readiness, Waker,
             let driver = fork {
                 pg_sleep_ms(15u64);
                 let _ = try std.sys.Net.send(cli, b"x");
-                while stage.load(std.sync.Ordering.Acquire) < 1u64 { pg_sleep_ms(2u64) }
-                pg_sleep_ms(15u64);
-                waker.wake();
-                pg_os_tid() == root_tid
+                while stage.load(std.sync.Ordering.Acquire) < 1u64 && done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    pg_sleep_ms(2u64);
+                }
+                if done.load(std.sync.Ordering.Acquire) != 0u64 {
+                    false
+                } else {
+                    pg_sleep_ms(15u64);
+                    waker.wake();
+                    pg_os_tid() == root_tid
+                }
             };
             let ticker = fork {
                 while done.load(std.sync.Ordering.Acquire) == 0u64 {
@@ -193,7 +209,7 @@ priv fn pg_wait_any_worker(
 }
 
 test "poll green: wait_any over a socket and a channel switches tasks and wakes on either or cancel" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !pg_green_ready("wait-any") { return }
     provide {
         std.tasks.Tasks = std.tasks.GreenTasks,
         std.sys.Poll = std.sys.Poll.Live,
@@ -217,10 +233,16 @@ test "poll green: wait_any over a socket and a channel switches tasks and wakes 
             let driver = fork {
                 pg_sleep_ms(15u64);
                 let _ = try std.sys.Net.send(cli, b"k");
-                while phase.load(std.sync.Ordering.Acquire) < 1u64 { pg_sleep_ms(2u64) }
-                pg_sleep_ms(15u64);
-                let _ = ch.try_send(777u64);
-                pg_os_tid() == root_tid
+                while phase.load(std.sync.Ordering.Acquire) < 1u64 && done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    pg_sleep_ms(2u64);
+                }
+                if done.load(std.sync.Ordering.Acquire) != 0u64 {
+                    false
+                } else {
+                    pg_sleep_ms(15u64);
+                    let _ = ch.try_send(777u64);
+                    pg_os_tid() == root_tid
+                }
             };
             let ticker = fork {
                 while done.load(std.sync.Ordering.Acquire) == 0u64 {
@@ -281,7 +303,7 @@ test "poll green: wait_any over a socket and a channel switches tasks and wakes 
 }
 
 test "poll green: mid-wait cancel returns at once while already-cancelled wait throttles up to 20 ms and still reports ready events" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !pg_green_ready("cancel") { return }
     provide {
         std.tasks.Tasks = std.tasks.GreenTasks,
         std.sys.Poll = std.sys.Poll.Live,
@@ -293,35 +315,57 @@ test "poll green: mid-wait cancel returns at once while already-cancelled wait t
         defer std.sys.Net.close_quiet(move cli)
         let sock_tok = std.sys.Token { raw: 99u64 };
 
-        // 1. Cancel during a live wait returns immediately (well under 20 ms after cancel).
+        // 1. Cancel during a live wait returns immediately (well under 20 ms after cancel),
+        // refusing any return before the cancel fires and waiting until the waiter has entered wait.
+        let waiter_in = std.sync.Atomic.new<u64>(0u64);
+        let waiter_done = std.sync.Atomic.new<u64>(0u64);
         let cancel_at = std.sync.Atomic.new<u64>(0u64);
-        let (mid_n, mid_after_cancel_ns): (u64, u64) = scope {
+        let (mid_n, mid_after_cancel, mid_after_cancel_ns): (u64, bool, u64) = scope {
             let tok = std.tasks.scope_token();
             let w = fork {
                 let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
                 match p_res {
-                    .Err(_) => (99u64, 0u64),
+                    .Err(_) => {
+                        waiter_done.store(1u64, std.sync.Ordering.Release);
+                        (99u64, false, 0u64)
+                    },
                     .Ok(p) => {
                         let _ = try std.sys.Poll.register(mut p, srv.borrow().raw_fd(), sock_tok, std.sys.Interest.of(.Readable));
                         let out: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                        waiter_in.store(1u64, std.sync.Ordering.Release);
                         let n: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.None)? } catch { std.sys.IoError { .. } => 99u64 };
                         let ret_ns: u64 = std.rt.monotonic_ns();
+                        waiter_done.store(1u64, std.sync.Ordering.Release);
                         let c_ns: u64 = cancel_at.load(std.sync.Ordering.Acquire);
-                        let lag: u64 = if c_ns != 0u64 && ret_ns >= c_ns { ret_ns - c_ns } else { 0u64 };
+                        let after: bool = c_ns != 0u64 && ret_ns >= c_ns;
+                        let lag: u64 = if after { ret_ns - c_ns } else { 0u64 };
                         let _ = try std.sys.Poll.close(mut p);
-                        (n, lag)
+                        (n, after, lag)
                     },
                 }
             };
             let killer = fork {
-                pg_sleep_ms(15u64);
-                cancel_at.store(std.rt.monotonic_ns(), std.sync.Ordering.Release);
-                tok.cancel();
+                while waiter_in.load(std.sync.Ordering.Acquire) == 0u64 && waiter_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = std.rt.green_yield();
+                }
+                if waiter_done.load(std.sync.Ordering.Acquire) != 0u64 {
+                    false
+                } else {
+                    // Let `w` park in `green_io_wait`; verify it has not returned early before cancel.
+                    pg_sleep_ms(15u64);
+                    let still_parked: bool = waiter_done.load(std.sync.Ordering.Acquire) == 0u64;
+                    cancel_at.store(std.rt.monotonic_ns(), std.sync.Ordering.Release);
+                    tok.cancel();
+                    still_parked
+                }
             };
-            killer.join_ok();
-            w.join_ok()
+            let k_ok: bool = killer.join_ok();
+            let (n, after, lag) = w.join_ok();
+            (n, after && k_ok, lag)
         };
-        assert mid_n == 0u64 && mid_after_cancel_ns < 15_000_000u64
+        assert mid_n == 0u64 && mid_after_cancel && mid_after_cancel_ns < 15_000_000u64
+        let _ = std.sync.Atomic.into_inner(move waiter_in);
+        let _ = std.sync.Atomic.into_inner(move waiter_done);
 
         // 2. Wait entered in an already-cancelled scope sleeps green up to 20 ms (letting sibling tick),
         // clamps shorter timeouts, and still reports ready events.
@@ -382,7 +426,7 @@ test "poll green: mid-wait cancel returns at once while already-cancelled wait t
 }
 
 test "poll green: close from sibling wakes Poll.Live.wait with EBADF and zero-timeout matches non-carrier" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !pg_green_ready("close-zero") { return }
     provide {
         std.tasks.Tasks = std.tasks.GreenTasks,
         std.sys.Poll = std.sys.Poll.Live,
@@ -425,11 +469,15 @@ test "poll green: close from sibling wakes Poll.Live.wait with EBADF and zero-ti
 
         // 2. Sibling closing the poller's fd through std.os.close wakes Poll.Live.wait with EBADF.
         let ep_fd_atom = std.sync.Atomic.new<u64>(0u64);
+        let close_done = std.sync.Atomic.new<u64>(0u64);
         let closed_code: i32 = scope {
             let waiter = fork {
                 let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
                 match p_res {
-                    .Err(_) => -2i32,
+                    .Err(_) => {
+                        close_done.store(1u64, std.sync.Ordering.Release);
+                        -2i32
+                    },
                     .Ok(p1) => {
                         let raw_ep: i32 = p1.fd;
                         ep_fd_atom.store(raw_ep.to_u64() + 1u64, std.sync.Ordering.Release);
@@ -443,6 +491,7 @@ test "poll green: close from sibling wakes Poll.Live.wait with EBADF and zero-ti
                                 _ => -1i32,
                             },
                         };
+                        close_done.store(1u64, std.sync.Ordering.Release);
                         p1.fd = std.sys.CLOSED_QUEUE;
                         let _ = try std.sys.Poll.close(mut p1);
                         code
@@ -450,11 +499,15 @@ test "poll green: close from sibling wakes Poll.Live.wait with EBADF and zero-ti
                 }
             };
             let closer = fork {
-                while ep_fd_atom.load(std.sync.Ordering.Acquire) == 0u64 { pg_sleep_ms(1u64) }
-                pg_sleep_ms(15u64);
-                let raw_ep: i32 = (ep_fd_atom.load(std.sync.Ordering.Acquire) - 1u64).to_i32();
-                provide { std.os.Libc } {
-                    let _ = try std.os.close(move std.os.from_raw(raw_ep))
+                while ep_fd_atom.load(std.sync.Ordering.Acquire) == 0u64 && close_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    pg_sleep_ms(1u64);
+                }
+                if close_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    pg_sleep_ms(15u64);
+                    let raw_ep: i32 = (ep_fd_atom.load(std.sync.Ordering.Acquire) - 1u64).to_i32();
+                    provide { std.os.Libc } {
+                        let _ = try std.os.close(move std.os.from_raw(raw_ep))
+                    }
                 }
             };
             closer.join_ok();
@@ -462,11 +515,12 @@ test "poll green: close from sibling wakes Poll.Live.wait with EBADF and zero-ti
         };
         assert closed_code == std.os.EBADF
         let _ = std.sync.Atomic.into_inner(move ep_fd_atom);
+        let _ = std.sync.Atomic.into_inner(move close_done);
     }
 }
 
 test "poll green: 16-call green_io_tick yields zero-timeout and always-ready Poll.Live.wait loops and wakes quiet descriptors within 32 calls" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !pg_green_ready("tick") { return }
     provide {
         std.tasks.Tasks = std.tasks.GreenTasks,
         std.sys.Poll = std.sys.Poll.Live,
@@ -621,7 +675,7 @@ test "poll green: 16-call green_io_tick yields zero-timeout and always-ready Pol
 }
 
 test "poll green: overlapping run_batch calls hold the carrier thread and do not leak blocked signals" {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if !pg_green_ready("run-batch") { return }
     let before_set: std.sys.SigSet = pg_sigmask_set();
     let before_guard: u64 = before_set.words[0u64] & std.sys.BATCH_GUARD_BITS;
     let sib_bad = std.sync.Atomic.new<u64>(0u64);
@@ -704,4 +758,106 @@ test "poll green: overlapping run_batch calls hold the carrier thread and do not
     assert bad_count == 0u64
     assert (after_set.words[0u64] & std.sys.BATCH_GUARD_BITS) == before_guard
     assert after_child.stdout == base_child.stdout
+
+    // A cancel on the carrier scope during/before run_batch behaves as on a34eaf31: batch finishes
+    // its children cleanly without hanging or leaking blocked signals.
+    let cancel_batch_ok: bool = provide {
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Process = std.sys.SystemProcess,
+    } {
+        scope {
+            std.tasks.scope_token().cancel();
+            let c3: std.sys.Command = std.sys.command("/bin/sh");
+            std.sys.arg(mut c3, "-c");
+            std.sys.arg(mut c3, "sleep 0.1");
+            let cmds3: Vec<std.sys.Command> = Vec.new<std.sys.Command>();
+            cmds3.push(c3);
+            try {
+                let outs = std.sys.run_batch(cmds3, 1u64)?;
+                outs.len() == 1u64 && (outs[0u64].status is std.sys.Exit.Code { code: 0 })
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    };
+    assert cancel_batch_ok
+    assert (pg_sigmask_set().words[0u64] & std.sys.BATCH_GUARD_BITS) == before_guard
+}
+
+test "poll green: untimed Poll.Live.wait on a Signals watcher wakes on SIGUSR1 while a sibling runs" {
+    if !pg_green_ready("signals") { return }
+    provide {
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Poll = std.sys.Poll.Live,
+        std.sys.Process = std.sys.SystemProcess,
+        std.sys.Signals = std.sys.Signals.Live,
+        std.sys.Clock = std.sys.Clock.Live,
+    } {
+        let root_tid: i64 = pg_os_tid();
+        let watch: Vec<std.sys.Signal> = [std.sys.Signal.Usr1];
+        let watcher: std.sys.SignalWatcher = std.sys.Signals.open(watch)?;
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        let sfd_opt: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(watcher);
+        assert sfd_opt is Option.Some
+        let sfd_raw: i32 = match sfd_opt {
+            .Some(bf) => bf.raw_fd(),
+            .None => -1i32,
+        };
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let sig_tok = std.sys.Token { raw: 77u64 };
+        std.sys.Poll.register(mut p, sfd_raw, sig_tok, std.sys.Interest.of(.Readable))?;
+
+        let ticks = std.sync.Atomic.new<u64>(0u64);
+        let waiter_in = std.sync.Atomic.new<u64>(0u64);
+        let done = std.sync.Atomic.new<u64>(0u64);
+        let self_pid: u64 = std.sys.Process.pid().to_u64();
+
+        let (wait_ok, drv_ok, tick_ok): (bool, bool, bool) = scope {
+            let driver = fork {
+                while waiter_in.load(std.sync.Ordering.Acquire) == 0u64 && done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = std.rt.green_yield();
+                }
+                if done.load(std.sync.Ordering.Acquire) != 0u64 {
+                    false
+                } else {
+                    pg_sleep_ms(20u64);
+                    let sent: bool = try {
+                        std.sys.Process.kill(self_pid, std.sys.Signal.number(std.sys.Signal.Usr1))?;
+                        true
+                    } catch {
+                        std.os.Errno { .. } => false,
+                    };
+                    sent && pg_os_tid() == root_tid
+                }
+            };
+            let ticker = fork {
+                while done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    pg_sleep_ms(2u64);
+                }
+                pg_os_tid() == root_tid
+            };
+
+            let out: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+            waiter_in.store(1u64, std.sync.Ordering.Release);
+            let n: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.None)? } catch { std.sys.IoError { .. } => 99u64 };
+            done.store(1u64, std.sync.Ordering.Release);
+            let got_sig: bool = try {
+                match std.sys.Signals.try_recv(watcher)? {
+                    .Some(std.sys.Signal.Usr1) => true,
+                    _ => false,
+                }
+            } catch {
+                std.sys.IoError { .. } => false,
+            };
+            let w_ok: bool = n == 1u64 && out[0u64].token == sig_tok && out[0u64].readable && got_sig && pg_os_tid() == root_tid;
+            (w_ok, driver.join_ok(), ticker.join_ok())
+        };
+        assert wait_ok && drv_ok && tick_ok
+        assert ticks.load(std.sync.Ordering.Acquire) >= 3u64
+        let _ = std.sync.Atomic.into_inner(move ticks);
+        let _ = std.sync.Atomic.into_inner(move waiter_in);
+        let _ = std.sync.Atomic.into_inner(move done);
+    }
 }
