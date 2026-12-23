@@ -1,0 +1,68 @@
+/// A new raw wake can strand a task parked by GreenTasks even when the merge is clean.
+/// Review the word on both sides before changing these counts. Includes definitions.
+namespace blood.drive;
+
+/// Files outside the counted user wait paths that already own kernel-only waits.
+priv fn green_system_waits(path: str) -> bool {
+    // Deterministic thread turns (also documented in the trace format).
+    path.ends_with("/rt/det/runtime.blood") || path.ends_with("/rt/det/trace.blood")
+        // The timed primitive, carrier idle wait, once commit and pool control words.
+        || path.ends_with("/rt/futex.blood") || path.ends_with("/rt/green.blood")
+        || path.ends_with("/rt/mem.blood") || path.ends_with("/rt/sync.blood")
+        // Runtime lock tracking and terminal cleanup cannot suspend into a user task.
+        || path.ends_with("/rt/lockdep.blood") || path.ends_with("/rt/lockdep/hooks.blood")
+        || path.ends_with("/rt/lockdep/init.blood") || path.ends_with("/rt/term_exit/host.blood")
+        || path.ends_with("/rt/term_exit/state.blood")
+}
+
+/// Direct parks, raw wakes and native WaitLine operations, respectively.
+priv fn green_wait_sites(path: str) -> (u64, u64, u64) {
+    // Intrinsics and their wrappers. Only the two wake wrappers dispatch to green.
+    if path.ends_with("/sync/atomic.blood") { return (3, 4, 0) }
+    // In-flight ring slot publication and the recoverable export unwind (green disabled).
+    if path.ends_with("/sync/channel.blood") { return (1, 1, 0) }
+    // Leaf lock plus the system fallback after green_park_point.
+    if path.ends_with("/sync/mutex.blood") { return (4, 1, 0) }
+    // VM fiber only. Native callers use park_point.
+    if path.ends_with("/sync/wait_any.blood") { return (1, 0, 0) }
+    // System waiters use private bells. Green waiters use park_cancel on the sequence.
+    if path.ends_with("/sync/wait_flag.blood") { return (0, 0, 2) }
+    // Cancel pin drain, deterministic slots and VM timer. The hub links system arms only.
+    if path.ends_with("/tasks.blood") { return (4, 0, 1) }
+    // Raw leaf lock and private bells. WaitFlag notifies green after the uncounted commit.
+    if path.ends_with("/rt/wait_line.blood") { return (1, 5, 2) }
+    (0, 0, 0)
+}
+
+test "green wakes: check new direct waits and raw wakes against the green parking path" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.system_disk()
+        let root = sd_repo_root(mut disk)
+        let files: Vec<str> = []
+        sd_collect_files("${root}std", mut files)?
+        let one: u64 = 0
+        let all_wakes: u64 = 0
+        let changed: Vec<str> = []
+        for path in files {
+            if !path.ends_with(".blood") || sd_is_test_source(path) { continue }
+            let bytes = blood.drive_core.disk_read(mut disk, path)?
+            let src = std.bytes.to_str(bytes.view_of())?
+            one = one + std.text.count(src, "@intrinsic(\"wake_one_u32\")")
+            all_wakes = all_wakes + std.text.count(src, "@intrinsic(\"wake_all_u32\")")
+            if green_system_waits(path) { continue }
+            if !path.contains("std/sync/") && !path.ends_with("std/tasks.blood") && !path.ends_with("std/rt/cont.blood")
+                && !src.contains("u32_raw(") && !src.contains("park_u32_timeout_raw(")
+                && !src.contains("wait_line_push_back(") && !src.contains("wait_round_park_native(") { continue }
+            let parks = std.text.count(src, "park_u32(") + std.text.count(src, "park_u32_raw(")
+                + std.text.count(src, "park_u32_timeout(") + std.text.count(src, "park_u32_timeout_raw(")
+            let wakes = std.text.count(src, "wake_one_u32_raw(") + std.text.count(src, "wake_all_u32_raw(")
+            let bells = std.text.count(src, "wait_line_push_back(") + std.text.count(src, "wait_round_park_native(")
+            let (p, w, b) = green_wait_sites(path)
+            if parks != p || wakes != w || bells != b {
+                changed.push("Check both sides of each green wait in $path ($parks parks, $wakes raw wakes, $bells WaitLine sites)")
+            }
+        }
+        if changed.len() > 0 { let _ = dbg(changed.clone()) }
+        assert one == 1 && all_wakes == 1 && changed.len() == 0
+    }
+}
