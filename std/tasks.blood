@@ -2462,16 +2462,26 @@ priv fn green_scope_exit(frame: ScopeFrame) {
     }
 }
 
-/// Cooperative stackful green tasks on a single carrier OS thread per outermost scope (Linux
-/// x86-64 program builds where `getcontext`/`setcontext`, `membarrier`, and `MADV_WIPEONFORK` are
-/// available and shadow stacks, lockdep, `--export-rt`, and native deterministic scheduling are
-/// off). Each `fork` allocates a guarded 256 KiB stack; blocking waits (`Channel`, `Semaphore`,
-/// `WaitFlag`, `Barrier`, `Latch`, `CancelToken`, `wait_any`, `Mutex`, `Clock.Live.sleep`, `join`,
-/// `scope` exit) park the green task and switch to sibling tasks on the same thread.
+/// Runs every task of a scope on the thread that opened the outermost scope, each on its own stack.
+/// A task that waits (`join`, scope exit, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, `Latch`,
+/// `Barrier`, `CancelToken`, `Clock.Live.sleep`, `wait_any` over channels and timers) hands the
+/// thread to a sibling, so thousands of waiting tasks need no more threads. Tasks never run at the
+/// same time: use [[PoolTasks]] for CPU work.
 ///
-/// On unsupported targets or builds, every op falls back to [[PoolTasks]]. Under the BIR VM's
-/// cooperative fibers it runs as [[Tasks.Deterministic]] does. A program asks for it by name:
-/// `provide { std.tasks.GreenTasks } { ... }`.
+/// - Everything else holds the thread: computation, file, socket and C calls, `wait_any` over
+///   descriptors. A loop that spins on an atomic until a sibling changes it never ends.
+/// - `width()` is 1, so `par_map` and `par_for` run items one after another; items that wait for
+///   each other hang there and need `fork`.
+/// - A task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
+/// - A `PoolTasks` or `OffPoolTasks` fork inside the scope, or a join of such a handle, traps.
+/// - Not supported, and not checked: `@budget(max_steps: ...)` across a wait; a wait inside a C
+///   callback that has captures or can fail when the C function takes no context argument, which can
+///   corrupt memory; a process `fork()` while tasks wait.
+///
+/// Needs a Linux x86-64 program build. On other targets, in library and `--export-rt` builds, with
+/// `BLOOD_RT_LOCKDEP=1`, or where a system feature is missing, every op runs as [[PoolTasks]] does;
+/// under the BIR VM's fibers, as [[Tasks.Deterministic]] does. `blood guide concurrency` has the
+/// details. A program asks for it by name: `provide { std.tasks.GreenTasks } { ... }`.
 pub layer GreenTasks: Tasks {
     fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame {
         if std.rt.fibers_active() {

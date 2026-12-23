@@ -1,0 +1,22 @@
+/// `blood bench` benchmarks of the two locks every program uses: they show what the green-thread
+/// check in the wait and wake paths costs a program that never names `GreenTasks`.
+namespace std.sync;
+
+/// Lock, add and unlock a `Mutex` nobody else wants.
+pub fn bench_mutex_uncontended(mut b: std.perf.Bencher) -> u64 {
+    let m = Mutex.new(0u64)
+    while b.step() { m.with { mut v => v = v.wrapping_add(1u64) } }
+    Mutex.into_inner(move m)
+}
+
+/// One send and one receive on a bounded `Channel` that never blocks, without a waiting task.
+pub fn bench_channel_send_recv(mut b: std.perf.Bencher) -> u64 {
+    let ch = Channel.new<u64>(64u64)
+    let sum = 0u64
+    while b.step() {
+        let _ = ch.send(sum)
+        sum = sum.wrapping_add(try { ch.recv()? } catch { ChannelClosed {} => 1u64 }).wrapping_add(1u64)
+    }
+    Channel.release(move ch)
+    sum
+}

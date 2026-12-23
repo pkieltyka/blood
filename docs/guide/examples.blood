@@ -46,6 +46,20 @@ fn write_line(path: str, line: str) -> () needs { std.sys.Fs } fails { std.sys.I
     std.sys.Fs.write_all(fd, line)?
 }
 
+namespace docs.guide.concurrency
+
+test "green tasks" {
+    provide { std.tasks.GreenTasks } {
+        scope {
+            let answers = std.sync.Channel.new<u64>(16u64)
+            let asker = fork { try { answers.recv()? } catch { std.sync.ChannelClosed {} => 0u64 } }
+            let _ = answers.send(42u64)
+            assert std.tasks.Task.join_ok(move asker) == 42u64
+            std.sync.Channel.release(move answers)
+        }
+    }
+}
+
 namespace docs.guide.testing
 
 fn greet(name: str) -> str { "hello, $name" }
