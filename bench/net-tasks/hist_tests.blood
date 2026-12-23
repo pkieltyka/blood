@@ -1,0 +1,24 @@
+namespace bench.net;
+
+test "Hist percentiles are within half a percent and survive a merge" {
+    let a = Hist.new()
+    let b = Hist.new()
+    for i in 1u64..=100_000u64 { if i % 2u64 == 0u64 { a.add(i * 1000u64) } else { b.add(i * 1000u64) } }
+    a.merge(b)
+    assert a.n == 100_000u64
+    assert a.max == 100_000_000u64
+    for milli in [500u64, 990u64, 999u64] {
+        let want = milli * 100_000u64
+        let got = a.at(milli)
+        assert got >= want && got <= want + want / 200u64
+    }
+}
+
+test "Hist keeps small, single and empty values" {
+    let h = Hist.new()
+    assert h.at(500u64) == 0u64
+    h.add(3u64)
+    assert h.at(500u64) == 3u64 && h.at(999u64) == 3u64
+    h.add(300u64)
+    assert h.at(999u64) == 300u64 && h.at(500u64) == 3u64
+}

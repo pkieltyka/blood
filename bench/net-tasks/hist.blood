@@ -1,0 +1,64 @@
+/// A histogram of times in nanoseconds, exact to 0.4 percent, that workers fill alone and the
+/// runner adds up. Percentiles come from the sum and are never averaged.
+namespace bench.net;
+
+priv const SUB: u64 = 256u64
+priv const SLOTS: u64 = 256u64 * 40u64
+
+pub struct Hist {
+    priv slots: Vec<u64>,
+    pub n: u64,
+    pub max: u64,
+}
+
+pub fn Hist.new() -> Hist {
+    let slots: Vec<u64> = Vec.with_capacity(SLOTS)
+    for _ in 0u64..SLOTS { slots.push(0u64) }
+    Hist { slots, n: 0u64, max: 0u64 }
+}
+
+priv fn slot_of(ns: u64) -> u64 {
+    if ns < SUB { return ns }
+    let shift = 55u64 - std.u64.leading_zeros(ns)
+    std.num.min<u64>(SLOTS - 1u64, shift * SUB + (ns >> shift))
+}
+
+/// The largest time that slot `i` holds.
+priv fn slot_top(i: u64) -> u64 {
+    if i < SUB * 2u64 { return i }
+    let shift = i / SUB - 1u64
+    ((i - shift * SUB + 1u64) << shift) - 1u64
+}
+
+pub fn Hist.add(mut h: Hist, ns: u64) {
+    let i = slot_of(ns)
+    h.slots[i] += 1u64
+    h.n += 1u64
+    if ns > h.max { h.max = ns }
+}
+
+pub fn Hist.merge(mut h: Hist, o: Hist) {
+    for i in 0u64..SLOTS { h.slots[i] += o.slots[i] }
+    h.n += o.n
+    if o.max > h.max { h.max = o.max }
+}
+
+/// The nearest-rank value at `milli` thousandths, in nanoseconds: 500 is the median, 999 is p99.9.
+pub fn Hist.at(h: Hist, milli: u64) -> u64 {
+    if h.n == 0u64 { return 0u64 }
+    let rank = (h.n * milli + 999u64) / 1000u64
+    let seen = 0u64
+    for i in 0u64..SLOTS {
+        seen += h.slots[i]
+        if seen >= rank { return std.num.min<u64>(slot_top(i), h.max) }
+    }
+    h.max
+}
+
+/// `n`, median, p99, p99.9 and maximum in microseconds, each key with `name` in front.
+pub fn Hist.fields(h: Hist, name: str) -> str {
+    "${name}_n=${h.n} ${name}_p50=${us(h.at(500u64))} ${name}_p99=${us(h.at(990u64))} ${name}_p999=${us(h.at(999u64))} ${name}_max=${us(h.max)}"
+}
+
+/// Nanoseconds as microseconds with one decimal.
+pub fn us(ns: u64) -> str { "${ns / 1000u64}.${ns % 1000u64 / 100u64}" }

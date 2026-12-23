@@ -1,0 +1,385 @@
+/// The load client. Each worker is one thread on its own CPU with non-blocking sockets and a poll
+/// queue that it never sleeps in, so a late answer is the server's and not a sleeping client's.
+namespace bench.net;
+
+pub const MS: u64 = 1_000_000u64
+pub const WAIT_MS: u64 = 100u64
+
+/// What one worker does.
+@derive(Copy, std.Eq)
+pub enum Load { Echo, Wait, Short, Burst, Down }
+
+/// One worker's share of a load. Times are absolute, on the monotonic clock, relative to the start.
+@derive(Copy)
+pub struct Job {
+    pub load: Load,
+    pub cpu: u64,
+    pub port: u16,
+    /// Connections that stay open, or requests of a `Burst`.
+    pub conns: u64,
+    /// The number of this worker's first connection. It is part of every request.
+    pub first: u64,
+    /// Nanoseconds between two requests of this worker. 0 sends the next when the last is answered.
+    pub gap: u64,
+    /// When this worker's first request is due, after the start.
+    pub phase: u64,
+}
+
+/// What a worker saw. Counts and times cover the measured window only, errors the whole run.
+pub struct Seen {
+    pub done: u64,
+    pub bytes: u64,
+    /// Time from when a request was due to its verified reply. For `Wait` less the 100 ms.
+    pub delay: Hist,
+    /// How late the client sent requests that were free to go when they were due.
+    pub lag: Hist,
+    /// `Burst` only: from the start of this client's own connect to its reply.
+    pub own: Hist,
+    pub errors: u64,
+    /// Requests without a reply, and connections the server closed.
+    pub lost: u64,
+    pub dials: u64,
+    /// Part of the window in which the worker found nothing to do, in nanoseconds. Not for `Down`.
+    pub idle: u64,
+    /// Requests on a schedule answered more than 2 ms late, and when the first and the last of them
+    /// were due, in nanoseconds after the start of the window.
+    pub late: u64,
+    pub late_from: u64,
+    pub late_to: u64,
+    /// The longest time between two looks at the sockets.
+    pub gap: u64,
+    /// `Down` only: CPU time of the worker in the window, in nanoseconds.
+    pub cpu: u64,
+}
+
+/// The common clock: workers count themselves in `ready`, then the runner stores the start.
+pub struct Gate {
+    pub ready: std.sync.Atomic<u64>,
+    pub start: std.sync.Atomic<u64>,
+    /// Workers that gave up.
+    pub failed: std.sync.Atomic<u64>,
+    pub warm: u64,
+    pub window: u64,
+}
+
+pub shareable extern service ClientSys {
+    fn clock_gettime(clock: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime";
+    fn sched_setaffinity(pid: i32, size: u64, mut mask: Mask) -> i32 = "sched_setaffinity";
+}
+@derive(Copy)
+@repr(C)
+pub struct Mask { priv bits: u64 }
+
+priv struct Conn {
+    priv out: std.bytes.Bytes,
+    priv inb: std.bytes.Bytes,
+    priv seq: u64,
+    priv busy: bool,
+    /// When the request on its way was due.
+    priv due: u64,
+    priv dialed: u64,
+    /// Due times that passed while a request was on its way, and the first of them.
+    priv owed: u64,
+    priv owed_from: u64,
+}
+
+priv fn new_conn() -> Conn {
+    Conn { out: std.bytes.Bytes.with_capacity(32u64), inb: std.bytes.Bytes.with_capacity(32u64), seq: 0u64, busy: false, due: 0u64, dialed: 0u64, owed: 0u64, owed_from: 0u64 }
+}
+
+priv fn new_seen() -> Seen {
+    Seen { done: 0u64, bytes: 0u64, delay: Hist.new(), lag: Hist.new(), own: Hist.new(), errors: 0u64, lost: 0u64, dials: 0u64, idle: 0u64, late: 0u64, late_from: std.u64.MAX, late_to: 0u64, gap: 0u64, cpu: 0u64 }
+}
+
+/// Runs `job` and answers what it saw.
+pub fn work(job: Job, gate: Gate) -> Seen needs { ClientSys, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let m = Mask { bits: 1u64 << job.cpu }
+    let s = new_seen()
+    if ClientSys.sched_setaffinity(0i32, 8u64, mut m) != 0i32 { s.errors += 1u64 }
+    let r: Result<(), std.sys.IoError> = try {
+        match job.load {
+            .Down => down(job, gate, mut s)?,
+            .Echo | .Wait => open_loop(job, gate, mut s)?,
+            .Short | .Burst => dialer(job, gate, mut s)?,
+        }
+    }
+    if r is .Err(_) { s.errors += 1u64; let _ = gate.failed.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    s
+}
+
+/// Connects within five seconds: a server that has stopped accepting must not hang the run.
+priv fn dial(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+}
+
+/// CPU time of the calling thread so far, in nanoseconds.
+priv fn thread_ns() -> u64 needs { ClientSys } {
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
+    if ClientSys.clock_gettime(3i32, mut ts) != 0i32 { return 0u64 }
+    ts.sec.to_u64() * 1_000_000_000u64 + ts.nsec.to_u64()
+}
+
+priv fn await_start(gate: Gate) -> u64 needs { std.sys.Clock } {
+    let _ = gate.ready.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    loop {
+        let t = gate.start.load(std.sync.Ordering.Acquire)
+        if t != 0u64 { return t }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Writes the next request of `c` and sends it. A full socket buffer cannot happen with one
+/// request of 32 bytes on its way, so a short write counts as an error.
+priv fn send_next(mut c: Conn, fd: std.os.Fd, job: Job, id: u64, due: u64, mut s: Seen) needs { std.sys.Net } fails { std.sys.IoError } {
+    c.seq += 1u64
+    c.out.clear()
+    c.inb.clear()
+    c.out.push_u64_le(if job.load is .Wait { bench.netpool.WAIT.to_u64() } else { bench.netpool.ECHO.to_u64() })
+    c.out.push_u64_le(if job.load is .Wait { WAIT_MS } else { 0u64 })
+    c.out.push_u64_le(id)
+    c.out.push_u64_le(c.seq)
+    c.busy = true
+    c.due = due
+    let empty: [u8; 0] = []
+    if std.sys.Net.send_vectored2(fd, c.out.view_of(), empty)? != bench.netpool.FRAME { s.errors += 1u64 }
+}
+
+/// Reads what has arrived for `c`. Answers whether the reply is complete.
+priv fn receive(mut c: Conn, fd: std.os.Fd, mut s: Seen) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let want = bench.netpool.FRAME - c.inb.len()
+    let n = try { std.sys.Net.recv_upto(fd, mut c.inb, want)? } catch { e => if e.kind is .WouldBlock { return false } else { fail e } }
+    if n == 0u64 { s.lost += 1u64; c.busy = false; return false }
+    if n < want { return false }
+    if !std.bytes.eq(c.inb.view_of(), c.out.view_of()) { s.errors += 1u64 }
+    c.busy = false
+    true
+}
+
+@derive(Copy)
+priv struct Times { priv t0: u64, priv from: u64, priv until: u64 }
+
+priv fn times(gate: Gate) -> Times needs { std.sys.Clock } {
+    let t0 = await_start(gate)
+    Times { t0, from: t0 + gate.warm, until: t0 + gate.warm + gate.window }
+}
+
+/// Counts a verified reply that arrived at `now`. Paced requests belong to the window they were
+/// due in, unpaced ones to the window they were answered in.
+priv fn count(c: Conn, now: u64, job: Job, t: Times, mut s: Seen) {
+    let at = if job.gap > 0u64 { c.due } else { now }
+    if at < t.from || at >= t.until { return }
+    let pause = if job.load is .Wait { WAIT_MS * MS } else { 0u64 }
+    let took = now - c.due
+    if took < pause { s.errors += 1u64; return }
+    s.done += 1u64
+    s.delay.add(took - pause)
+    if job.gap > 0u64 && took - pause > 2u64 * MS {
+        s.late += 1u64
+        s.late_from = std.num.min<u64>(s.late_from, at - t.from)
+        s.late_to = std.num.max<u64>(s.late_to, at - t.from)
+    }
+}
+
+/// `Echo` and `Wait`: all connections stay open, at most one request on its way on each.
+priv fn open_loop(job: Job, gate: Gate, mut s: Seen) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let q = std.sys.Poll.open()?
+    let fds = Vec.new_linear<std.os.Fd>()
+    let r: Result<(), std.sys.IoError> = try { open_loop_on(job, gate, mut q, mut fds, mut s)? }
+    Vec.drain_with<std.os.Fd>(move fds) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sys.Poll.close(mut q)?
+    if r is .Err(e) { fail e }
+}
+
+priv fn open_loop_on(job: Job, gate: Gate, mut q: std.sys.Poller, mut fds: Vec<std.os.Fd>, mut s: Seen) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let n = job.conns
+    let conns: Vec<Conn> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let fd = dial(job.port)?
+        fds.push_linear(move fd)
+        s.dials += 1u64
+        std.sys.Net.set_nonblocking(fds[i], true)?
+        std.sys.Poll.register_fd(mut q, fds[i].borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable).with(.Edge))?
+        conns.push(new_conn())
+    }
+    let t = times(gate)
+    let events: Vec<std.sys.PollEvent> = []
+    let paced = job.gap > 0u64
+    let tick = 0u64
+    let next = t.t0 + job.phase
+    let period = job.gap * n
+    let open = 0u64
+    // Unpaced waits begin spread over one wait. All at once, they would stay one wave of 10,000.
+    let begun = if paced { n } else { 0u64 }
+    let apart = if job.load is .Wait { WAIT_MS * MS / n } else { 0u64 }
+    let last = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= t.from && now < t.until { s.gap = std.num.max<u64>(s.gap, now - last) }
+        let quiet = true
+        while begun < n && t.t0 + begun * apart <= now {
+            send_next(mut conns[begun], fds[begun], job, job.first + begun, std.sys.Clock.now(), mut s)?
+            begun += 1u64
+            open += 1u64
+            quiet = false
+        }
+        while paced && next <= now && next < t.until {
+            let i = tick % n
+            if conns[i].busy {
+                if conns[i].owed == 0u64 { conns[i].owed_from = next }
+                conns[i].owed += 1u64
+            } else {
+                let sent = std.sys.Clock.now()
+                if next >= t.from { s.lag.add(sent - next) }
+                send_next(mut conns[i], fds[i], job, job.first + i, next, mut s)?
+                open += 1u64
+            }
+            tick += 1u64
+            next += job.gap
+            quiet = false
+        }
+        let _ = std.sys.Poll.wait(mut q, mut events, .Some(0u64))?
+        for ev in events {
+            quiet = false
+            let i = ev.token.raw
+            if !conns[i].busy { s.lost += 1u64; continue }
+            if !receive(mut conns[i], fds[i], mut s)? { if !conns[i].busy { open -= 1u64 }; continue }
+            let got = std.sys.Clock.now()
+            count(conns[i], got, job, t, mut s)
+            open -= 1u64
+            if !paced && got < t.until {
+                send_next(mut conns[i], fds[i], job, job.first + i, got, mut s)?
+                open += 1u64
+            } else if paced && conns[i].owed > 0u64 {
+                let due = conns[i].owed_from
+                conns[i].owed -= 1u64
+                conns[i].owed_from += period
+                send_next(mut conns[i], fds[i], job, job.first + i, due, mut s)?
+                open += 1u64
+            }
+        }
+        if quiet && now >= t.from && now < t.until { s.idle += std.sys.Clock.now() - last }
+        last = std.sys.Clock.now()
+        if now >= t.until && open == 0u64 { break }
+        if now >= t.until + 10_000u64 * MS { s.lost += open; break }
+    }
+}
+
+/// `Short`: every request on a connection of its own, which this client closes after the reply.
+/// `Burst`: all connections as fast as one thread opens them, each with one request, kept open.
+priv fn dialer(job: Job, gate: Gate, mut s: Seen) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let q = std.sys.Poll.open()?
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    let r: Result<(), std.sys.IoError> = try { dialer_on(job, gate, mut q, mut fds, mut s)? }
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move o => if move o is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    std.sys.Poll.close(mut q)?
+    if r is .Err(e) { fail e }
+}
+
+priv fn dialer_on(job: Job, gate: Gate, mut q: std.sys.Poller, mut fds: Vec<Option<std.os.Fd>>, mut s: Seen) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let burst = job.load is .Burst
+    let conns: Vec<Conn> = []
+    let free: Vec<u64> = []
+    let t = times(gate)
+    let begin = t.t0 + job.phase
+    let events: Vec<std.sys.PollEvent> = []
+    let sent = 0u64
+    let open = 0u64
+    let next = begin
+    let last = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= t.from && now < t.until { s.gap = std.num.max<u64>(s.gap, now - last) }
+        let quiet = true
+        let more = if burst { sent < job.conns } else { next < t.until }
+        if more && next <= now {
+            quiet = false
+            let i = free.pop() ?? conns.len()
+            if i == conns.len() { conns.push(new_conn()); fds.push_linear(.None) }
+            let dialed = std.sys.Clock.now()
+            let fd = dial(job.port)?
+            s.dials += 1u64
+            if !burst && next >= t.from { s.lag.add(dialed - next) }
+            conns[i].dialed = dialed
+            let res: Result<(), std.sys.IoError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                std.sys.Poll.register_fd(mut q, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable).with(.Edge))?
+                send_next(mut conns[i], fd, job, job.first + sent, next, mut s)?
+            }
+            let old = std.mem.replace<Option<std.os.Fd>>(mut fds[i], .Some(move fd))
+            if move old is .Some(f) { std.sys.Net.close_quiet(move f) }
+            if res is .Err(e) { fail e }
+            sent += 1u64
+            open += 1u64
+            next += job.gap
+        }
+        let _ = std.sys.Poll.wait(mut q, mut events, .Some(0u64))?
+        for ev in events {
+            quiet = false
+            let i = ev.token.raw
+            if !conns[i].busy { s.lost += 1u64; continue }
+            let whole = if fds[i] is .Some(fd) { receive(mut conns[i], fd, mut s)? } else { false }
+            if !whole && conns[i].busy { continue }
+            open -= 1u64
+            if whole {
+                let got = std.sys.Clock.now()
+                if burst { s.done += 1u64; s.delay.add(got - begin); s.own.add(got - conns[i].dialed) } else { count(conns[i], got, job, t, mut s) }
+            }
+            if !burst {
+                let old = std.mem.replace<Option<std.os.Fd>>(mut fds[i], .None)
+                if move old is .Some(f) { std.sys.Net.close_quiet(move f) }
+                free.push(i)
+            }
+        }
+        if quiet && now >= t.from && now < t.until { s.idle += std.sys.Clock.now() - last }
+        last = std.sys.Clock.now()
+        if now >= t.until && open == 0u64 && !more { break }
+        if now >= t.until + 10_000u64 * MS { s.lost += open; break }
+    }
+}
+
+/// Bytes of one download request; the next follows on the same connection.
+priv const DOWNLOAD_BYTES: u64 = 268_435_456u64
+
+/// `Down`: one connection that reads downloads without a pause. The first and the last byte of
+/// every read are checked, and every byte of each 64th.
+priv fn down(job: Job, gate: Gate, mut s: Seen) needs { ClientSys, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = dial(job.port)?
+    s.dials += 1u64
+    let r: Result<(), std.sys.IoError> = try { down_on(fd, gate, mut s)? }
+    std.sys.Net.close_quiet(move fd)
+    if r is .Err(e) { fail e }
+}
+
+priv fn down_on(fd: std.os.Fd, gate: Gate, mut s: Seen) needs { ClientSys, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let t = times(gate)
+    let buf = std.bytes.Bytes.with_capacity(bench.netpool.CHUNK)
+    let req = std.bytes.Bytes.with_capacity(bench.netpool.FRAME)
+    let reads = 0u64
+    let cpu0 = 0u64
+    loop {
+        req.clear()
+        req.push_u64_le(bench.netpool.DOWNLOAD.to_u64() | (bench.netpool.CHUNK << 32u64))
+        req.push_u64_le(DOWNLOAD_BYTES)
+        req.push_u64_le(0u64)
+        req.push_u64_le(reads)
+        std.sys.Net.send(fd, req.view_of())?
+        let got = 0u64
+        while got < DOWNLOAD_BYTES {
+            buf.clear()
+            let n = std.sys.Net.recv_upto(fd, mut buf, std.num.min<u64>(bench.netpool.CHUNK, DOWNLOAD_BYTES - got))?
+            if n == 0u64 { s.lost += 1u64; return }
+            let step = if reads % 64u64 == 0u64 { 1u64 } else { std.num.max<u64>(1u64, n - 1u64) }
+            let k = 0u64
+            while k < n {
+                if buf.byte(k) != (((got + k) * 131u64) & 255u64).to_u8() { s.errors += 1u64 }
+                k += step
+            }
+            got += n
+            reads += 1u64
+            let now = std.sys.Clock.now()
+            if now >= t.from && now < t.until { s.bytes += n; s.done += 1u64 }
+            if cpu0 == 0u64 && now >= t.from { cpu0 = thread_ns() }
+            if now >= t.until { s.cpu = thread_ns() - cpu0; return }
+        }
+    }
+}
