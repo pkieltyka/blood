@@ -165,6 +165,10 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
         let lost = 0u64
         let dials = 1u64
         let least_idle = window
+        let late = 0u64
+        let late_from = std.u64.MAX
+        let late_to = 0u64
+        let client_gap = 0u64
         let down_cpu = 0u64
         let k = 0u64
         Vec.drain_with<std.tasks.Task<Seen, std.tasks.NoError>>(move tasks) { move task =>
@@ -175,7 +179,7 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
             match jobs[k].load {
                 .Down => { got += s.bytes; down_cpu += s.cpu }
                 .Burst => { first.merge(s.delay); own.merge(s.own) }
-                _ => { delay.merge(s.delay); lag.merge(s.lag); done += s.done; least_idle = std.num.min<u64>(least_idle, s.idle) }
+                _ => { delay.merge(s.delay); lag.merge(s.lag); done += s.done; least_idle = std.num.min<u64>(least_idle, s.idle); late += s.late; late_from = std.num.min<u64>(late_from, s.late_from); late_to = std.num.max<u64>(late_to, s.late_to); client_gap = std.num.max<u64>(client_gap, s.gap) }
             }
             k += 1u64
         }
@@ -192,8 +196,9 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
         if lag.n > 0u64 { line.push(" ${lag.fields("lag")}") }
         if first.n > 0u64 { line.push(" ${first.fields("first")} ${own.fields("own")}") }
         if got > 0u64 { line.push(" down_mib_s=${got * 1000u64 / (window / MS) / 1_048_576u64} down_client_cpu_pct=${down_cpu * 100u64 / window}") }
-        if delay.n > 0u64 { line.push(" client_idle_pct=${least_idle * 100u64 / window}") }
-        line.push(" rss_empty_kib=$empty rss_peak_kib=${status_kib(pid, "VmHWM:")} threads=$threads held_up_pct=${(std.num.max<u64>(h0, h1) - h0) * 100u64 / span} sibling_pct=${sibling * 1_000_000_000u64 / span} foreign_pct=${foreign * 1_000_000_000u64 / span} loadavg=$load_before conntrack=$conntrack dials=$dials errors=$errors lost=$lost")
+        if delay.n > 0u64 { line.push(" client_idle_pct=${least_idle * 100u64 / window} client_gap_us=${client_gap / 1000u64}") }
+        if late > 0u64 { line.push(" late_n=$late late_from_ms=${late_from / MS} late_to_ms=${late_to / MS}") }
+        line.push(" rss_empty_kib=$empty rss_peak_kib=${status_kib(pid, "VmHWM:")} threads=$threads held_up_us=${(std.num.max<u64>(h0, h1) - h0) / 1000u64} sibling_pct=${sibling * 1_000_000_000u64 / span} foreign_pct=${foreign * 1_000_000_000u64 / span} loadavg=$load_before conntrack=$conntrack dials=$dials errors=$errors lost=$lost")
         line
     }
 }

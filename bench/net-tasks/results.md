@@ -1,0 +1,62 @@
+# Results, 2026-12-23
+
+`GreenTasks` at 9ad74ebbcda5471bc273ba6bf6a392e081cd7573 against Go 1.27.4, for
+[issue #5](https://github.com/pkieltyka/blood/issues/5). What each load does is in [README.md](README.md).
+
+AMD Ryzen 9 7950X, Linux 7.3.9, `blood` 0.0.19 (#80086cc5) with `--release` and `BLOOD_STD_STORE=0`,
+`go build` without flags. Warm-up 3 s, window 10 s, a fresh server for each point, points in random
+order. Medians, with the smallest and the largest run in brackets: five runs for the one-core echo and
+`new` points, three for the others. Every reply was checked; none was wrong or missing.
+
+| Load | | GreenTasks, one core | Go, `GOMAXPROCS=1` | Go, eight cores |
+|---|---|---|---|---|
+| `echo-104` | thousand replies/s | 117 [116–119] | 157 [156–158] | 1,279 [1,091–1,281] * |
+| `echo-1000` | thousand replies/s | 113 [111–117] | 154 [150–158] | 1,256 [1,204–1,367] * |
+| `wait-open` | thousand replies/s | 75.6 [74.8–75.8] | 62.1 [61.8–62.4] | 99.3 [99.2–99.3] |
+| | median, p99, p99.9 above 100 ms, ms | 31.7, 46.1, 49.4 | 60.6, 99.6, 103 | 0.65, 2.13, 3.44 |
+| | peak memory, MiB | 50.0 | 40.6 | 42.9 |
+| `wait-50k` | p99 above 100 ms, ms | 7.96 [1.27–38.3] | 0.34 [0.10–4.51] | 0.31 [0.24–0.37] |
+| | p99.9 above 100 ms, ms | 11.8 [3.65–40.4] | 1.08 [1.07–13.6] | 1.05 [1.01–1.58] |
+| | server CPU time per request, µs | 12.6 | 10.3 | 15.7 |
+| `wait-50k`, calm machine | p99, p99.9 above 100 ms, ms | 0.08, 1.04 | 0.09, 1.05 | |
+| `short` | server CPU time per connection, µs | 26.4 [26.4–27.6] | 28.0 [27.2–28.8] | 36.0 [35.6–37.6] |
+| | p99, p99.9, ms | 0.05, 0.21 | 0.05, 0.36 | 0.06, 0.07 |
+| `new` | last first reply, ms | 139 [129–145] | 34.7 [31.7–35.8] | 28.4 [24.5–34.6] |
+| `quiet` | p99, ms | 0.05 [0.03–0.06] | 0.03 [0.03–0.04] | 0.03 [0.03–0.07] |
+| `mixed` | p99 of the quiet clients, ms | 0.63 [0.60–0.67] | 24.2 [23.3–25.5] | 16.8 [16.4–17.0] |
+| | download, MiB/s | 4,333 | 4,430 | 4,570 |
+| `down` | download, MiB/s | 4,683 | 4,452 | 4,587 |
+
+\* The client was the limit, so these are lower bounds.
+
+`PoolTasks` on eight cores: `echo-104` 1,139 [1,088–1,157] thousand replies/s, a lower bound too;
+`short` 28.8 µs per connection, p99 0.05 ms.
+
+The calm row is six more pairs of runs, made later because the first three differed so much. In three
+pairs between the two sets, on a busy machine, `GreenTasks` had a p99 of 0.10, 0.77 and 126 ms and Go
+of 0.40, 0.47 and 0.64 ms.
+
+## The standard library before and after, under PoolTasks
+
+Before is upstream's 60c24dd17b52511a87640942ba29cc56fb86b732. The two `std` are built with the same compiler.
+
+| Program | CPU time | 95 % interval |
+|---|---|---|
+| Echo server, 64 connections, one core, five runs each | 9.3 µs per reply before and after | |
+| `scheduler-eval` w2, fork and join | +4.6 % | +2.8 to +7.1 % |
+| `scheduler-eval` w6, mutex | +6.8 % | +2.6 to +10.2 % |
+| `scheduler-eval` w8, many forks | +0.9 % | −2.1 to +2.9 % |
+| `scheduler-eval` w4, channel | −13 % | −28 to +16 % |
+
+The four workloads ran 200 times each on four cores. The intervals come from resampling those runs.
+
+## Limits
+
+- Server and client share one machine, and other programs ran on it.
+- The echo, `wait-open` and `new` loads wait for each reply before the next request, so their delays
+  show queueing at full load and not what a client with a fixed rate would see.
+- In `wait-open` Go kept a wave of requests together and left 40 % of its core idle. The replies per
+  second there are not Go's capacity.
+- `short` runs at 2,500 connections/s, far below what either server can take. Its maximum is not measured.
+- `quiet` and `mixed` use 1,000 connections, not the 9,999 of the plan.
+- The network had no connection tracking. Memory is the server process's own, without the kernel's socket buffers.

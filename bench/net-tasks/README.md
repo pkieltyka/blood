@@ -94,5 +94,9 @@ in any 120 seconds. The exit status is 1 if a reply was wrong or missing.
 - `client_idle_pct`: the part of the window in which the busiest worker had nothing to do. Near 0,
   the client is the limit and not the server, and `rps` is a lower bound. `down_client_cpu_pct` says
   the same for the download when it is near 100.
-- `sibling_pct`, `foreign_pct`, `held_up_pct`: work of other programs on the second thread of the
-  server's core, on all CPUs the point does not use, and time in which a server thread waited for a CPU.
+- `sibling_pct`, `foreign_pct`: work of other programs on the second thread of the server's core, and
+  on all CPUs the point does not use.
+- `held_up_us`: time in which the server's threads were ready but had no CPU, summed over the threads.
+- `client_gap_us`: the longest time in which a client worker did not look at its sockets.
+- `late_*`: how many requests on a schedule were answered more than 2 ms late, and the part of the
+  window in which they were due.

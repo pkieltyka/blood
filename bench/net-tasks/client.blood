@@ -41,6 +41,13 @@ pub struct Seen {
     pub dials: u64,
     /// Part of the window in which the worker found nothing to do, in nanoseconds. Not for `Down`.
     pub idle: u64,
+    /// Requests on a schedule answered more than 2 ms late, and when the first and the last of them
+    /// were due, in nanoseconds after the start of the window.
+    pub late: u64,
+    pub late_from: u64,
+    pub late_to: u64,
+    /// The longest time between two looks at the sockets.
+    pub gap: u64,
     /// `Down` only: CPU time of the worker in the window, in nanoseconds.
     pub cpu: u64,
 }
@@ -81,7 +88,7 @@ priv fn new_conn() -> Conn {
 }
 
 priv fn new_seen() -> Seen {
-    Seen { done: 0u64, bytes: 0u64, delay: Hist.new(), lag: Hist.new(), own: Hist.new(), errors: 0u64, lost: 0u64, dials: 0u64, idle: 0u64, cpu: 0u64 }
+    Seen { done: 0u64, bytes: 0u64, delay: Hist.new(), lag: Hist.new(), own: Hist.new(), errors: 0u64, lost: 0u64, dials: 0u64, idle: 0u64, late: 0u64, late_from: std.u64.MAX, late_to: 0u64, gap: 0u64, cpu: 0u64 }
 }
 
 /// Runs `job` and answers what it saw.
@@ -166,6 +173,11 @@ priv fn count(c: Conn, now: u64, job: Job, t: Times, mut s: Seen) {
     if took < pause { s.errors += 1u64; return }
     s.done += 1u64
     s.delay.add(took - pause)
+    if job.gap > 0u64 && took - pause > 2u64 * MS {
+        s.late += 1u64
+        s.late_from = std.num.min<u64>(s.late_from, at - t.from)
+        s.late_to = std.num.max<u64>(s.late_to, at - t.from)
+    }
 }
 
 /// `Echo` and `Wait`: all connections stay open, at most one request on its way on each.
@@ -202,6 +214,7 @@ priv fn open_loop_on(job: Job, gate: Gate, mut q: std.sys.Poller, mut fds: Vec<s
     let last = std.sys.Clock.now()
     loop {
         let now = std.sys.Clock.now()
+        if now >= t.from && now < t.until { s.gap = std.num.max<u64>(s.gap, now - last) }
         let quiet = true
         while begun < n && t.t0 + begun * apart <= now {
             send_next(mut conns[begun], fds[begun], job, job.first + begun, std.sys.Clock.now(), mut s)?
@@ -275,6 +288,7 @@ priv fn dialer_on(job: Job, gate: Gate, mut q: std.sys.Poller, mut fds: Vec<Opti
     let last = std.sys.Clock.now()
     loop {
         let now = std.sys.Clock.now()
+        if now >= t.from && now < t.until { s.gap = std.num.max<u64>(s.gap, now - last) }
         let quiet = true
         let more = if burst { sent < job.conns } else { next < t.until }
         if more && next <= now {
