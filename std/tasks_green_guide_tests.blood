@@ -103,6 +103,33 @@ test "guide: Latch, Barrier and Semaphore waits let a sibling run" {
     }
 }
 
+@timeout(ms: 5000)
+test "on green: a scope opened in a child's defer hears only its own cancellation" {
+    if !green_tasks_supported() { return }
+    let idle = std.sync.Channel.new<u64>(1u64)
+    provide { GreenTasks } {
+        scope {
+            let child = fork {
+                scope {
+                    scope_token().cancel()
+                    shield_cancel_in_defer(idle) && scope_cancelled()
+                }
+            }
+            // The first child yields in the shielded defer. Its sibling still sees its own cancel.
+            let sibling = fork {
+                scope {
+                    scope_token().cancel()
+                    scope_cancelled() && (idle.recv() ?? 0u64) == 0u64
+                }
+            }
+            assert sibling.join_ok()
+            assert child.join_ok()
+        }
+    }
+    std.sync.Channel.release(move idle)
+}
+
+@timeout(ms: 5000)
 test "guide: a cancel wakes blocked channel calls but not a fork waiting for a place" {
     if !green_tasks_supported() { return }
     let quiet = std.sync.Channel.new<u64>(1u64)

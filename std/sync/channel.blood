@@ -557,6 +557,8 @@ priv fn chan_park_node_unwind(armed_at: u64, word: u64, seq_word: u64) {
         let prev: u32 = std.rt.atomic_fetch_sub_at<u32>(word, CHAN_WAKE_PARK_INC, Ordering.AcqRel);
         if prev >= (CHAN_WAKE_PARK_INC << 1u32) {
             let _ = std.rt.atomic_fetch_add_at<u32>(seq_word, 1u32, Ordering.Release);
+            // Only a recoverable export unwind runs this thunk. Green carriers are disabled
+            // by green_platform_ok in those builds, as for the compiler's mutex unwind.
             std.rt.wake_one_u32_raw(seq_word);
         }
     }

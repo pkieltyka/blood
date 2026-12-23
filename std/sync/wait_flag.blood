@@ -3,11 +3,11 @@
 ///
 /// `state` holds three sticky bits, and `wait_timeout` (like `std.sync.Latch`, plus `wait_cancel`
 /// outside a scope or in its sliced fallback) parks on it: [[WAIT_FLAG_SET]] says whether the flag
-/// is set, [[WAIT_FLAG_HAS_WAKE]] that a VM-fiber `wait_cancel` waiter uses `wake`, and
-/// [[WAIT_FLAG_HAS_LINE]] that a native cancellable waiter has linked onto `line`. In a trackable
-/// native scope, `wait_cancel` enrolls a two-arm `WaitRound` on `line` and
-/// `CancelHub.coop_waiters` and parks on its private `bell`. `wake` is the sequence word VM-fiber
-/// `wait_cancel` parks on: a notify or a cancelled scope bumps it, and every value is an ordinary
+/// is set, [[WAIT_FLAG_HAS_WAKE]] that a VM fiber or green task uses `wake`, and
+/// [[WAIT_FLAG_HAS_LINE]] that a system thread has linked onto `line`. In a trackable
+/// scope, a waiting system thread enrolls a two-arm `WaitRound` on `line` and
+/// `CancelHub.coop_waiters` and parks on its private `bell`. VM fibers and green tasks park
+/// on `wake`. A notify or a cancelled scope bumps it, and every value is an ordinary
 /// sequence number, so wrapping through `0` loses no notify.
 ///
 /// Its private `Atomic<u32>` fields keep it non-Copy, and `Atomic`'s crossing rule lets the compiler
@@ -149,8 +149,8 @@ pub fn WaitFlag.wait_cancel(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
             std.rt.park_point(atomic_addr_of(f.state), st, .None);
         }
     }
-    if std.rt.green_on_carrier() { return f.wait_green(timeout_ns) }
-    if std.rt.cancel_poll_trackable() { f.wait_armed(timeout_ns) } else { f.wait_sliced(timeout_ns) }
+    if !std.rt.cancel_poll_trackable() { return f.wait_sliced(timeout_ns) }
+    if std.rt.green_on_carrier() { f.wait_green(timeout_ns) } else { f.wait_armed(timeout_ns) }
 }
 
 /// WaitLine fires its private bells with raw system wakes while arms are pinned. A green
@@ -162,7 +162,7 @@ priv fn WaitFlag.wait_green(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
         if (f.state.load(Ordering.SeqCst) & WAIT_FLAG_SET) != 0u32 { break true }
         if left is .Some(0u64) { break false }
         if !std.rt.park_cancel(atomic_addr_of(f.wake), seq, left) { break f.is_set() }
-        if f.wake.load(Ordering.SeqCst) == seq { break f.is_set() }
+        if left is .Some && f.wake.load(Ordering.SeqCst) == seq { break f.is_set() }
         continue(wait_flag_left(timeout_ns, start, 0u64))
     }
 }

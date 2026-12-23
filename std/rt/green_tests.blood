@@ -8,8 +8,6 @@ priv struct SpikeProbe {
 
 priv fn spike_probe_addr(p: SpikeProbe) -> u64 = @intrinsic("atomic_addr");
 
-priv fn green_wait_flag_addr(f: std.sync.WaitFlag) -> u64 = @intrinsic("atomic_addr");
-
 /// 16-byte-aligned struct to verify System V AMD64 stack alignment (`RSP % 16 == 8` on entry).
 @repr(C) @align(16) @interior_mut
 priv struct Aligned16 {
@@ -77,7 +75,7 @@ priv fn green_test_prof_peer_carrier_entry(ctx: u64) -> u64 {
     let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_BYTES)
     if site_tbl == 0u64 { return 0u64 }
     zero_bytes(site_tbl, PROF_SITE_TBL_BYTES)
-    prof_table_insert(site_tbl, 0x5678u64, 16u64, 55u64, 880u64)
+    prof_table_insert(site_tbl, 0x5678u64, 16u64, 55u64, 880u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     let prev_tbl: u64 = tls_get(TLS_PROF_SITES)
     tls_set(TLS_PROF_SITES, site_tbl)
     let sched: u64 = green_sched_new()
@@ -94,7 +92,7 @@ priv fn green_test_prof_peer_carrier_entry(ctx: u64) -> u64 {
         }
         std.rt.park_point(ctx + 16u64, 0u32, .None)
         // Record a second site row after waking, to be flushed on carrier exit.
-        prof_table_insert(site_tbl, 0x9ABCu64, 24u64, 33u64, 792u64)
+        prof_table_insert(site_tbl, 0x9ABCu64, 24u64, 33u64, 792u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
         // Stay busy until the main thread has seen this carrier marked in flight again.
         std.rt.atomic_store_at<u32>(ctx, 5u32, std.sync.Ordering.Release)
         while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) == 5u32 {
@@ -3303,7 +3301,7 @@ test "green profiler: pause keeps TLS_PROF_SITES while carrier exit flushes site
         let site_tbl: u64 = rt_alloc(PROF_SITE_TBL_BYTES)
         assert site_tbl != 0u64
         zero_bytes(site_tbl, PROF_SITE_TBL_BYTES)
-        prof_table_insert(site_tbl, 0x1234u64, 8u64, 77u64, 616u64)
+        prof_table_insert(site_tbl, 0x1234u64, 8u64, 77u64, 616u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
         let prev_tbl: u64 = tls_get(TLS_PROF_SITES)
         tls_set(TLS_PROF_SITES, site_tbl)
         rt_prof_flush_scalars()
@@ -3338,7 +3336,7 @@ test "green profiler: pause keeps TLS_PROF_SITES while carrier exit flushes site
         assert green_test_prof_site_count(gtbl, 0x1234u64, 8u64) == 77u64
 
         // Same contract for `green_carrier_enter` / `green_carrier_exit`.
-        prof_table_insert(site_tbl, 0x2468u64, 8u64, 19u64, 152u64)
+        prof_table_insert(site_tbl, 0x2468u64, 8u64, 19u64, 152u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
         let (pf, ps, pt) = green_carrier_enter(sched)
         assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 1u64
         green_carrier_exit(sched, pf, ps, pt)
