@@ -439,7 +439,7 @@ priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 176u64;
 priv const GSCHED_BYTES: u64 = GSCHED_ROOT_TASK + GTASK_BYTES;
 
 /// Consecutive ready socket/poll calls a task (or carrier root) may make before yielding with a poll.
-priv const GREEN_IO_TICK_LIMIT: u64 = 64u64;
+priv const GREEN_IO_TICK_LIMIT: u64 = 16u64;
 
 /// Byte `i` of `"x86_Thread_features:"` (length 20), used by [[green_shstk_scan_step]].
 priv fn green_shstk_prefix_byte(i: u64) -> u8 {
@@ -2932,7 +2932,7 @@ priv fn green_yield_current() {
 }
 
 /// Dispatches `GREEN_OP_IO_TICK`: increments `GSCHED_IO_TICKS` on the active carrier and yields
-/// with `GSCHED_POLL_DUE = 1` every `GREEN_IO_TICK_LIMIT` (64) consecutive calls without a switch.
+/// with `GSCHED_POLL_DUE = 1` every `GREEN_IO_TICK_LIMIT` (16) consecutive calls without a switch.
 @overflow(trap)
 priv fn green_io_tick_hook() {
     if !std.os.linux() || std.perf.steps() != 0u64 { return () }

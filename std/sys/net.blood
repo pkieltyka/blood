@@ -493,6 +493,21 @@ priv enum SockDeadline {
     At { end_ns: u64 },
 }
 
+/// Per-syscall write cap on a Linux `GreenTasks` carrier (256 KiB): keeps a single large `send`,
+/// `send_from`, or `send_vectored2` from holding the carrier thread inside one kernel write while
+/// other tasks wait. Off a carrier, writes keep the full platform limit (`std.os.IO_MAX`).
+priv const NET_GREEN_WRITE_CAP: u64 = 262_144u64
+
+@inline
+priv fn net_write_end(at: u64, total: u64, on_green: bool) -> u64 {
+    let end: u64 = std.os.io_end(at, total);
+    if on_green && end - at > NET_GREEN_WRITE_CAP {
+        at + NET_GREEN_WRITE_CAP
+    } else {
+        end
+    }
+}
+
 /// True when this thread is a Linux `GreenTasks` carrier running its root or a green task.
 @inline
 priv fn net_green_on_linux() -> bool {
@@ -860,11 +875,12 @@ pub layer std.sys.Net.Live: std.sys.Net {
             try {
                 provide { std.os.Libc } {
                     let total = bytes.len;
+                    let on_green: bool = net_green_on_linux();
                     let at: u64 = 0u64;
                     while at < total {
                         if std.os.linux() { std.rt.green_io_tick() }
                         let first: Result<u64, std.os.Errno> = try {
-                            Result.Ok(send_with_flags(fd, bytes[at..std.os.io_end(at, total)], std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?)
+                            Result.Ok(send_with_flags(fd, bytes[at..net_write_end(at, total, on_green)], std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?)
                         } catch {
                             e => Result.Err(e),
                         };
@@ -886,7 +902,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                             dl = next_dl;
                                             if gr < 0i32 { break }
                                             std.rt.green_io_tick();
-                                            let r: Result<u64, std.os.Errno> = try { Result.Ok(send_with_flags(fd, bytes[at..std.os.io_end(at, total)], std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
+                                            let r: Result<u64, std.os.Errno> = try { Result.Ok(send_with_flags(fd, bytes[at..net_write_end(at, total, true)], std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
                                             match r {
                                                 .Ok(n) => {
                                                     if n == 0u64 { fail std.os.Errno { code: std.os.EPIPE } }
@@ -966,7 +982,12 @@ pub layer std.sys.Net.Live: std.sys.Net {
             try {
                 provide { std.os.Libc } {
                     if std.os.linux() { std.rt.green_io_tick() }
-                    let slice = tx.view_of()[from..end];
+                    let slice_end: u64 = if net_green_on_linux() && end - from > NET_GREEN_WRITE_CAP {
+                        from + NET_GREEN_WRITE_CAP
+                    } else {
+                        end
+                    };
+                    let slice = tx.view_of()[from..slice_end];
                     let first: Result<u64, std.os.Errno> = try {
                         Result.Ok(send_with_flags(fd, slice, std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?)
                     } catch {
@@ -1052,8 +1073,19 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 try {
                     provide { std.os.Libc } {
                         if std.os.linux() { std.rt.green_io_tick() }
+                        let (a_cap, b_cap): ([u8], [u8]) = if net_green_on_linux() {
+                            if a.len >= NET_GREEN_WRITE_CAP {
+                                (a[0u64..NET_GREEN_WRITE_CAP], b[0u64..0u64])
+                            } else {
+                                let rem: u64 = NET_GREEN_WRITE_CAP - a.len;
+                                let b_len: u64 = if b.len > rem { rem } else { b.len };
+                                (a, b[0u64..b_len])
+                            }
+                        } else {
+                            (a, b)
+                        };
                         let first: Result<u64, std.os.Errno> = try {
-                            Result.Ok(send_vectored2_flags(fd.borrow(), a, b, NET_MSG_DONTWAIT)?)
+                            Result.Ok(send_vectored2_flags(fd.borrow(), a_cap, b_cap, NET_MSG_DONTWAIT)?)
                         } catch {
                             e => Result.Err(e),
                         };
@@ -1071,7 +1103,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                             let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_WRITE, true, dl)?;
                                             dl = next_dl;
                                             if gr < 0i32 { break Option.None }
-                                            let r: Result<u64, std.os.Errno> = try { Result.Ok(send_vectored2_flags(fd.borrow(), a, b, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
+                                            let r: Result<u64, std.os.Errno> = try { Result.Ok(send_vectored2_flags(fd.borrow(), a_cap, b_cap, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
                                             match r {
                                                 .Ok(n) => break Option.Some(n),
                                                 .Err(e) if e.code == std.os.EAGAIN => continue,
@@ -1083,7 +1115,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                     };
                                     match green_done {
                                         .Some(n) => n,
-                                        .None => net_send_vectored2_posix_blocking(fd, raw, a, b, can_slice)?,
+                                        .None => net_send_vectored2_posix_blocking(fd, raw, a_cap, b_cap, can_slice)?,
                                     }
                                 } else {
                                     fail err

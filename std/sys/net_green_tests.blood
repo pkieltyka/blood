@@ -139,6 +139,28 @@ priv fn ng_fill_send_buf(fd: std.os.Fd) -> u64 {
     total
 }
 
+/// Opens a connected loopback TCP pair `(server_side, client_side)` with default kernel buffers
+/// (not shrunk to 4 KiB like `ng_tcp_pair`), for large-send / 256 KiB cap tests.
+priv fn ng_tcp_pair_default() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 };
+    let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?;
+    defer std.sys.Net.close_quiet(move l)
+    let port: u16 = std.sys.Net.local_port(l)?;
+    let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?;
+    let s_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(l)?)
+    } catch {
+        e => Result.Err(e),
+    };
+    match move s_res {
+        .Ok(s) => (move s, move c),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move c);
+            fail e
+        },
+    }
+}
+
 /// Opens a connected loopback TCP pair `(server_side, client_side)` with small kernel buffers.
 priv fn ng_tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 };
@@ -1381,14 +1403,14 @@ priv fn ng_mutex_waiter(mu: std.sync.Mutex<u64>) -> u64 {
     })
 }
 
-test "net green: 64-call green_io_tick yields ready streams, wakes quiet descriptors within 128 calls, works under mutex and cancel" {
+test "net green: 16-call green_io_tick yields ready streams, wakes quiet descriptors within 32 calls, works under mutex and cancel" {
     if !std.os.linux() || std.perf.steps() != 0u64 { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live } {
         let n_calls: u64 = 300u64;
         let fill: Vec<u8> = Vec.filled<u8>(n_calls, 0x42u8);
 
         // Part 1: one streaming task makes 300 ready 1-byte recv_upto calls on a pre-filled
-        // socket; a ready sibling runs >= 4 times before it ends.
+        // socket; a ready sibling runs >= 16 times before it ends (300 / 16 = 18 yields).
         let (stream_s, stream_c) = ng_tcp_pair()?;
         defer std.sys.Net.close_quiet(move stream_s)
         defer std.sys.Net.close_quiet(move stream_c)
@@ -1423,11 +1445,11 @@ test "net green: 64-call green_io_tick yields ready streams, wakes quiet descrip
             assert streamer.join_ok()
             assert sibling.join_ok()
         };
-        assert sib_runs.load(std.sync.Ordering.Acquire) >= 4u64
+        assert sib_runs.load(std.sync.Ordering.Acquire) >= 16u64
 
         // Part 2: ONLY `streamer` is runnable beside a parked `quiet` descriptor waiter (no other
         // yielding sibling, so without `GSCHED_POLL_DUE` `since_poll` stays < 64 for all 300 calls).
-        // `quiet` must run within 128 calls (+1 in progress) after its byte arrives.
+        // `quiet` must run within 32 calls (+1 in progress) after its byte arrives.
         std.sys.Net.send(stream_c, fill.view_of())?;
         let (quiet_s, quiet_c) = ng_tcp_pair()?;
         defer std.sys.Net.close_quiet(move quiet_s)
@@ -1466,7 +1488,7 @@ test "net green: 64-call green_io_tick yields ready streams, wakes quiet descrip
             assert streamer.join_ok()
         };
         let saw_at: u64 = quiet_saw_at.load(std.sync.Ordering.Acquire);
-        assert saw_at <= 129u64
+        assert saw_at <= 33u64
 
         // Part 3: streaming 300 ready recv calls while holding a std Mutex that a sibling wants.
         std.sys.Net.send(stream_c, fill.view_of())?;
@@ -1511,5 +1533,123 @@ test "net green: 64-call green_io_tick yields ready streams, wakes quiet descrip
         let _ = std.sync.Atomic.into_inner(move quiet_saw_at);
         let _ = std.sync.Atomic.into_inner(move quiet_parked);
         let _ = std.sync.Atomic.into_inner(move locked_flag);
+    }
+}
+
+test "net green: 256 KiB write cap slices send_from, send_vectored2, and large send beside a quiet client" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    let cap_bytes: u64 = 262_144u64;
+    let big_len: u64 = 16_777_216u64; // 16 MiB (64 x 256 KiB chunks = 4 yields at 16 calls)
+    let hdr_len: u64 = 1_024u64;
+    let sf_len: u64 = 524_288u64; // 512 KiB (> 256 KiB cap)
+
+    provide { std.sys.Net = std.sys.Net.Live } {
+        // Part 1: send_from and send_vectored2 cap each syscall at 256 KiB on a carrier.
+        let (s1, c1) = ng_tcp_pair_default()?;
+        defer std.sys.Net.close_quiet(move s1)
+        defer std.sys.Net.close_quiet(move c1)
+        let sf_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sf_len);
+        let sf_vec: Vec<u8> = Vec.filled<u8>(sf_len, 0x5Au8);
+        sf_buf.push_bytes(sf_vec.view_of());
+        let hdr_vec: Vec<u8> = Vec.filled<u8>(hdr_len, 0x48u8);
+        let body_vec: Vec<u8> = Vec.filled<u8>(sf_len, 0x42u8);
+
+        let (sf_got, sv_got): (u64, u64) = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+            let p1_done = std.sync.Atomic.new<u64>(0u64);
+            let p1_want = std.sync.Atomic.new<u64>(0u64);
+            let res: (u64, u64) = scope {
+                let drainer = fork {
+                    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64);
+                    let got: u64 = 0u64;
+                    loop {
+                        if p1_done.load(std.sync.Ordering.Acquire) != 0u64
+                            && got >= p1_want.load(std.sync.Ordering.Acquire)
+                        {
+                            break true
+                        }
+                        rx.clear();
+                        let n: u64 = try { std.sys.Net.recv_upto(s1, mut rx, 65_536u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                        if n == 0u64 { break false }
+                        got = got + n;
+                    }
+                };
+                let n_sf: u64 = try { std.sys.Net.send_from(c1, sf_buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                let _ = p1_want.fetch_add(n_sf, std.sync.Ordering.AcqRel);
+                let n_sv: u64 = try { std.sys.Net.send_vectored2(c1, hdr_vec.view_of(), body_vec.view_of())? } catch { std.sys.IoError { .. } => 0u64 };
+                let _ = p1_want.fetch_add(n_sv, std.sync.Ordering.AcqRel);
+                p1_done.store(1u64, std.sync.Ordering.Release);
+                assert drainer.join_ok()
+                (n_sf, n_sv)
+            };
+            let _ = std.sync.Atomic.into_inner(move p1_done);
+            let _ = std.sync.Atomic.into_inner(move p1_want);
+            res
+        };
+        assert sf_got > 0u64 && sf_got <= cap_bytes
+        assert sv_got > 0u64 && sv_got <= cap_bytes
+
+        // Part 2: one 16 MiB Net.send drained by a dedicated OffPoolTasks OS thread while a quiet
+        // green client waits on its own socket; the quiet client must wake before the 16 MiB send completes.
+        let (big_s, big_c) = ng_tcp_pair_default()?;
+        defer std.sys.Net.close_quiet(move big_s)
+        defer std.sys.Net.close_quiet(move big_c)
+        let (q_s, q_c) = ng_tcp_pair_default()?;
+        defer std.sys.Net.close_quiet(move q_s)
+        defer std.sys.Net.close_quiet(move q_c)
+
+        let big_payload: Vec<u8> = Vec.filled<u8>(big_len, 0xA5u8);
+        let send_done = std.sync.Atomic.new<u64>(0u64);
+        let quiet_saw_during = std.sync.Atomic.new<u64>(0u64);
+        let quiet_parked = std.sync.Atomic.new<u64>(0u64);
+
+        let recv_total: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+            scope {
+                let ext_drainer = fork {
+                    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64);
+                    let got: u64 = 0u64;
+                    while got < big_len {
+                        rx.clear();
+                        let n: u64 = try { std.sys.Net.recv_upto(big_s, mut rx, 262_144u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                        if n == 0u64 { break }
+                        got = got + n;
+                    }
+                    got
+                };
+                let green_ok: bool = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+                    scope {
+                        let quiet = fork {
+                            quiet_parked.store(1u64, std.sync.Ordering.Release);
+                            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+                            let n: u64 = try { std.sys.Net.recv_upto(q_s, mut rx, 1u64)? } catch { std.sys.IoError { .. } => 0u64 };
+                            if n == 1u64 && send_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                                quiet_saw_during.store(1u64, std.sync.Ordering.Release);
+                            }
+                            n == 1u64
+                        };
+                        let sender = fork {
+                            while quiet_parked.load(std.sync.Ordering.Acquire) == 0u64 {
+                                let _ = std.rt.green_yield();
+                            }
+                            let _ = std.rt.green_yield();
+                            let _ = try std.sys.Net.send(q_c, b"Q");
+                            let ok: bool = try { std.sys.Net.send(big_c, big_payload.view_of())?; true } catch { std.sys.IoError { .. } => false };
+                            send_done.store(1u64, std.sync.Ordering.Release);
+                            ok
+                        };
+                        let q_ok = quiet.join_ok();
+                        let s_ok = sender.join_ok();
+                        q_ok && s_ok
+                    }
+                };
+                let d_got = ext_drainer.join_ok();
+                assert green_ok
+                d_got
+            }
+        };
+        assert recv_total == big_len
+        assert quiet_saw_during.load(std.sync.Ordering.Acquire) == 1u64
+        let _ = std.sync.Atomic.into_inner(move send_done);
+        let _ = std.sync.Atomic.into_inner(move quiet_saw_during);
+        let _ = std.sync.Atomic.into_inner(move quiet_parked);
     }
 }

@@ -1771,10 +1771,10 @@ test "green io: green_sched_run_all resets GSCHED_IO_TICKS before returning to a
         let (pf, ps, pt) = green_carrier_enter(sched);
         defer green_carrier_exit(sched, pf, ps, pt)
 
-        // Child makes 63 ticks and exits via green_sched_run_all (wait_target == 0).
+        // Child makes 15 ticks (one shy of GREEN_IO_TICK_LIMIT = 16) and exits via green_sched_run_all (wait_target == 0).
         assert green_sched_spawn(sched, || -> () {
             let i: u64 = 0u64;
-            while i < 63u64 {
+            while i < 15u64 {
                 green_io_tick();
                 i = i + 1u64
             }
@@ -1783,7 +1783,7 @@ test "green io: green_sched_run_all resets GSCHED_IO_TICKS before returning to a
         assert ok0
         assert rt_load_u64(sched, GSCHED_IO_TICKS) == 0u64
 
-        // Spawn a sibling: root's first tick must NOT yield early; its 64th tick must yield.
+        // Spawn a sibling: root's first tick must NOT yield early; its 16th tick must yield.
         let sib_ran = GioWord {};
         let sib_a: u64 = gio_word_addr(sib_ran);
         assert green_sched_spawn(sched, || -> () {
@@ -1792,7 +1792,7 @@ test "green io: green_sched_run_all resets GSCHED_IO_TICKS before returning to a
         green_io_tick();
         assert std.rt.atomic_load_at<u64>(sib_a, std.sync.Ordering.Acquire) == 0u64
         let j: u64 = 1u64;
-        while j < 64u64 {
+        while j < 16u64 {
             green_io_tick();
             j = j + 1u64
         }
