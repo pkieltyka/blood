@@ -5113,8 +5113,11 @@ pub fn rt_prof_snapshot_allocs() -> std.Option<(u64, u64)> {
 }
 
 /// Flushes this thread's monotonic TLS counter deltas (`STATE_HEAP_ALLOCS`, `STATE_HEAP_BYTES`,
-/// `STATE_BUFFER_COPIES`) and any per-site table entries together under `ROOT_PROF_LOCK` so exit
-/// never observes split scalars or scalars without their matching site table.
+/// `STATE_BUFFER_COPIES`) and any per-site table entries together under `ROOT_PROF_LOCK` so this
+/// call never publishes split scalars or scalars without their matching site table. (Green
+/// carriers flush scalars alone on task pauses while holding `ROOT_PROF_INFLIGHT` via
+/// [[rt_prof_job_enter]], so a concurrent exit marks the report incomplete until the carrier
+/// performs a full flush here before sleeping in the kernel or exiting.)
 /// Idempotent: never resets `STATE_HEAP_*` so `@budget` and `std.perf.heap_allocs()` stay intact.
 /// When `free_table` is `true` (thread teardown / `buf_flush`), frees the 40 KiB per-thread table
 /// outside the lock. On `.Frozen` returns immediately without touching the allocator.
