@@ -8463,7 +8463,15 @@ pub fn pool_yield_now() {
     if page == 0 || std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING {
         return ()
     }
-    let me: u64 = pool_slot_peek(page);
+    // A running green task has no runnable token of its own to give (its carrier pool worker still
+    // needs its token for sibling tasks), so treat it as an off-slot caller (`POOL_MAX_SLOTS`):
+    // owed-worker retries, rescue startup, retired-thread reaping, and carrier wakes above still
+    // run, while `pool_p_give` below is skipped. The carrier idle loop clears `TLS_FLAG_GREEN`.
+    let me: u64 = if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 {
+        POOL_MAX_SLOTS
+    } else {
+        pool_slot_peek(page)
+    };
     if me >= POOL_MAX_SLOTS { return () }
     if !pool_any_work_on(page) { return () }
     if pool_p_over(page) { pool_yield(); return () }
@@ -8649,10 +8657,6 @@ pub fn pool_block_hint() {
     }
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
     if page == 0 { return () }
-    // A running green task must never hand off its carrier pool worker's runnable token (its
-    // siblings still run on this carrier); the carrier idle loop clears `TLS_FLAG_GREEN` before
-    // calling `pool_block_hint()`.
-    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 { return () }
     if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING
         || (std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire) < 2
             && std.rt.atomic_load_at<u64>(page + POOL_BASE_CAP_OFF, std.sync.Ordering.Acquire) < 2)
@@ -8669,7 +8673,15 @@ pub fn pool_block_hint() {
         if pool_retired_count_on(page) != 0 { let _ = pool_reap_retired(page) }
         pool_blocking_retry_from_waiter(page)
     }
-    let me: u64 = pool_slot_peek(page);
+    // A running green task has no runnable token of its own to give (its carrier pool worker still
+    // needs its token for sibling tasks), so treat it as an off-slot caller (`POOL_MAX_SLOTS`):
+    // owed-worker retries, rescue startup, retired-thread reaping, and carrier wakes above still
+    // run, while `pool_p_give` below is skipped. The carrier idle loop clears `TLS_FLAG_GREEN`.
+    let me: u64 = if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 {
+        POOL_MAX_SLOTS
+    } else {
+        pool_slot_peek(page)
+    };
     if me >= POOL_MAX_SLOTS {
         if pool_spawn_may_recover(page)
             || std.rt.atomic_load_at<u32>(page + POOL_HANDOFF_PENDING_OFF, std.sync.Ordering.Acquire) != 0

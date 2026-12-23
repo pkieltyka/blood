@@ -42,6 +42,17 @@ priv shareable extern service GreenTestThreadSym {
     @c_symbol("green_test_wake_hammer_entry") fn wake_hammer_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_storm_waker_entry") fn storm_waker_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_recycle_hammer_entry") fn recycle_hammer_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_publish_race_entry") fn publish_race_entry() -> std.ffi.CFn<u64>;
+}
+
+/// System thread that triggers first green publication right after signaling `go_a`.
+@c_fn("green_test_publish_race_entry")
+priv fn green_test_publish_race_entry(go_a: u64) -> u64 {
+    if go_a == 0u64 || !std.os.linux() { return 0u64 }
+    std.rt.atomic_store_at<u32>(go_a, 1u32, std.sync.Ordering.Release)
+    let s: u64 = green_sched_new()
+    if s != 0u64 { green_sched_destroy(s) }
+    0u64
 }
 
 /// System thread that continuously creates and destroys green schedulers so `GTBL_RECYCLE_LOCK` is
@@ -2351,6 +2362,29 @@ test "green fork: a forked child wakes a word cleanly even while another thread 
 
 test "green fork: a forked child creates and destroys a scheduler while another thread hammers green_sched_new/destroy" {
     if !green_tests_ready("fork_recycle_wipeonfork") { return }
+    // 1. Deterministic check: hold the recycle lock in the parent, fork, and verify the child
+    //    never spins in `green_sched_new`/`green_sched_destroy` (catches moving the lock off the
+    //    MADV_WIPEONFORK table 100% of the time).
+    let (st_held, _) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        assert green_publish(page)
+        let lock_a: u64 = green_sched_recycle_lock_addr(page)
+        assert lock_a != 0u64
+        green_spin_lock(lock_a)
+        let cst: i32 = provide { std.test.TrapChild } {
+            try { std.test.run_child(|| -> () {
+                let _ = std.test.TrapChild.alarm(1u32)
+                let s: u64 = green_sched_new()
+                assert s != 0u64
+                green_sched_destroy(s)
+            })? } catch { std.os.Errno { .. } => -1i32 }
+        }
+        green_spin_unlock(lock_a)
+        assert cst == 0i32
+    })
+    assert st_held == 0i32
+
+    // 2. Concurrent hammer check alongside 300 forks.
     let (st, _) = green_test_child(|| -> () {
         assert green_publish(pool_page())
         let stop = SpikeProbe {}
@@ -2375,6 +2409,84 @@ test "green fork: a forked child creates and destroys a scheduler while another 
         assert bad == 0i32
     })
     assert st == 0i32
+}
+
+test "green fork: a child forked during first publication disables green cleanly and keeps wakes safe" {
+    if !green_tests_ready("fork_during_publish") { return }
+    // 1. State set by hand: both with hook code already set (published wiped table) and with hook code 0.
+    for with_hook in [true, false] {
+        let (st_hand, _) = green_test_child(|| -> () {
+            let page: u64 = pool_page()
+            assert page != 0u64
+            if with_hook {
+                assert green_publish(page)
+            } else {
+                std.rt.atomic_store_at<u64>(page + GREEN_HOOK_CODE_OFF, 0u64, std.sync.Ordering.SeqCst)
+                std.rt.atomic_store_at<u64>(page + GREEN_TABLE_OFF, 0u64, std.sync.Ordering.SeqCst)
+            }
+            let parent_pub: u64 = (green_pid_u64() << 2u64) | GREEN_PUB_PUBLISHING
+            std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, parent_pub, std.sync.Ordering.SeqCst)
+            let word = SpikeProbe {}
+            let word_a: u64 = spike_probe_addr(word)
+            let cst: i32 = provide { std.test.TrapChild } {
+                try { std.test.run_child(|| -> () {
+                    let _ = std.test.TrapChild.alarm(1u32)
+                    // Calling green_sched_new directly (even without calling green_platform_ok first)
+                    // and green_platform_ok must both see the vanished parent publisher and fail closed.
+                    assert !green_publish(page)
+                    assert green_sched_new() == 0u64
+                    assert !green_platform_ok()
+                    assert std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire) == GREEN_PUB_FAILED
+                    std.rt.wake_one_u32(word_a)
+                    std.rt.wake_all_u32(word_a)
+                })? } catch { std.os.Errno { .. } => -1i32 }
+            }
+            assert cst == 0i32
+            // Parent's private pool page is untouched by the child's transition to GREEN_PUB_FAILED.
+            assert std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire) == parent_pub
+        })
+        assert st_hand == 0i32
+    }
+
+    // 2. Real race: fork while another thread runs first publication (0..2 ms offsets across 24 rounds).
+    let (st_race, _) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        assert page != 0u64
+        let pub_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.publish_race_entry()) }
+        let word = SpikeProbe {}
+        let word_a: u64 = spike_probe_addr(word)
+        let nap = SpikeProbe {}
+        let nap_a: u64 = spike_probe_addr(nap)
+        for round in 0..24u64 {
+            // Reset publication words in this isolated child so each round runs a real first publication.
+            std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_UNSET, std.sync.Ordering.SeqCst)
+            std.rt.atomic_store_at<u64>(page + GREEN_HOOK_CODE_OFF, 0u64, std.sync.Ordering.SeqCst)
+            std.rt.atomic_store_at<u64>(page + GREEN_TABLE_OFF, 0u64, std.sync.Ordering.SeqCst)
+            let go = SpikeProbe {}
+            let go_a: u64 = spike_probe_addr(go)
+            let tid: u64 = 0u64
+            assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(pub_fp), thread_ptr(go_a)) } == 0i32
+            while std.rt.atomic_load_at<u32>(go_a, std.sync.Ordering.Acquire) == 0u32 {
+                let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+            }
+            let delay_ns: u64 = (round % 4u64) * 500_000u64
+            if delay_ns > 0u64 {
+                park_u32_timeout_raw(nap_a, 0u32, delay_ns)
+            }
+            let cst: i32 = provide { std.test.TrapChild } {
+                try { std.test.run_child(|| -> () {
+                    let _ = std.test.TrapChild.alarm(2u32)
+                    let s: u64 = green_sched_new()
+                    if s != 0u64 { green_sched_destroy(s) }
+                    std.rt.wake_one_u32(word_a)
+                    std.rt.wake_all_u32(word_a)
+                })? } catch { std.os.Errno { .. } => -1i32 }
+            }
+            assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+            assert cst == 0i32
+        }
+    })
+    assert st_race == 0i32
 }
 
 priv fn green_root_yield_fairness_child(how: u64) {
@@ -2494,11 +2606,20 @@ priv fn green_owed_blocking_worker_child(how: u64) {
         })
         let (ok, _) = green_sched_run_all(sched)
         assert ok
-    } else {
+    } else if how == 1u64 {
         let (pf, ps, pt) = green_carrier_enter(sched)
         std.rt.atomic_store_at<u32>(parked, 1u32, std.sync.Ordering.SeqCst)
         park_point(word, 0u32, .None)
         green_carrier_exit(sched, pf, ps, pt)
+    } else {
+        // System wait (`park_point_system`) invoked while `TLS_FLAG_GREEN` is set must still run
+        // `pool_block_hint()`'s owed-worker retry (without giving away a carrier's runnable token).
+        assert green_sched_spawn(sched, || -> () {
+            std.rt.atomic_store_at<u32>(parked, 1u32, std.sync.Ordering.SeqCst)
+            park_point_system(word, 0u32, .None)
+        })
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok
     }
     green_sched_destroy(sched)
     let _ = std.u64.black_box(he)
@@ -2506,9 +2627,9 @@ priv fn green_owed_blocking_worker_child(how: u64) {
     assert std.rt.atomic_load_at<u32>(word, std.sync.Ordering.Acquire) == 1u32
 }
 
-test "green idle: an idle carrier slices waits and calls pool_block_hint to start owed blocking workers" {
+test "green idle: an idle carrier and a green system wait both call pool_block_hint to start owed blocking workers" {
     if !green_tests_ready("idle_owed_blocking_worker") { return }
-    for how in 0..2u64 {
+    for how in 0..3u64 {
         let (st, _) = green_test_child(|| -> () { green_owed_blocking_worker_child(how) })
         assert st == 0i32
     }

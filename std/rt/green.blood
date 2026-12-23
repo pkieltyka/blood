@@ -76,7 +76,10 @@ priv const GREEN_FAULT_IDLE_HOOK_OFF: u64 = GREEN_LINE_OFF + 176u64;
 priv const GREEN_FAULT_WAKE_HOOK_OFF: u64 = GREEN_LINE_OFF + 184u64;
 priv const GREEN_FAULT_WIPEONFORK_OFF: u64 = GREEN_LINE_OFF + 192u64;
 
-/// Publication states stored in `GREEN_PUB_STATE_OFF`.
+/// Publication states stored in `GREEN_PUB_STATE_OFF` (low 2 bits = tag; while `GREEN_PUB_PUBLISHING`,
+/// upper bits carry the publishing process's `getpid()` so a child forked mid-publication detects
+/// the vanished publisher, marks `GREEN_PUB_FAILED` in its private pool page, and keeps green off).
+priv const GREEN_PUB_TAG_MASK: u64 = 3u64;
 priv const GREEN_PUB_UNSET: u64 = 0u64;
 priv const GREEN_PUB_PUBLISHING: u64 = 1u64;
 priv const GREEN_PUB_READY: u64 = 2u64;
@@ -563,6 +566,34 @@ priv fn green_resolve_context_fns() -> (u64, u64) {
     }
 }
 
+/// Returns the current process ID as `u64` (used only during first publication and by a waiter
+/// observing an in-progress publication, to detect a `fork()` child whose publisher vanished).
+priv fn green_pid_u64() -> u64 {
+    if !std.os.linux() { return 0u64 }
+    let p: i32 = provide { RtProfPosix } { RtProfPosix.getpid() };
+    if p > 0i32 { p.to_u64() } else { 0u64 }
+}
+
+/// Checks whether a `GREEN_PUB_STATE_OFF` value represents an in-progress publication owned by a
+/// different process (parent before `fork()`). If so, transitions this child's private pool page
+/// to `GREEN_PUB_FAILED` and returns `GREEN_PUB_FAILED` so green stays disabled in the child.
+priv fn green_pub_state_check_fork(page: u64, cur: u64) -> u64 {
+    if (cur & GREEN_PUB_TAG_MASK) == GREEN_PUB_PUBLISHING {
+        let owner_pid: u64 = cur >> 2u64;
+        if owner_pid != green_pid_u64() {
+            let _ = std.rt.atomic_cas_at<u64>(
+                page + GREEN_PUB_STATE_OFF,
+                cur,
+                GREEN_PUB_FAILED,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            );
+            return GREEN_PUB_FAILED
+        }
+    }
+    cur
+}
+
 /// Whether this host and carrier thread satisfy every precondition for green-thread switching:
 /// Linux x86-64, native (not VM), 512-byte TLS block, program build (`STATE_ARGV != 0`),
 /// zero export depth, lockdep off, deterministic scheduler off, `getcontext`/`setcontext` resolved,
@@ -588,7 +619,8 @@ pub fn green_platform_ok() -> bool {
     if !green_thread_shstk_ok() { return false }
     let page: u64 = pool_page();
     if page == 0u64 { return false }
-    if std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire) == GREEN_PUB_FAILED {
+    let pub_st: u64 = std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire);
+    if green_pub_state_check_fork(page, pub_st) == GREEN_PUB_FAILED {
         return false
     }
     green_membarrier_ok(page)
@@ -596,24 +628,28 @@ pub fn green_platform_ok() -> bool {
 
 /// Publishes the process-wide green parking table and dispatch slot on `page`'s green line once,
 /// followed by `membarrier(MEMBARRIER_CMD_GLOBAL)` so no concurrent waker that saw a zero hook
-/// word can miss a task that later parks. On failure, records `GREEN_PUB_FAILED` while leaving
-/// any published table/slot valid forever.
+/// word can miss a task that later parks. While publishing, `GREEN_PUB_STATE_OFF` carries
+/// `(getpid() << 2) | GREEN_PUB_PUBLISHING` so a child forked mid-publication detects the vanished
+/// publisher, marks `GREEN_PUB_FAILED`, and keeps green off (any wakes remain safe because
+/// `GREEN_TABLE_OFF` is already `MADV_WIPEONFORK`-marked before `GREEN_HOOK_CODE_OFF` is stored).
 @overflow(trap)
 priv fn green_publish(page: u64) -> bool {
     if !std.os.linux() || page == 0u64 { return false }
     let st0: u64 = std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire);
     if st0 == GREEN_PUB_READY { return true }
-    if st0 == GREEN_PUB_FAILED { return false }
+    if green_pub_state_check_fork(page, st0) == GREEN_PUB_FAILED { return false }
+    let my_pub: u64 = (green_pid_u64() << 2u64) | GREEN_PUB_PUBLISHING;
     let (prev, won) = std.rt.atomic_cas_at<u64>(
         page + GREEN_PUB_STATE_OFF,
         GREEN_PUB_UNSET,
-        GREEN_PUB_PUBLISHING,
+        my_pub,
         std.sync.Ordering.AcqRel,
         std.sync.Ordering.Acquire,
     );
     if !won {
         let cur: u64 = prev;
-        while cur == GREEN_PUB_PUBLISHING {
+        while (cur & GREEN_PUB_TAG_MASK) == GREEN_PUB_PUBLISHING {
+            if green_pub_state_check_fork(page, cur) == GREEN_PUB_FAILED { return false }
             let _ = provide { ThreadSys } { ThreadSys.yield_now() };
             cur = std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire)
         }
@@ -722,11 +758,17 @@ priv fn green_bucket_unlock(bkt: u64) {
     green_spin_unlock(bkt + GBKT_LOCK)
 }
 
+/// Returns the address of the recycled-`GreenSched` free-list spinlock inside `GreenTable`, or `0`.
+priv fn green_sched_recycle_lock_addr(page: u64) -> u64 {
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { 0u64 } else { table + GTBL_RECYCLE_LOCK }
+}
+
 /// Pops a recycled `GreenSched` record from `GreenTable`'s `MADV_WIPEONFORK` free list, or returns `0`.
 priv fn green_sched_recycle_pop(page: u64) -> u64 {
-    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
-    if table == 0u64 { return 0u64 }
-    let lock_a: u64 = table + GTBL_RECYCLE_LOCK;
+    let lock_a: u64 = green_sched_recycle_lock_addr(page);
+    if lock_a == 0u64 { return 0u64 }
+    let table: u64 = lock_a - GTBL_RECYCLE_LOCK;
     green_spin_lock(lock_a);
     let head: u64 = rt_load_u64(table, GTBL_RECYCLE_HEAD);
     if head != 0u64 {
@@ -739,12 +781,12 @@ priv fn green_sched_recycle_pop(page: u64) -> u64 {
 
 /// Pushes a cleaned `GreenSched` record onto `GreenTable`'s `MADV_WIPEONFORK` free list (never freed).
 priv fn green_sched_recycle_push(page: u64, sched: u64) {
-    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
-    if table == 0u64 {
+    let lock_a: u64 = green_sched_recycle_lock_addr(page);
+    if lock_a == 0u64 {
         rt_free(sched);
         return ()
     }
-    let lock_a: u64 = table + GTBL_RECYCLE_LOCK;
+    let table: u64 = lock_a - GTBL_RECYCLE_LOCK;
     green_spin_lock(lock_a);
     rt_store_u64(sched, GSCHED_RECYCLE_NEXT, rt_load_u64(table, GTBL_RECYCLE_HEAD));
     rt_store_u64(table, GTBL_RECYCLE_HEAD, sched);
