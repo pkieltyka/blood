@@ -342,6 +342,43 @@ priv shareable extern service NetSys {
     fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr: std.os.SockAddrIn, mut addrlen: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom";
 }
 
+/// Waits for `dir` (`std.rt.GREEN_IO_READ` or `std.rt.GREEN_IO_WRITE`) on Linux descriptor `raw`
+/// through the active green carrier's poller, until `end_ns` if `has_deadline`. Returns `1` when
+/// ready, `0` when `end_ns` expires (`has_deadline == true`), or `-1` when not on a Linux green
+/// carrier so the caller falls through to its OS wait path. Fails
+/// `ECANCELED` on scope cancellation, `EBADF` when another task or thread closes `raw` through
+/// `std.os.close`, or the kernel errno on failure. A carrier's first socket wait opens two
+/// descriptors (`epoll` and `eventfd`) for its poller and fails with that OS error (such as
+/// `EMFILE`/`ENFILE`) if no descriptors remain.
+priv fn std.net_green_wait(raw: i32, dir: u32, end_ns: u64, has_deadline: bool) -> i32 fails { std.os.Errno } {
+    if !std.os.linux() || !std.rt.green_on_carrier() {
+        return -1i32
+    }
+    let dl: u64 = if has_deadline {
+        let now: u64 = std.rt.monotonic_ns();
+        let left: u64 = if end_ns > now { end_ns - now } else { 0u64 };
+        std.rt.green_io_deadline(Option.Some(left))
+    } else {
+        0u64
+    };
+    let r: i64 = std.rt.green_io_wait(raw, dir, dl);
+    if r == std.rt.GREEN_IO_READY {
+        1i32
+    } else if r == std.rt.GREEN_IO_TIMED_OUT {
+        0i32
+    } else if r == std.rt.GREEN_IO_OFF {
+        -1i32
+    } else if r == std.rt.GREEN_IO_CANCELLED {
+        fail std.os.Errno { code: std.os.ECANCELED }
+    } else if r == std.rt.GREEN_IO_CLOSED {
+        fail std.os.Errno { code: std.os.EBADF }
+    } else if r < 0i64 {
+        fail std.os.Errno { code: (0i64 - r).to_i32() }
+    } else {
+        -1i32
+    }
+}
+
 /// The shortest and the longest a socket wait in a task scope stays in the kernel before it looks at
 /// its scope again.
 priv const std.NET_WAIT_SLICE_MIN_NS: u64 = 20_000_000
@@ -421,6 +458,13 @@ priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: Option<u64>, beg
     loop {
         if std.net_poll_slice(raw, events, end_ns, began_ns)? is .Some(ready) { return ready }
     }
+}
+
+/// Answers whether socket `raw` can be written before `end_ns`: waits on the green carrier when the calling
+/// task runs on one, and in [[std.net_poll_wait_sliced]] otherwise.
+priv fn std.net_wait_writable(raw: i32, end_ns: Option<u64>, began_ns: Option<u64>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let on_green = std.net_green_wait(raw, std.rt.GREEN_IO_WRITE, end_ns ?? 0, end_ns is .Some(_))?
+    if on_green >= 0 { on_green > 0 } else { std.net_poll_wait_sliced(raw, std.os.POLLOUT, end_ns, began_ns)? }
 }
 
 /// Whether POSIX socket `raw` listens, so its next `accept` can be waited for: `SO_ACCEPTCONN` on Linux,
@@ -1775,13 +1819,14 @@ pub fn std.os.tcp_connect_addr(
 
 /// Dials IPv4 or IPv6 `addr` until the monotonic instant `deadline_end_ns` (`ETIMEDOUT`), if there is
 /// one. A dial with a deadline waits in `poll`, and so does one that holds an active
-/// `std.rt.enter_blocking` bracket (`sliced`) and [[std.net_wait_is_sliced]]; any other waits in
-/// `connect`. The new socket is blocking, and closed before returning on any error.
+/// `std.rt.enter_blocking` bracket (`sliced`) and [[std.net_wait_is_sliced]]. On a green carrier every dial
+/// waits on the carrier; any other waits in `connect`. The new socket is blocking, and closed before
+/// returning on any error.
 priv fn std.tcp_connect_addr_at(addr: std.sys.SocketAddr, deadline_end_ns: Option<u64>, sliced: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Wasm {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
-    let polled: bool = deadline_end_ns is .Some(_) || (sliced && std.net_wait_is_sliced())
+    let polled: bool = deadline_end_ns is .Some(_) || (sliced && std.net_wait_is_sliced()) || (std.os.linux() && std.rt.green_on_carrier())
     let raw: i32 = socket_for_family(addr.family(), std.os.SOCK_STREAM | (if polled { std.os.SOCK_NONBLOCK } else { 0 }))?
     let fd: std.os.Fd = std.os.from_raw(raw)
     let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
@@ -1795,7 +1840,7 @@ priv fn std.tcp_connect_addr_at(addr: std.sys.SocketAddr, deadline_end_ns: Optio
             }
         } else {
             if !connect_start_nonblocking_sa(raw, sin, namelen, std.os.linux())? {
-                if !std.net_poll_wait_sliced(raw, std.os.POLLOUT, deadline_end_ns, if sliced { .Some(std.rt.monotonic_ns()) } else { .None })? {
+                if !std.net_wait_writable(raw, deadline_end_ns, if sliced { .Some(std.rt.monotonic_ns()) } else { .None })? {
                     fail std.os.Errno { code: std.os.ETIMEDOUT }
                 }
                 check_so_error_raw(raw)?
@@ -1859,7 +1904,7 @@ priv fn std.connect_fd_at(fd: std.os.Fd, addr: std.sys.SocketAddr, sliced: bool)
     }
     let raw: i32 = fd.borrow().raw_fd()
     let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
-    if sliced && std.net_wait_is_sliced() {
+    if (sliced && std.net_wait_is_sliced()) || (std.os.linux() && std.rt.green_on_carrier()) {
         let stream: bool = get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_TYPE)? == std.os.SOCK_STREAM
         if stream {
             if std.os.target() is .Windows {
@@ -1874,7 +1919,7 @@ priv fn std.connect_fd_at(fd: std.os.Fd, addr: std.sys.SocketAddr, sliced: bool)
                     let restored: bool = false
                     defer { if !restored { let _ = try std.os.fcntl_nonblocking(raw, false) } }
                     if !connect_start_nonblocking_sa(raw, sin, namelen, true)? {
-                        if !std.net_poll_wait_sliced(raw, std.os.POLLOUT, snd_end, .Some(std.rt.monotonic_ns()))? { fail std.os.Errno { code: std.os.EINPROGRESS } }
+                        if !std.net_wait_writable(raw, snd_end, if sliced { .Some(std.rt.monotonic_ns()) } else { .None })? { fail std.os.Errno { code: std.os.EINPROGRESS } }
                         check_so_error_raw(raw)?
                     }
                     std.os.fcntl_nonblocking(raw, false)?
@@ -1919,7 +1964,7 @@ priv fn connect_blocking_sa(raw: i32, sin: std.os.SockAddrIn, namelen: u32, slic
         },
     }
     if !connected {
-        let _ = std.net_poll_wait_sliced(raw, std.os.POLLOUT, .None, if sliced { .Some(std.rt.monotonic_ns()) } else { .None })?
+        let _ = std.net_wait_writable(raw, .None, if sliced { .Some(std.rt.monotonic_ns()) } else { .None })?
         check_so_error_raw(raw)?
     }
 }

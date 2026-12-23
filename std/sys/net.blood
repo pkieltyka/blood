@@ -114,7 +114,8 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// to the platform per-call limit: `std.os.IO_MAX` on POSIX, `std.sys.WIN_NET_IO_MAX` on
     /// Windows) even when `into` holds more spare capacity. When `max_bytes == 0`, returns `0`
     /// immediately without reserving or reading (pass `max_bytes > 0` to distinguish a zero cap
-    /// from EOF). Otherwise returns how many bytes landed, or `0` once the peer closed.
+    /// from EOF). Otherwise returns how many bytes landed, or `0` once the peer closed. On a green
+    /// carrier, waiting follows the socket's `SO_RCVLOWAT` low-water mark.
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError };
     /// How many bytes `fd` holds that a `recv` would return without waiting.
     fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
@@ -158,8 +159,10 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// Connects an existing IPv4 (`AF_INET`) or IPv6 (`AF_INET6`) socket `fd` (stream or datagram)
     /// to `addr`, leaving `fd` open on failure (`std.os.connect_fd`). Completes `EINTR` via `poll`
     /// / `WSAPoll` and `SO_ERROR`; on a non-blocking socket, an in-progress handshake fails
-    /// `EINPROGRESS` (POSIX) or `EAGAIN` (Windows `WSAEWOULDBLOCK`). Layers that do not override
-    /// this op fail `std.os.ENOTSUP`; WASM fails `std.os.ENOSYS`.
+    /// `EINPROGRESS` (POSIX) or `EAGAIN` (Windows `WSAEWOULDBLOCK`). After a failed or timed-out
+    /// `connect_fd`, close the socket and open a new one rather than retrying on the same
+    /// descriptor, and do not change its blocking mode while a task is connecting on it. Layers
+    /// that do not override this op fail `std.os.ENOTSUP`; WASM fails `std.os.ENOSYS`.
     fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
@@ -465,6 +468,84 @@ priv fn net_token_or_none(opt: Option<std.rt.BlockToken>) -> std.rt.BlockToken {
     }
 }
 
+/// Per-syscall write cap on a Linux `GreenTasks` carrier (256 KiB): keeps a single large `send`,
+/// `send_from`, or `send_vectored2` on a blocking socket from holding the carrier thread inside one
+/// kernel write while other tasks wait. Off a carrier, or for sockets left non-blocking by the
+/// caller in `send_from`/`send_vectored2`, writes keep the full platform limit (`std.os.IO_MAX`) so
+/// edge-triggered pollers never see an artificial short write.
+priv const NET_GREEN_WRITE_CAP: u64 = 262_144u64
+
+@inline
+priv fn net_write_end(at: u64, total: u64, on_green: bool) -> u64 {
+    let end: u64 = std.os.io_end(at, total);
+    if on_green && end - at > NET_GREEN_WRITE_CAP {
+        at + NET_GREEN_WRITE_CAP
+    } else {
+        end
+    }
+}
+
+/// True when `send_from` or `send_vectored2` should cap a write larger than `NET_GREEN_WRITE_CAP`
+/// on a Linux green carrier. Reads the socket's blocking mode only when `over_cap` holds, and
+/// returns `false` on non-blocking sockets so edge-triggered pollers never stall on an artificial
+/// short write.
+@inline
+priv fn net_should_cap_green_write(raw: i32, over_cap: bool) -> bool needs { std.os.Libc } {
+    if !over_cap || !net_green_on_linux() { return false }
+    let (bstate, _) = net_fd_block_state(raw);
+    !(bstate is .NonBlocking)
+}
+
+/// True when this thread is a Linux `GreenTasks` carrier running its root or a green task.
+@inline
+priv fn net_green_on_linux() -> bool {
+    std.os.linux() && std.rt.green_on_carrier()
+}
+
+/// True when a POSIX socket data call should try `MSG_DONTWAIT` first (either someone
+/// minds the wait, or a Linux green carrier may park on its poller).
+@inline
+priv fn net_may_nonblock_try() -> bool {
+    net_wait_is_watched() || net_green_on_linux()
+}
+
+/// Waits for `dir` on `raw` until `end_ns` on the active Linux green carrier and answers `true` when it is
+/// ready. Fails `EAGAIN` once `end_ns` has passed, and answers `false` when there is no carrier to wait on, so
+/// the caller goes on to its OS wait path.
+priv fn net_green_ready(raw: i32, dir: u32, end_ns: Option<u64>) -> bool fails { std.os.Errno } {
+    let rc = net_green_wait(raw, dir, end_ns ?? 0, end_ns is .Some(_))?
+    if rc == 0 { fail std.os.Errno { code: std.os.EAGAIN } }
+    rc > 0
+}
+
+/// Runs `take`, which accepts from the blocking listener `raw`, on a Linux green carrier without an
+/// `enter_blocking` bracket: temporarily sets `O_NONBLOCK` around each try, restores blocking mode
+/// unconditionally before returning, failing, or waiting, and waits on the carrier with `SO_RCVTIMEO` on
+/// `EAGAIN`. Returns `.None` when there is no carrier to wait on.
+priv fn net_green_accept_loop(raw: i32, take: () -> Result<std.os.Fd, std.os.Errno>) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
+    let end_ns: Option<u64> = .None
+    let asked = false
+    loop {
+        let got: Result<std.os.Fd, std.os.Errno> = {
+            std.os.fcntl_nonblocking(raw, true)?
+            defer { let _ = try std.os.fcntl_nonblocking(raw, false) }
+            take()
+        }
+        match move got {
+            .Ok(client) => break .Some(move client),
+            .Err(e) => if !net_posix_is_eagain(e.code) { fail e },
+        }
+        if !asked {
+            end_ns = net_sock_timeout_end_ns(raw, NET_SO_RCVTIMEO)?
+            asked = true
+        }
+        if !net_green_ready(raw, std.rt.GREEN_IO_READ, end_ns)? { break .None }
+        // Read the mode again after the wait, so that a sibling's `set_nonblocking(true)` survives.
+        let (bstate, _) = net_fd_block_state(raw)
+        if bstate is .NonBlocking { break .Some(take()?) }
+    }
+}
+
 /// How many descriptor numbers have a turn for `accept` (Linux's default `fs.nr_open`): one word each in the
 /// table at [[std.rt.ROOT_NET_TURNS]], in the states of [[std.rt.mutex_lock_raw]]. The table is mapped on
 /// first use; normally only touched pages take physical memory (under strict overcommit, 4 MiB is charged upfront).
@@ -503,11 +584,20 @@ priv fn net_accept_end_ns(raw: i32, os: std.os.Os) -> Option<u64> needs { std.os
 }
 
 /// Runs `take`, which accepts a connection from `listener`, for a call that may have to wait for one.
-/// If the wait [[std.net_wait_is_sliced]], it happens in `poll` on the caller's turn ([[net_turn_take]]), so
-/// no other sliced `accept` gets the connection before `take` does. Otherwise, on a socket that does not
-/// listen, or on a descriptor without a turn, `take` goes straight to the kernel.
+/// A green task waits on its carrier ([[net_green_accept_loop]]). If any other wait
+/// [[std.net_wait_is_sliced]], it happens in `poll` on the caller's turn ([[net_turn_take]]), so no other
+/// sliced `accept` gets the connection before `take` does. Otherwise, on a socket that does not listen, or
+/// on a descriptor without a turn, `take` goes straight to the kernel.
 priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, std.os.Errno>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     let raw = listener.borrow().raw_fd()
+    if std.os.linux() { std.rt.green_io_tick() }
+    if net_green_on_linux() {
+        let (bstate, _) = net_fd_block_state(raw)
+        if bstate is .Blocking {
+            let accepted = net_green_accept_loop(raw) { take() }?
+            if move accepted is .Some(client) { return move client }
+        }
+    }
     let (blk, bstate, _) = net_enter_blocking_fd_state(raw)
     let tok = net_token_or_none(blk)
     defer std.rt.exit_blocking(tok)
@@ -558,7 +648,8 @@ priv fn net_posix_is_eagain(code: i32) -> bool { code == std.os.EAGAIN }
 
 /// Runs `attempt` on POSIX socket `fd` for a call that may have to wait for `events`. The first try passes
 /// the flags of a call that does not wait, so one that finds the socket ready costs nothing extra. One that finds a
-/// blocking socket not ready gives its pool slot to another task. If the wait [[std.net_wait_is_sliced]],
+/// blocking socket not ready waits on the carrier if it is a green task's, and otherwise gives its pool slot to
+/// another task. If that wait [[std.net_wait_is_sliced]],
 /// it happens in `poll` and keeps to the socket's own timeout (`EAGAIN`). Another such try follows each
 /// slice, the last one too, as the kernel looks once more when its timeout has run out. These tries take
 /// whatever is there, also less than the low-water mark (`SO_RCVLOWAT`) that `poll` waits for. Otherwise,
@@ -570,6 +661,8 @@ priv fn net_posix_is_eagain(code: i32) -> bool { code == std.os.EAGAIN }
 /// `send` although its peer keeps reading, which lets each single wait end in time.
 priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64, attempt: i32 -> Result<T, std.os.Errno>) -> T needs { std.os.Libc } fails { std.os.Errno } {
     let now = if events == std.os.POLLOUT { NET_SEND_DONTWAIT } else { NET_MSG_DONTWAIT }
+    let opt = if events == std.os.POLLOUT { NET_SO_SNDTIMEO } else { NET_SO_RCVTIMEO }
+    if std.os.linux() { std.rt.green_io_tick() }
     let plain = match attempt(now) {
         .Ok(done) => return done,
         .Err(e) if net_posix_is_eagain(e.code) => false,
@@ -583,11 +676,21 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
         if plain { return attempt(0)? }
         fail std.os.Errno { code: std.os.EAGAIN }
     }
+    if bstate is .Blocking && net_green_on_linux() {
+        let end_ns = net_sock_timeout_end_ns(raw, opt)?
+        while net_green_ready(raw, if events == std.os.POLLOUT { std.rt.GREEN_IO_WRITE } else { std.rt.GREEN_IO_READ }, end_ns)? {
+            match attempt(now) {
+                .Ok(done) => return done,
+                .Err(e) if net_posix_is_eagain(e.code) => (),
+                .Err(e) => fail e,
+            }
+        }
+    }
     let tok = std.rt.enter_blocking(.Syscall)
     defer std.rt.exit_blocking(tok)
     if plain || !(bstate is .Blocking) || !net_wait_is_sliced() { return attempt(0)? }
     let since_ns = if began_ns == 0 { std.rt.monotonic_ns() } else { began_ns }
-    let end_ns = net_sock_timeout_end_ns(raw, if events == std.os.POLLOUT { NET_SO_SNDTIMEO } else { NET_SO_RCVTIMEO })?
+    let end_ns = net_sock_timeout_end_ns(raw, opt)?
     loop {
         if net_poll_slice(raw, events, end_ns, .Some(since_ns))? is .Some(false) { fail std.os.Errno { code: std.os.EAGAIN } }
         match attempt(now) {
@@ -683,7 +786,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             .None => Option.None,
             .Some(ts) => Option.Some(net_deadline_end_ns(ts)),
         };
-        let should_enter: bool = std.os.timeout_ms(timeout) != 0i32;
+        let should_enter: bool = !net_green_on_linux() && std.os.timeout_ms(timeout) != 0i32;
         let tok = if should_enter {
             std.rt.enter_blocking(std.rt.BlockKind.Syscall)
         } else {
@@ -729,14 +832,15 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && bytes.len() > 0 && net_wait_is_watched() {
+        if (std.os.target() is .Linux | .MacOs) && bytes.len() > 0 && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
                     let total = bytes.len()
+                    let on_green = net_green_on_linux()
                     let at: u64 = 0
                     let began_ns: u64 = 0
                     while at < total {
-                        let n = net_try_then_wait(fd, std.os.POLLOUT, began_ns) { flags => try send_with_flags(fd, bytes[at..std.os.io_end(at, total)], std.os.MSG_NOSIGNAL | flags) }?
+                        let n = net_try_then_wait(fd, std.os.POLLOUT, began_ns) { flags => try send_with_flags(fd, bytes[at..net_write_end(at, total, on_green)], std.os.MSG_NOSIGNAL | flags) }?
                         if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
                         at += n
                         if began_ns == 0 && at < total { began_ns = std.rt.monotonic_ns() }
@@ -778,10 +882,15 @@ pub layer std.sys.Net.Live: std.sys.Net {
             fail std.sys.io(std.sys.IoKind.Invalid, "")
         } else if from == end {
             0
-        } else if (std.os.target() is .Linux | .MacOs) && net_wait_is_watched() {
+        } else if (std.os.target() is .Linux | .MacOs) && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
-                    let slice = tx.view_of()[from..end];
+                    let slice_end = if net_should_cap_green_write(fd.borrow().raw_fd(), end - from > NET_GREEN_WRITE_CAP) {
+                        from + NET_GREEN_WRITE_CAP
+                    } else {
+                        end
+                    }
+                    let slice = tx.view_of()[from..slice_end];
                     net_try_then_wait(fd, std.os.POLLOUT, 0) { flags => try send_with_flags(fd, slice, std.os.MSG_NOSIGNAL | flags) }?
                 }
             } catch {
@@ -810,10 +919,22 @@ pub layer std.sys.Net.Live: std.sys.Net {
     fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
         let has_data = a.len > 0u64 || b.len > 0u64;
         if has_data && (std.os.target() is .Linux | .MacOs) {
-            if net_wait_is_watched() {
+            if net_may_nonblock_try() {
                 try {
                     provide { std.os.Libc } {
-                        net_try_then_wait(fd, std.os.POLLOUT, 0) { flags => try send_vectored2_flags(fd.borrow(), a, b, flags) }?
+                        let over_cap: bool = a.len > NET_GREEN_WRITE_CAP || b.len > NET_GREEN_WRITE_CAP - a.len;
+                        let (a_cap, b_cap): ([u8], [u8]) = if net_should_cap_green_write(fd.borrow().raw_fd(), over_cap) {
+                            if a.len >= NET_GREEN_WRITE_CAP {
+                                (a[0u64..NET_GREEN_WRITE_CAP], b[0u64..0u64])
+                            } else {
+                                let rem: u64 = NET_GREEN_WRITE_CAP - a.len;
+                                let b_len: u64 = if b.len > rem { rem } else { b.len };
+                                (a, b[0u64..b_len])
+                            }
+                        } else {
+                            (a, b)
+                        };
+                        net_try_then_wait(fd, std.os.POLLOUT, 0) { flags => try send_vectored2_flags(fd.borrow(), a_cap, b_cap, flags) }?
                     }
                 } catch {
                     std.os.Errno { code } => fail std.sys.io_of(code, ""),
@@ -843,7 +964,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
     }
     fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
         let should_enter = len > 0u64 && offset <= std.sys.MAX_FILE_LEN && !(std.os.target() is .Wasm);
-        if should_enter && net_wait_is_sliced() {
+        if should_enter && (net_wait_is_sliced() || net_green_on_linux()) {
             let (bstate, _) = net_fd_block_state(fd.borrow().raw_fd());
             if bstate is .Blocking {
                 return Option.None
@@ -863,7 +984,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         std.Option.Some { value: std.sys.NativeSocketFd.from_host(fd) }
     }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 && net_wait_is_watched() {
+        if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
                     match (try net_try_then_wait(fd, std.os.POLLIN, 0) { flags => try net_recv_upto_flags(fd, mut into, max_bytes, flags) }) {
@@ -925,7 +1046,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && bytes.len() <= std.os.IO_MAX && net_wait_is_watched() {
+        if (std.os.target() is .Linux | .MacOs) && bytes.len() <= std.os.IO_MAX && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
                     // On Linux, `sendto` on an unbound datagram socket returns EAGAIN on ephemeral-port
@@ -964,7 +1085,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 && net_wait_is_watched() {
+        if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
                     net_try_then_wait(fd, std.os.POLLIN, 0) { flags => try recv_from_into_flags(fd, mut into, max, flags) }?
@@ -1042,6 +1163,14 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if net_green_on_linux() {
+            try {
+                provide { std.os.Libc } { connect_fd_at(fd, addr, false)? }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            return ()
+        }
         let raw = fd.borrow().raw_fd();
         let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
         let tok = net_token_or_none(blk);
