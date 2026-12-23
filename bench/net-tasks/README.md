@@ -22,6 +22,7 @@ A request is 32 bytes: the kind (byte 0), the chunk size (`u32`, little endian, 
 | 0, echo | The same 32 bytes |
 | 1, wait | The same 32 bytes after that many milliseconds |
 | 2, download | That many bytes in writes of the chunk size. Byte `o` is `(o * 131) & 255` |
+| 3, record | That many more bytes follow the 32, at most 65,536. The reply is all of them in one write |
 
 Both servers listen on 127.0.0.1 only, with a backlog of 4096, `TCP_NODELAY`, no keepalive and no
 timeouts. Go keeps the runtime's defaults for the garbage collector, stacks and preemption.
@@ -47,6 +48,7 @@ threads each. The client's workers have CPUs 8 to 15 to themselves. The numbers 
 | `wait-50k-few` | The same rate over 7,500 connections |
 | `wait-50k-sib`, `wait-open-sib` | As `wait-50k` or `wait-open`, and from 2 s into the window 1.5 s of memory-heavy work on the second thread of a one-core server's core |
 | `echo-104`, `echo-1000`, `echo-64` | Echoes without a pause on that many connections |
+| `record-100` | 80-byte echoes without a pause on 100 connections. The server reads a header of 32 bytes, then the body, and answers in one send |
 | `short` | 2,500 connections per second, one echo each. The client closes first |
 | `new` | `echo-1000`, and one second into the window 1,000 new clients, as fast as one client thread can open them |
 | `quiet` | 1,000 connections, 5,000 echoes per second in total on a fixed schedule |
@@ -94,6 +96,8 @@ in any 120 seconds. The exit status is 1 if a reply was wrong or missing.
 - `serve_*`: from when a request was really sent to its reply, less the 100 ms of a wait. `delay_*`
   also holds what an earlier late reply on the connection cost.
 - `first_*`: from the start of the burst to a new client's reply. `own_*`: from its own connect.
+- `user_us_each`: the server's user time per reply. The kernel splits user and system time by clock ticks, so
+  it is only a rough guide.
 - `cpu_pct`: the server's own CPU time. It leaves out the network's soft interrupts. `core_pct`
   counts everything on the server's CPUs, other programs too, so use it only for a quiet one-core server.
   It is reliable at full load only: below that it has read less than `cpu_pct`, which cannot be.
