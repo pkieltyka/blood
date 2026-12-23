@@ -4,12 +4,14 @@ namespace bench.net;
 
 pub const MS: u64 = 1_000_000u64
 pub const WAIT_MS: u64 = 100u64
+/// Bytes behind the header of a `Record`: 80 with it.
+pub const BODY: u64 = 48u64
 /// Late requests are counted by the time they were due, in steps of this many nanoseconds.
 pub const LATE_BIN: u64 = 10_000_000u64
 
 /// What one worker does.
 @derive(Copy, std.Eq)
-pub enum Load { Echo, Wait, Short, Burst, Down, Burn }
+pub enum Load { Echo, Record, Wait, Short, Burst, Down, Burn }
 
 /// One worker's share of a load. Times are absolute, on the monotonic clock, relative to the start.
 @derive(Copy)
@@ -106,7 +108,7 @@ pub fn work(job: Job, gate: Gate) -> Seen needs { ClientSys, std.sys.Net, std.sy
         match job.load {
             .Down => down(job, gate, mut s)?,
             .Burn => burn(job, gate),
-            .Echo | .Wait => open_loop(job, gate, mut s)?,
+            .Echo | .Record | .Wait => open_loop(job, gate, mut s)?,
             .Short | .Burst => dialer(job, gate, mut s)?,
         }
     }
@@ -141,20 +143,26 @@ priv fn send_next(mut c: Conn, fd: std.os.Fd, job: Job, id: u64, due: u64, mut s
     c.seq += 1u64
     c.out.clear()
     c.inb.clear()
-    c.out.push_u64_le(if job.load is .Wait { bench.netpool.WAIT.to_u64() } else { bench.netpool.ECHO.to_u64() })
-    c.out.push_u64_le(if job.load is .Wait { WAIT_MS } else { 0u64 })
+    let (kind, arg) = match job.load {
+        .Wait => (bench.netpool.WAIT, WAIT_MS),
+        .Record => (bench.netpool.RECORD, BODY),
+        _ => (bench.netpool.ECHO, 0u64),
+    }
+    c.out.push_u64_le(kind.to_u64())
+    c.out.push_u64_le(arg)
     c.out.push_u64_le(id)
     c.out.push_u64_le(c.seq)
+    if job.load is .Record { for k in 0u64..BODY / 8u64 { c.out.push_u64_le(id ^ (c.seq << 8u64) ^ k) } }
     c.busy = true
     c.due = due
     c.sent = std.sys.Clock.now()
     let empty: [u8; 0] = []
-    if std.sys.Net.send_vectored2(fd, c.out.view_of(), empty)? != bench.netpool.FRAME { s.errors += 1u64 }
+    if std.sys.Net.send_vectored2(fd, c.out.view_of(), empty)? != c.out.len() { s.errors += 1u64 }
 }
 
 /// Reads what has arrived for `c`. Answers whether the reply is complete.
 priv fn receive(mut c: Conn, fd: std.os.Fd, mut s: Seen) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
-    let want = bench.netpool.FRAME - c.inb.len()
+    let want = c.out.len() - c.inb.len()
     let n = try { std.sys.Net.recv_upto(fd, mut c.inb, want)? } catch { e => if e.kind is .WouldBlock { return false } else { fail e } }
     if n == 0u64 { s.lost += 1u64; c.busy = false; return false }
     if n < want { return false }

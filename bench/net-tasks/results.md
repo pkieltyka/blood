@@ -65,12 +65,41 @@ server every 5 ms (local, not in this repository). It shows:
   of two runs at 60,000/s had a p99 of 10 ms, and one of two at 50,000/s 92 ms, when the second thread was busy
   for longer.
 
+The run with 126 ms has no such record either. That its cause is the same is inferred from the later runs: it fits
+the busy second thread.
+
 The planned run with 38 ms stays unexplained: the second thread was only 1 % busy, and there is no record of
 that run. Work in the shared cache could have caused it, but that was not tested on its own.
 
 Pausing the server on purpose gave shorter stretches. After 30 ms (two runs each) the last late request was
 due 0.33 to 0.34 s after the first with `GreenTasks` and 0.6 to 0.7 s with Go, after 100 ms (one run
 each) 0.8 s and 1.3 s.
+
+## An echo with a header and a body, before #23
+
+`record-100`, one core, three runs each, in turn. The runs of a server differ by less than 1 %.
+
+| | `GreenTasks` | Go, `GOMAXPROCS=1` |
+|---|---|---|
+| Echoes per second | 112,700 | 144,500 |
+| CPU time per echo | 6.6 µs | 4.7 µs |
+| User cycles per echo, from the CPU's counter, two runs | 3,810 and 3,900 | 2,790 and 2,820 |
+| `epoll_ctl`, `getsockopt` and `fcntl` per wait | 2, 1 and 1 | none |
+
+**Most of the difference is in the kernel.** The user time differs by about 1,050 cycles, 0.2 µs at 5 GHz. `user_us_each`
+says 1.4 against 0.7 µs, but it comes from clock ticks, and the CPU's counter does not confirm it.
+
+Where the user cycles of one echo go in `GreenTasks`, from a local program that is not in this repository:
+
+| Part | User cycles |
+|---|---|
+| The wait for the socket | 2,620 to 2,670 |
+| Two reads and a send with the data there | 1,130 to 1,240 |
+| The switch to another task | 290 to 300 |
+| The bytes themselves | 13 |
+
+The wait contains a failed read and the look at the socket's mode, about 520 cycles, and then the timeout, two
+`epoll_ctl` calls, one `epoll_wait` and the scheduler's own work. In the server up to 64 waits share an `epoll_wait`.
 
 ## The standard library before and after, under PoolTasks
 

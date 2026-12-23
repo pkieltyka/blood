@@ -18,6 +18,7 @@ const (
 	kindEcho     = 0
 	kindWait     = 1
 	kindDownload = 2
+	kindRecord   = 3
 	maxChunk     = 65536
 	maxSleepMS   = uint64(math.MaxInt64 / int64(time.Millisecond))
 )
@@ -33,6 +34,7 @@ func init() {
 func handleConn(conn net.Conn) {
 	defer conn.Close()
 	var req [reqSize]byte
+	var rec []byte
 	for {
 		if _, err := io.ReadFull(conn, req[:]); err != nil {
 			return
@@ -68,6 +70,22 @@ func handleConn(conn net.Conn) {
 					return
 				}
 				rem -= n
+			}
+		case kindRecord:
+			n := binary.LittleEndian.Uint64(req[8:16])
+			if n == 0 || n > maxChunk {
+				return
+			}
+			if uint64(cap(rec)) < reqSize+n {
+				rec = make([]byte, reqSize+n)
+			}
+			rec = rec[:reqSize+n]
+			copy(rec, req[:])
+			if _, err := io.ReadFull(conn, rec[reqSize:]); err != nil {
+				return
+			}
+			if _, err := conn.Write(rec); err != nil {
+				return
 			}
 		default:
 			return
