@@ -32,7 +32,7 @@ provide { std.tasks.GreenTasks } {
 
 **Use it** for many tasks that mostly wait for each other, a channel, a lock, a timer or a socket. **Use `PoolTasks`** for CPU work: green tasks never run at the same time. Keep one outer scope open instead of opening one per item: each outermost scope sets up and frees its stacks.
 
-These waits switch tasks: `Task.join`, scope exit, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, `Latch`, `Barrier`, `CancelToken`, `std.tasks.sleep`, `Clock.Live` sleeps, `wait_any` over channels and timers, and blocking `std.sys.Net.Live` socket calls (`accept`, `connect`, `send`, `recv`, `send_to`, `recv_from`). A task that makes 64 ready socket calls without switching yields once so siblings and quiet descriptors run. Everything else holds the thread and stops all siblings: long computation, file calls (including `sendfile`'s fallback file read), C calls, and `wait_any` over descriptors.
+These waits switch tasks: `Task.join`, scope exit, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, `Latch`, `Barrier`, `CancelToken`, `std.tasks.sleep`, `Clock.Live` sleeps, `wait_any` over channels and timers, and blocking `std.sys.Net.Live` socket calls (`accept`, `connect`, `send`, `recv`, `send_to`, `recv_from`). A task that makes 64 ready socket calls without switching yields once so siblings and quiet descriptors run. Everything else holds the thread and stops all siblings: long computation, file calls (including `sendfile`'s fallback file read), DNS lookups (`std.sys.Dns.resolve`), C calls, and `wait_any` over descriptors.
 
 **Where it works:** Linux x86-64 programs. On other targets, in library and `--export-rt` builds, with `BLOOD_RT_LOCKDEP=1`, or with a CPU shadow stack or a system call it needs missing, the same program runs on `PoolTasks`.
 
@@ -42,7 +42,7 @@ Write tasks so that these cannot happen:
 - **Deep recursion:** a task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
 - **Pool work inside a green scope traps:** a `PoolTasks` or `OffPoolTasks` fork, and a join of their handles, finished ones too. A `par_map` on `PoolTasks` in there traps as well, except where the pool has one worker (`BLOOD_THREADS=1` or one CPU): it then forks nothing.
 - **A losing arm of `race` or `with_timeout`** that waits in `Channel.recv` is not woken by the cancel, as under `PoolTasks`: use `recv_timeout` or close the channel. Nor does a cancel wake a `fork` that waits for a place in a full `max_concurrency` scope.
-- **Sockets on a carrier:** a cancelled scope wakes a waiting `Net.Live` call with `std.os.ECANCELED` (unlike `SO_RCVTIMEO`/`SO_SNDTIMEO`, which fail `WouldBlock`, or `Net.connect` timeouts, which fail `TimedOut`). Accept on one carrier per listener: only one carrier registers a descriptor in `epoll` at a time, and a second carrier falls back to short polling sleeps.
+- **Sockets on a carrier:** a cancelled scope wakes a waiting `Net.Live` call with `std.os.ECANCELED` (unlike `SO_RCVTIMEO`/`SO_SNDTIMEO`, which fail `WouldBlock`, or `Net.connect` timeouts, which fail `TimedOut`). Accept on one carrier per listener: while one carrier accepts, a second thread on the same listener can get `WouldBlock` or block in `accept` with all its tasks.
 
 **Not supported, and nothing stops you:**
 - Closing a watched descriptor through raw C `close`/`dup2` instead of `std` (`Net.close`, `std.os.close`): `epoll` may never wake a waiting task. Nor may any thread close a descriptor while another thread is still using it (`Net.close(move fd)` prevents this for owned handles).
