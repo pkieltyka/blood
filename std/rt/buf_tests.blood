@@ -3485,6 +3485,13 @@ test "rt_prof_enable_counters and rt_prof_snapshot_allocs track scalar totals wi
     assert (std.rt.atomic_load_at<u64>(em_slot, std.sync.Ordering.Acquire) & PROF_EMIT_INCOMPLETE) == 0u64
 
     tls_set(TLS_PROF_STATE, 0u64)
+    rt_prof_mark_managed()
+    tls_set(TLS_FLAGS, 0u64)
+    assert (rt_sanitize_flags() & CACHE_PROF_SITES_ON) == 0u64
+    assert (std.rt.atomic_load_at<u64>(em_slot, std.sync.Ordering.Acquire) & PROF_EMIT_INCOMPLETE) == 0u64
+    assert rt_prof_snapshot_allocs() is .None
+
+    tls_set(TLS_PROF_STATE, 0u64)
     tls_set(TLS_FLAGS, 0u64)
     assert (rt_sanitize_flags() & CACHE_PROF_SITES_ON) == 0u64
     assert (std.rt.atomic_load_at<u64>(em_slot, std.sync.Ordering.Acquire) & PROF_EMIT_INCOMPLETE) != 0u64
