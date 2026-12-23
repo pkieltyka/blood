@@ -3542,6 +3542,11 @@ test "green clock: timed waits end on time while the clock is behind the carrier
             while std.rt.atomic_load_at<u64>(done_b_a, std.sync.Ordering.Acquire) == 0u64 && std.rt.monotonic_ns() < stop_b {
                 let _ = green_yield()
             }
+            // Past the deadline, change the word and wake the waiter so that it ends late, not never.
+            if std.rt.atomic_load_at<u64>(done_b_a, std.sync.Ordering.Acquire) == 0u64 {
+                std.rt.atomic_store_at<u32>(word_b_a, 1u32, std.sync.Ordering.Release)
+                std.rt.wake_all_u32(word_b_a)
+            }
         })
     }
     let (ok_b, _) = green_sched_run_all(sched_b)
