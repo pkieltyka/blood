@@ -101,7 +101,6 @@ priv shareable extern service PoolHookCall { @indirect fn call(fp: u64, op: u64,
 
 priv const POOL_HOOK_ENTER: u64 = 1u64;
 priv const POOL_HOOK_EXIT: u64 = 2u64;
-priv const POOL_HOOK_GREEN: u64 = 3u64;
 
 /// Address of `@c_fn("blood_rt_pool_hook")`, stored strictly by [[pool_page]] before the `AcqRel`
 /// CAS publishing `ROOT_POOL_PAGE` (and by synthetic-page unit tests in `std/rt/sync_tests.blood`).
@@ -9275,6 +9274,7 @@ pub fn enter_blocking(kind: BlockKind) -> BlockToken {
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return block_token_none() }
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
     if page == 0u64 { return block_token_none() }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 { return block_token_none() }
     let fp: u64 = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, std.sync.Ordering.Acquire);
     if fp == 0u64 { return block_token_none() }
     let kind_u: u64 = match kind {
@@ -9458,8 +9458,11 @@ priv fn park_point_inner_floor(start: u64, last_now: u64) -> u64 {
 /// [[pool_host_wait_slice_ns]] (re-queried every step: bounded whenever no rescue thread is
 /// confirmed running) and re-runs [[pool_block_hint]] on timeout so the pool cannot strand.
 /// Under the VM's fibers it is a plain fiber park.
+/// System-thread wait path behind [[park_point]]. Also called directly by `blocking_wait` on
+/// `BLK_DONE_WAKE_OFF`, whose rescue path raw-wakes (`wake_all_u32_raw`) and must never enter the
+/// green parking table.
 @overflow(trap)
-pub fn park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) {
+priv fn park_point_system(addr: u64, expect: u32, timeout_ns: std.Option<u64>) {
     if timeout_ns is .Some(0u64) { return () }
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
     // against it. An untimed wait reads no clock.
@@ -9506,6 +9509,32 @@ pub fn park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) {
         },
     }
     exit_blocking(tok)
+}
+
+/// Shared parking point for user-facing blocking waits (`Channel`, `Semaphore`, `WaitFlag`,
+/// `Barrier`, `Latch`, `CancelToken`, `wait_any`): suspends the running green task when
+/// [[TLS_FLAG_GREEN]] is set; otherwise runs [[park_point_system]] (which hands off the pool token
+/// via [[enter_blocking]] and uses [[park_u32_timeout]] slices). Under the VM's fibers it stays a
+/// plain fiber park.
+@overflow(trap)
+pub fn park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) {
+    if timeout_ns is .Some(0u64) { return () }
+    if std.os.target_os() != 3u8 && std.perf.steps() == 0u64 && (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 {
+        let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+        if page != 0u64 {
+            let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+            if code != 0u64 {
+                let has_to: u64 = if timeout_ns is .Some { 1u64 } else { 0u64 };
+                let to_ns: u64 = match timeout_ns { .Some(ns) => ns, .None => 0u64 };
+                let req = GreenParkReq { addr, expect: expect.to_u64(), has_timeout: has_to, timeout_ns: to_ns };
+                let req_a: u64 = green_park_req_addr(req);
+                let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_PARK_POINT, req_a);
+                let _ = std.u64.black_box(req_a);
+                return ()
+            }
+        }
+    }
+    park_point_system(addr, expect, timeout_ns)
 }
 
 /// A deferred `std.rt.OffPoolTasks` spawn on `page` (a worker that failed to start or died before taking
@@ -9594,7 +9623,15 @@ pub fn pool_block_hint() {
         if pool_retired_count_on(page) != 0 { let _ = pool_reap_retired(page) }
         pool_blocking_retry_from_waiter(page)
     }
-    let me: u64 = pool_slot_peek(page);
+    // A running green task has no runnable token of its own to give (its carrier pool worker still
+    // needs its token for sibling tasks), so treat it as an off-slot caller (`POOL_MAX_SLOTS`):
+    // owed-worker retries, rescue startup, retired-thread reaping, and carrier wakes above still
+    // run, while `pool_p_give` below is skipped. The carrier idle loop clears `TLS_FLAG_GREEN`.
+    let me: u64 = if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 {
+        POOL_MAX_SLOTS
+    } else {
+        pool_slot_peek(page)
+    };
     if me >= POOL_MAX_SLOTS {
         if pool_spawn_may_recover(page)
             || std.rt.atomic_load_at<u32>(page + POOL_HANDOFF_PENDING_OFF, std.sync.Ordering.Acquire) != 0
