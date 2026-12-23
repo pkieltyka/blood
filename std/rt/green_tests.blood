@@ -37,6 +37,20 @@ priv shareable extern service GreenTestThreadSym {
     @c_symbol("green_test_cross_owner_entry") fn cross_owner_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_delayed_wake_entry") fn delayed_wake_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_reuse_waker_entry") fn reuse_waker_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_wake_hammer_entry") fn wake_hammer_entry() -> std.ffi.CFn<u64>;
+}
+
+/// System thread that continuously calls `wake_all_u32` on a wait word so its parking bucket lock
+/// is frequently held while the parent process forks children.
+/// Layout: +0 word_a, +8 stop_u32.
+@c_fn("green_test_wake_hammer_entry")
+priv fn green_test_wake_hammer_entry(ctx: u64) -> u64 {
+    if ctx == 0u64 || !std.os.linux() { return 0u64 }
+    let word_a: u64 = rt_load_u64(ctx, 0u64)
+    while std.rt.atomic_load_at<u32>(ctx + 8u64, std.sync.Ordering.Acquire) == 0u32 {
+        std.rt.wake_all_u32(word_a)
+    }
+    0u64
 }
 
 /// Cross-thread entry that attempts `run_all`, `spawn`, or `destroy` on a `GreenSched` owned by
@@ -2102,7 +2116,7 @@ test "green park_point: bounded Channel ping-pong and 100 parallel timed waits o
 
 test "green scale: 10,000 tasks asleep simultaneously wake cleanly with bounded memory per task" {
     if !green_tests_ready("scale_10k_asleep") { return }
-    let (st, _) = green_test_child(|| -> () {
+    let (st, msg) = green_test_child(|| -> () {
         let page: u64 = pool_page()
         let cost: u64 = if green_guard_uses_madv(page) { GREEN_SLAB_COST_GUARD_MADV } else { GREEN_SLAB_COST_MPROTECT }
         let lim: u64 = green_map_limit(page)
@@ -2147,8 +2161,14 @@ test "green scale: 10,000 tasks asleep simultaneously wake cleanly with bounded 
         // Resident growth while all `n` tasks are parked stays well under 64 KiB (16 4KiB pages) per task.
         let peak: u64 = rt_load_u64(rss_peak_a, 0u64)
         let delta_pages: u64 = if peak > rss_before { peak - rss_before } else { 0u64 }
+        let delta_bytes: u64 = delta_pages * 4096u64
+        let bytes_per_task: u64 = delta_bytes / n
+        provide { std.os.Libc } {
+            std.os.write_stderr("green_scale_10k: n=${n} rss_before_pages=${rss_before} rss_peak_pages=${peak} delta_pages=${delta_pages} delta_kib=${delta_bytes / 1024u64} bytes_per_task=${bytes_per_task}\n")
+        }
         assert delta_pages < n * 16u64
     })
+    provide { std.os.Libc } { std.os.write_stderr(msg) }
     assert st == 0i32
 }
 
@@ -2255,4 +2275,62 @@ test "green destroy: failed run unlinks parked tasks, allows second scheduler on
         rt_free(wh)
     })
     assert st == 0i32
+}
+
+test "green publish: failed MADV_WIPEONFORK disables green cleanly without publishing table" {
+    if !green_tests_ready("publish_wipeonfork_fail") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        assert page != 0u64
+        std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_UNSET, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(page + GREEN_HOOK_CODE_OFF, 0u64, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(page + GREEN_TABLE_OFF, 0u64, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_WIPEONFORK_OFF, 1u64, std.sync.Ordering.SeqCst)
+        assert green_sched_new() == 0u64
+        assert std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire) == GREEN_PUB_FAILED
+        assert std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire) == 0u64
+        assert std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire) == 0u64
+        assert !green_platform_ok()
+        let word = SpikeProbe {}
+        let word_a: u64 = spike_probe_addr(word)
+        std.rt.wake_one_u32(word_a)
+        std.rt.wake_all_u32(word_a)
+    })
+    assert st == 0i32
+}
+
+priv fn green_fork_wake_hammer_child(forks: u64, publish: bool) -> i32 {
+    let ctx: u64 = rt_alloc(32u64)
+    assert ctx != 0u64
+    defer rt_free(ctx)
+    let word_a: u64 = ctx + 16u64
+    rt_store_u64(ctx, 0u64, word_a)
+    std.rt.atomic_store_at<u32>(ctx + 8u64, 0u32, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(word_a, 0u32, std.sync.Ordering.Relaxed)
+    if publish {
+        assert green_publish(pool_page())
+    }
+    let hammer_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.wake_hammer_entry()) }
+    let tid: u64 = 0u64
+    assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(hammer_fp), thread_ptr(ctx)) } == 0i32
+    let bad: i32 = 0i32
+    provide { std.test.TrapChild } {
+        for _ in 0..forks {
+            let st: i32 = try { std.test.run_child(|| -> () {
+                let _ = std.test.TrapChild.alarm(1u32)
+                std.rt.wake_all_u32(word_a)
+            })? } catch { std.os.Errno { .. } => -1i32 }
+            if st != 0i32 { bad = st; break }
+        }
+    }
+    std.rt.atomic_store_at<u32>(ctx + 8u64, 1u32, std.sync.Ordering.Release)
+    assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+    bad
+}
+
+test "green fork: a forked child wakes a word cleanly even while another thread holds the bucket lock" {
+    if !green_tests_ready("fork_wipeonfork") { return }
+    let (st_pub, _) = green_test_child(|| -> () { assert green_fork_wake_hammer_child(500u64, true) == 0i32 })
+    let (st_off, _) = green_test_child(|| -> () { assert green_fork_wake_hammer_child(500u64, false) == 0i32 })
+    assert st_pub == 0i32 && st_off == 0i32
 }

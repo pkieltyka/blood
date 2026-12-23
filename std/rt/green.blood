@@ -40,6 +40,9 @@ priv const GREEN_FREE_KEEP_MAX: u64 = 64u64;
 priv const GREEN_DEFAULT_MAX_MAP_COUNT: u64 = 65530u64;
 /// Linux `MADV_GUARD_INSTALL` (since Linux 6.13): guard pages with zero extra VMAs.
 priv const GREEN_MADV_GUARD_INSTALL: i32 = 102i32;
+/// Linux `MADV_WIPEONFORK` (since Linux 4.14): zero the parking table in forked children so no
+/// child can spin on a bucket lock held by another thread at `fork()` time.
+priv const GREEN_MADV_WIPEONFORK: i32 = 18i32;
 /// VMA budget charge per slab with `MADV_GUARD_INSTALL` vs. `mprotect(PROT_NONE)`.
 priv const GREEN_SLAB_COST_GUARD_MADV: u64 = 1u64;
 priv const GREEN_SLAB_COST_MPROTECT: u64 = 128u64;
@@ -75,6 +78,7 @@ priv const GREEN_FAULT_NO_GUARD_MADV_OFF: u64 = GREEN_LINE_OFF + 160u64;
 priv const GREEN_FAULT_MEMBARRIER_OFF: u64 = GREEN_LINE_OFF + 168u64;
 priv const GREEN_FAULT_IDLE_HOOK_OFF: u64 = GREEN_LINE_OFF + 176u64;
 priv const GREEN_FAULT_WAKE_HOOK_OFF: u64 = GREEN_LINE_OFF + 184u64;
+priv const GREEN_FAULT_WIPEONFORK_OFF: u64 = GREEN_LINE_OFF + 192u64;
 
 /// Publication states stored in `GREEN_PUB_STATE_OFF`.
 priv const GREEN_PUB_UNSET: u64 = 0u64;
@@ -82,8 +86,15 @@ priv const GREEN_PUB_PUBLISHING: u64 = 1u64;
 priv const GREEN_PUB_READY: u64 = 2u64;
 priv const GREEN_PUB_FAILED: u64 = 3u64;
 
-/// Process-wide parking table (`GreenTable`, allocated once and never freed):
-/// 256 cache-line-aligned parking buckets + 64 cache-line-aligned completion sequence words.
+/// Process-wide parking table (`GreenTable`, allocated once via its own `mmap` and never freed):
+/// 256 cache-line-aligned parking buckets + 64 cache-line-aligned completion sequence words
+/// (20 KiB = 5 pages, exact page multiple).
+///
+/// Invariant: all-zero bytes MUST remain the valid empty state of every field in `GreenTable`
+/// (free bucket spinlocks, empty bucket lists, zeroed completion sequence words). The mapping is
+/// marked `MADV_WIPEONFORK` so a child created by `fork()` sees a freshly zeroed table and never
+/// spins on a bucket lock held by another parent thread. Do not add fields whose empty/initial
+/// state is non-zero.
 priv const GREEN_BUCKETS: u64 = 256u64;
 priv const GREEN_BUCKET_STRIDE: u64 = 64u64;
 priv const GBKT_LOCK: u64 = 0u64;
@@ -607,16 +618,26 @@ priv fn green_publish(page: u64) -> bool {
     }
     let hook_fp: u64 = pool_hook_addr();
     let hook_code: u64 = green_hook_job_code();
-    let table: u64 = rt_alloc(GTBL_BYTES);
-    if hook_fp == 0u64 || hook_code == 0u64 || table == 0u64 {
-        if table != 0u64 { rt_free(table) }
+    let table: u64 = provide { RtSys } {
+        RtSys.mmap(0u64, GTBL_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64)
+    };
+    if hook_fp == 0u64 || hook_code == 0u64 || table == 0u64 || table == MAP_FAILED {
+        if table != 0u64 && table != MAP_FAILED {
+            let _ = provide { RtSys } { RtSys.munmap(table, GTBL_BYTES) }
+        }
         std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_FAILED, std.sync.Ordering.Release);
         return false
     }
-    let off: u64 = 0u64;
-    while off < GTBL_BYTES {
-        rt_store_u64(table, off, 0u64);
-        off = off + 8u64
+    let injected_wipe: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_WIPEONFORK_OFF, 0u64, std.sync.Ordering.AcqRel);
+    let wipe_rc: i32 = if injected_wipe != 0u64 {
+        -1i32
+    } else {
+        provide { RtSys } { RtSys.madvise(table, GTBL_BYTES, GREEN_MADV_WIPEONFORK) }
+    };
+    if wipe_rc != 0i32 {
+        let _ = provide { RtSys } { RtSys.munmap(table, GTBL_BYTES) };
+        std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_FAILED, std.sync.Ordering.Release);
+        return false
     }
     // Store slot and table pointer first, then hook code (SeqCst), then global membarrier.
     // Why `membarrier(MEMBARRIER_CMD_GLOBAL)` is required even though no test can reliably trigger
