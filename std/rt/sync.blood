@@ -183,6 +183,10 @@ priv const POOL_SPAWN_BACKOFF_OFF: u64 = 112;
 /// Monotonic per-pool-page generation stamped in [[pool_start]] so [[exit_blocking]] rejects tokens
 /// from a replaced pool page even when the OS remaps the same virtual address.
 priv const POOL_PAGE_GEN_OFF: u64 = 120;
+/// OS process ID that mapped this pool page, stamped in [[pool_page]] before `ROOT_POOL_PAGE` is
+/// published (`0` on WASM or synthetic zeroed pages). Distinct from `POOL_PID_OFF`, which is
+/// written only at [[pool_start]].
+priv const POOL_BORN_PID_OFF: u64 = 128u64;
 priv const POOL_SPAWN_BACKOFF_MIN_NS: u64 = 10_000_000;
 priv const POOL_SPAWN_BACKOFF_MAX_NS: u64 = 1_000_000_000;
 /// One bit per slot parked on its wake word, isolated on its own 128-byte cache line in the page
@@ -967,6 +971,7 @@ priv fn pool_page() -> u64 {
     // [[pool_start]] stamps a fresh identity again.
     let g0: u64 = u64_add_wrap(std.rt.atomic_fetch_add_at<u64>(root_at(ROOT_UNIQUE_ID), 1, std.sync.Ordering.Relaxed), 1);
     std.rt.atomic_store_at<u64>(got + POOL_PAGE_GEN_OFF, if g0 == 0 { 1 } else { g0 }, std.sync.Ordering.Release);
+    std.rt.atomic_store_at<u64>(got + POOL_BORN_PID_OFF, std.os.current_pid().to_u64(), std.sync.Ordering.Release);
     std.rt.atomic_store_at<u64>(got + POOL_HOOK_OFF, pool_hook_addr(), std.sync.Ordering.Release);
     let (old, won): (u64, bool) = std.rt.atomic_cas_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, got, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
     if won { got } else {
