@@ -124,9 +124,10 @@ priv fn sleep_until(at: u64) needs { std.sys.Clock } {
 
 /// Runs one point against a fresh server and answers its line of results.
 priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, window: u64) -> str
-    needs { std.tasks.Tasks, Affinity, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+    needs { std.tasks.Tasks, ClientSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
 {
     let cmd = std.sys.command("env")
+    for v in ["GOGC", "GOMEMLIMIT", "GODEBUG", "GOMAXPROCS", "BLOOD_THREADS", "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_LOCKDEP"] { cmd.args.push("-u"); cmd.args.push(v.clone()) }
     for a in server.argv { cmd.args.push(a.clone()) }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
     defer std.sys.IoChild.abort(move child)
@@ -164,6 +165,7 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
         let lost = 0u64
         let dials = 1u64
         let least_idle = window
+        let down_cpu = 0u64
         let k = 0u64
         Vec.drain_with<std.tasks.Task<Seen, std.tasks.NoError>>(move tasks) { move task =>
             let s = task.join_ok()
@@ -171,7 +173,7 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
             lost += s.lost
             dials += s.dials
             match jobs[k].load {
-                .Down => { got += s.bytes }
+                .Down => { got += s.bytes; down_cpu += s.cpu }
                 .Burst => { first.merge(s.delay); own.merge(s.own) }
                 _ => { delay.merge(s.delay); lag.merge(s.lag); done += s.done; least_idle = std.num.min<u64>(least_idle, s.idle) }
             }
@@ -189,14 +191,15 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
         if delay.n > 0u64 { line.push(" ${delay.fields("delay")}") }
         if lag.n > 0u64 { line.push(" ${lag.fields("lag")}") }
         if first.n > 0u64 { line.push(" ${first.fields("first")} ${own.fields("own")}") }
-        if got > 0u64 { line.push(" down_mib_s=${got * 1000u64 / (window / MS) / 1_048_576u64}") }
-        line.push(" rss_empty_kib=$empty rss_peak_kib=${status_kib(pid, "VmHWM:")} threads=$threads client_idle_pct=${least_idle * 100u64 / window} held_up_pct=${(std.num.max<u64>(h0, h1) - h0) * 100u64 / span} sibling_pct=${sibling * 1_000_000_000u64 / span} foreign_pct=${foreign * 1_000_000_000u64 / span} loadavg=$load_before conntrack=$conntrack dials=$dials errors=$errors lost=$lost")
+        if got > 0u64 { line.push(" down_mib_s=${got * 1000u64 / (window / MS) / 1_048_576u64} down_client_cpu_pct=${down_cpu * 100u64 / window}") }
+        if delay.n > 0u64 { line.push(" client_idle_pct=${least_idle * 100u64 / window}") }
+        line.push(" rss_empty_kib=$empty rss_peak_kib=${status_kib(pid, "VmHWM:")} threads=$threads held_up_pct=${(std.num.max<u64>(h0, h1) - h0) * 100u64 / span} sibling_pct=${sibling * 1_000_000_000u64 / span} foreign_pct=${foreign * 1_000_000_000u64 / span} loadavg=$load_before conntrack=$conntrack dials=$dials errors=$errors lost=$lost")
         line
     }
 }
 
 /// `run BIN_DIR FIRST_PORT WARM_S WINDOW_S SERVER:LOAD ...`: runs the points in the given order.
-pub fn run_points() -> u8 needs { std.tasks.Tasks, Affinity, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+pub fn run_points() -> u8 needs { std.tasks.Tasks, ClientSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let dir = std.sys.Env.arg(1u64) ?? ""
     let port = std.num.parse_u64(std.sys.Env.arg(2u64) ?? "") ?? 0u64
     let warm = (std.num.parse_u64(std.sys.Env.arg(3u64) ?? "") ?? 0u64) * 1000u64 * MS

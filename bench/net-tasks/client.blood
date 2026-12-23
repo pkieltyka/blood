@@ -39,8 +39,10 @@ pub struct Seen {
     /// Requests without a reply, and connections the server closed.
     pub lost: u64,
     pub dials: u64,
-    /// Part of the window in which the worker found nothing to do, in nanoseconds.
+    /// Part of the window in which the worker found nothing to do, in nanoseconds. Not for `Down`.
     pub idle: u64,
+    /// `Down` only: CPU time of the worker in the window, in nanoseconds.
+    pub cpu: u64,
 }
 
 /// The common clock: workers count themselves in `ready`, then the runner stores the start.
@@ -53,7 +55,8 @@ pub struct Gate {
     pub window: u64,
 }
 
-pub shareable extern service Affinity {
+pub shareable extern service ClientSys {
+    fn clock_gettime(clock: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime";
     fn sched_setaffinity(pid: i32, size: u64, mut mask: Mask) -> i32 = "sched_setaffinity";
 }
 @derive(Copy)
@@ -78,14 +81,14 @@ priv fn new_conn() -> Conn {
 }
 
 priv fn new_seen() -> Seen {
-    Seen { done: 0u64, bytes: 0u64, delay: Hist.new(), lag: Hist.new(), own: Hist.new(), errors: 0u64, lost: 0u64, dials: 0u64, idle: 0u64 }
+    Seen { done: 0u64, bytes: 0u64, delay: Hist.new(), lag: Hist.new(), own: Hist.new(), errors: 0u64, lost: 0u64, dials: 0u64, idle: 0u64, cpu: 0u64 }
 }
 
 /// Runs `job` and answers what it saw.
-pub fn work(job: Job, gate: Gate) -> Seen needs { Affinity, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn work(job: Job, gate: Gate) -> Seen needs { ClientSys, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let m = Mask { bits: 1u64 << job.cpu }
     let s = new_seen()
-    if Affinity.sched_setaffinity(0i32, 8u64, mut m) != 0i32 { s.errors += 1u64 }
+    if ClientSys.sched_setaffinity(0i32, 8u64, mut m) != 0i32 { s.errors += 1u64 }
     let r: Result<(), std.sys.IoError> = try {
         match job.load {
             .Down => down(job, gate, mut s)?,
@@ -100,6 +103,13 @@ pub fn work(job: Job, gate: Gate) -> Seen needs { Affinity, std.sys.Net, std.sys
 /// Connects within five seconds: a server that has stopped accepting must not hang the run.
 priv fn dial(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+}
+
+/// CPU time of the calling thread so far, in nanoseconds.
+priv fn thread_ns() -> u64 needs { ClientSys } {
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
+    if ClientSys.clock_gettime(3i32, mut ts) != 0i32 { return 0u64 }
+    ts.sec.to_u64() * 1_000_000_000u64 + ts.nsec.to_u64()
 }
 
 priv fn await_start(gate: Gate) -> u64 needs { std.sys.Clock } {
@@ -318,7 +328,7 @@ priv const DOWNLOAD_BYTES: u64 = 268_435_456u64
 
 /// `Down`: one connection that reads downloads without a pause. The first and the last byte of
 /// every read are checked, and every byte of each 64th.
-priv fn down(job: Job, gate: Gate, mut s: Seen) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn down(job: Job, gate: Gate, mut s: Seen) needs { ClientSys, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let fd = dial(job.port)?
     s.dials += 1u64
     let r: Result<(), std.sys.IoError> = try { down_on(fd, gate, mut s)? }
@@ -326,11 +336,12 @@ priv fn down(job: Job, gate: Gate, mut s: Seen) needs { std.sys.Net, std.sys.Clo
     if r is .Err(e) { fail e }
 }
 
-priv fn down_on(fd: std.os.Fd, gate: Gate, mut s: Seen) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn down_on(fd: std.os.Fd, gate: Gate, mut s: Seen) needs { ClientSys, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let t = times(gate)
     let buf = std.bytes.Bytes.with_capacity(bench.netpool.CHUNK)
     let req = std.bytes.Bytes.with_capacity(bench.netpool.FRAME)
     let reads = 0u64
+    let cpu0 = 0u64
     loop {
         req.clear()
         req.push_u64_le(bench.netpool.DOWNLOAD.to_u64() | (bench.netpool.CHUNK << 32u64))
@@ -353,7 +364,8 @@ priv fn down_on(fd: std.os.Fd, gate: Gate, mut s: Seen) needs { std.sys.Net, std
             reads += 1u64
             let now = std.sys.Clock.now()
             if now >= t.from && now < t.until { s.bytes += n; s.done += 1u64 }
-            if now >= t.until { return }
+            if cpu0 == 0u64 && now >= t.from { cpu0 = thread_ns() }
+            if now >= t.until { s.cpu = thread_ns() - cpu0; return }
         }
     }
 }

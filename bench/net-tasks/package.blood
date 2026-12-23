@@ -4,5 +4,5 @@ Package {
     name: "net-tasks-bench"
     src: "."
     entry: "bench.net.main"
-    ffi: Ffi { symbols: ["sched_setaffinity"] }
+    ffi: Ffi { symbols: ["clock_gettime", "sched_setaffinity"] }
 }
