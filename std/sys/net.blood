@@ -156,14 +156,15 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     fn set_mark(_fd: std.os.Fd, _mark: u32) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
-    /// Limits how long one `recv` and one `send` on socket `fd` wait; `.None` waits without a limit,
-    /// as a new socket does. A call that runs out of time fails `IoKind.WouldBlock`. Rounds up to
-    /// microseconds (milliseconds on Windows), and fails `IoKind.Invalid`, changing nothing, when a
-    /// limit is zero or negative. Every call sets both limits:
+    /// Limits how long `recv` and `send` on socket `fd` wait; `.None` waits without a limit, as a new
+    /// socket does. The limit counts for each wait, not for a whole `send`: it starts again whenever
+    /// the socket has taken some bytes. A wait that runs out of time fails `IoKind.WouldBlock`, on
+    /// Windows `IoKind.TimedOut`. Rounds up to microseconds (milliseconds on Windows), and fails
+    /// `IoKind.Invalid`, changing nothing, when a limit is zero or negative. Every call sets both limits:
     /// `set_timeouts(conn, .Some(std.os.Timespec { sec: 30, nsec: 0 }), .None)` limits `recv` to 30
     /// seconds and removes a limit on `send`. The limits belong to the socket, so a process that
-    /// inherited it has them too. On Linux a connection starts with the limits of the listener it was
-    /// accepted from. Layers that do not override this op fail `std.os.ENOTSUP`; WASM
+    /// inherited it has them too. On Linux the receive limit of a listener also ends a waiting
+    /// `accept`, and a connection starts with the limits of its listener. Layers that do not override this op fail `std.os.ENOTSUP`; WASM
     /// fails `std.os.ENOSYS`. Tested on Linux only.
     fn set_timeouts(_fd: std.os.Fd, _recv: Option<std.os.Timespec>, _send: Option<std.os.Timespec>) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")

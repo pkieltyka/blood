@@ -53,6 +53,8 @@ priv fn sv_run(l: std.os.Fd, limit: u64, clients: u64, rounds: u64, knock: bool,
         } for c in 0..clients]
         let e: Option<std.sys.IoError> = try {
             std.sys.Net.serve_each(l, limit) { conn =>
+                // macOS and Windows: a connection starts in the listener's mode.
+                if !std.os.linux() { let _ = try std.sys.Net.set_nonblocking(conn, false) }
                 let k = sv_inc(n.now) + 1u64
                 if k > limit { let _ = n.most.fetch_add(1000u64, std.sync.Ordering.AcqRel) } else if k == limit { let _ = sv_inc(n.most) }
                 if hold_ms > 0i64 { let _ = try { std.tasks.sleep(std.time.millis(hold_ms))? } }
@@ -130,7 +132,8 @@ test "serve_each: a listener that does not listen raises the accept error (Green
 
 test "serve_each: every accept error is in its group" {
     for c in [std.os.ECONNABORTED, std.os.ECONNRESET, std.os.EPROTO, std.os.ENETDOWN, std.os.ENOPROTOOPT, std.os.EHOSTDOWN, std.os.ENONET, std.os.EHOSTUNREACH, std.os.ENETUNREACH] {
-        assert serve_accept_error(std.sys.io_of(c, "")) == ServeError.Skip
+        // 0 or less: this system has no such error.
+        if c > 0i32 { assert serve_accept_error(std.sys.io_of(c, "")) == ServeError.Skip }
     }
     for c in [std.os.EMFILE, std.os.ENFILE, std.os.ENOBUFS, std.os.ENOMEM, std.os.EAGAIN, std.os.EPERM, std.os.ETIMEDOUT] {
         assert serve_accept_error(std.sys.io_of(c, "")) == ServeError.Wait
@@ -141,6 +144,8 @@ test "serve_each: every accept error is in its group" {
 }
 
 test "serve_each: a cancel ends the loop within the listener's receive timeout (PoolTasks, GreenTasks)" {
+    // Elsewhere accept ignores that timeout.
+    if !std.os.linux() { return }
     provide { std.sys.Net.Live } {
         for green in [true, false] {
             let l = sv_listen()?
@@ -356,7 +361,7 @@ priv fn sv_late_client(port: u16) -> u64 needs { std.sys.Net } {
         std.sys.Net.set_timeouts(c, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }), .None)?
         let rx = std.bytes.Bytes.new()
         if std.sys.Net.recv(c, mut rx)? == 0u64 { 0u64 } else { 1u64 }
-    } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { 1u64 } else { 2u64 } }
+    } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock | .TimedOut { 1u64 } else { 2u64 } }
 }
 /// Cancels a server after `pause_ms` and then connects. Counts its handlers in `now`. Answers what the client saw, or 3 after an accept error.
 priv fn sv_late(pause_ms: i64, n: SvCount) -> u64 needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
@@ -482,6 +487,27 @@ test "serve_each: a grace time is refused on the serial layer and inside an expo
         defer std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, saved)
         std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
         assert provide { std.tasks.PoolTasks } { sv_refused(l) }
+    }
+}
+/// The same on the serial layer inside a green task, whose thread is a carrier. After 5 seconds a cancel ends a server that waits.
+priv fn sv_refused_in_task(l: std.os.Fd) -> bool needs { std.tasks.Tasks, std.sys.Net } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let done = std.sync.WaitFlag.new()
+        let late = fork { if !done.wait_timeout(5_000_000_000u64) { tok.cancel() } }
+        let t = fork { provide { std.tasks.Tasks.Deterministic } { sv_refused(l) } }
+        let refused = t.join_ok()
+        done.notify_all()
+        late.join_ok()
+        refused
+    }
+}
+test "serve_each: a grace time is refused on the serial layer inside a task (GreenTasks, PoolTasks)" {
+    provide { std.sys.Net.Live } {
+        let l = sv_listen()?
+        defer std.sys.Net.close_quiet(move l)
+        assert provide { std.tasks.GreenTasks } { sv_refused_in_task(l) }
+        assert provide { std.tasks.PoolTasks } { sv_refused_in_task(l) }
     }
 }
 priv fn sv_cancelled_already(l: std.os.Fd, grace: std.time.Duration) -> bool needs { std.tasks.Tasks, std.sys.Net } {

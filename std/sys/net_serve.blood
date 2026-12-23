@@ -46,16 +46,20 @@ namespace std;
 ///   [[std.tasks.Tasks.Deterministic]], inside an `@export`, and when no thread can start.
 /// - **Stop under [[std.tasks.PoolTasks]],** and under `GreenTasks` where that runs on `PoolTasks`,
 ///   such as on macOS and Windows. A cancel does not wake a blocked accept or `recv`. The
-///   accept ends with the next connection, which is closed unanswered. To end it without one, set a
-///   receive timeout on the listener with [[std.sys.Net.set_timeouts]]: the loop then looks for a
-///   cancel once per timeout and pauses 10 ms before it accepts again. In non-blocking mode it looks
-///   every 10 ms. Both settings also apply to every other process that shares the listener. On Linux
-///   each accepted connection starts with the listener's timeouts, so a quiet client would be cut off
-///   after the same time: set the connection's own timeouts first in `handle`. They are needed anyway,
-///   because the cancel after a grace time does not wake a handler blocked in `recv` either, and the
-///   server can outlast it.
+///   accept ends with the next connection, which is closed unanswered. To end it without one:
+///   - Make the listener non-blocking with [[std.sys.Net.set_nonblocking]]. The loop then looks for a
+///     cancel every 10 ms. On macOS and Windows a connection starts in the listener's mode, so call
+///     `set_nonblocking(conn, false)` first in `handle`.
+///   - On Linux only, a receive timeout on the listener works too ([[std.sys.Net.set_timeouts]]). The
+///     loop looks once per timeout and pauses 10 ms before it accepts again. Each connection starts
+///     with the listener's timeouts, so a quiet client would be cut off after the same time: set the
+///     connection's own timeouts first in `handle`.
+///
+///   Both also apply to every other process that shares the listener. Connections need timeouts of
+///   their own in any case: the cancel after a grace time does not wake a handler blocked in `recv`
+///   either, and the server can outlast it.
 /// - **Slow clients.** A handler waits for its client without a limit. [[std.sys.Net.set_timeouts]]
-///   limits each single `recv` and `send`, so a client that sends one byte in time, again and again,
+///   limits each single wait, so a client that sends or takes one byte in time, again and again,
 ///   still keeps its handler. For a deadline on the whole request, put its calls into
 ///   `with_timeout(std.time.seconds(30)) { ... }` on green threads.
 /// - **Order on `GreenTasks`.** A new connection is accepted, and its handler runs to its first wait,
@@ -67,6 +71,9 @@ namespace std;
 ///   again every 10 ms: running handlers go on, and new clients wait in the backlog or time out.
 ///   Keep `max_connections` below the open-file limit, minus what the handlers open, to avoid it.
 ///   Any other accept error stops the loop and is raised after the last handler ends.
+/// - **Traps.** A trap in `handle` ends the program. Inside a recoverable `@export` it ends the server
+///   instead, and that connection stays open, because a trap skips every close and `defer`. Repeated
+///   traps use up the descriptors of the host process.
 /// - **Why not a loop of accept and `fork`.** A `fork` cannot move the connection into its task, so
 ///   the loop would stay its owner. The loop would also keep a handle, about 100 bytes, for every
 ///   connection until the server ends.
@@ -82,10 +89,12 @@ priv fn serve_grace(listener: std.os.Fd, max_connections: u64, grace_ns: u64, ha
     let hard = std.tasks.CancelSource.new()
     let ended = std.sync.WaitFlag.new()
     let began = std.sync.WaitFlag.new()
+    let forked = std.sync.Atomic.new<u64>(0u64)
     let inline = std.sync.Atomic.new<u64>(0u64)
     let me = std.perf.thread_id()
     let result: Option<std.sys.IoError> = scope {
-        let helper = fork { serve_hard_stop(hard, grace_ns, me, inline, began, ended) }
+        let helper = fork { serve_hard_stop(hard, grace_ns, me, forked, inline, began, ended) }
+        forked.store(1u64, std.sync.Ordering.Release)
         let r: Option<std.sys.IoError> = if !began.wait_cancel(.None) { .None } else if inline.load(std.sync.Ordering.Acquire) != 0u64 { .Some(std.sys.io(std.sys.IoKind.Invalid, "")) } else {
             try { serve_run(listener, max_connections, hard.token(), handle)?; .None } catch { e => .Some(e) }
         }
@@ -98,9 +107,11 @@ priv fn serve_grace(listener: std.os.Fd, max_connections: u64, grace_ns: u64, ha
 }
 
 /// The helper of `serve_grace`: cancels `hard` when the scope was cancelled `grace_ns` ago and the loop has not `ended`.
-priv fn serve_hard_stop(hard: std.tasks.CancelSource, grace_ns: u64, loop_thread: u64, inline: std.sync.Atomic<u64>, began: std.sync.WaitFlag, ended: std.sync.WaitFlag) {
-    // On the loop's own thread it would wait there for a cancel, and the loop would never run.
-    if !std.rt.green_on_carrier() && std.perf.thread_id() == loop_thread { inline.store(1u64, std.sync.Ordering.Release) }
+priv fn serve_hard_stop(hard: std.tasks.CancelSource, grace_ns: u64, loop_thread: u64, forked: std.sync.Atomic<u64>, inline: std.sync.Atomic<u64>, began: std.sync.WaitFlag, ended: std.sync.WaitFlag) {
+    // Run on the loop's own thread, it would wait there for a cancel, and the loop would never run.
+    // Only green tasks take turns on one thread, and those start after `fork` has returned. A `fork`
+    // of the native `Tasks.Deterministic` runs this before it returns, on a carrier too.
+    if std.perf.thread_id() == loop_thread && (forked.load(std.sync.Ordering.Acquire) == 0u64 || !std.rt.green_on_carrier()) { inline.store(1u64, std.sync.Ordering.Release) }
     began.notify_all()
     if inline.load(std.sync.Ordering.Acquire) != 0u64 || ended.wait_cancel(.None) { return }
     // The scope is cancelled. That does not end this second wait.
