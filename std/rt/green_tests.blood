@@ -38,6 +38,60 @@ priv shareable extern service GreenTestThreadSym {
     @c_symbol("green_test_delayed_wake_entry") fn delayed_wake_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_reuse_waker_entry") fn reuse_waker_entry() -> std.ffi.CFn<u64>;
     @c_symbol("green_test_wake_hammer_entry") fn wake_hammer_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("green_test_storm_waker_entry") fn storm_waker_entry() -> std.ffi.CFn<u64>;
+}
+
+/// System thread for high-frequency short-timeout vs. wake storm tests: bumps `n` words across
+/// `rounds` rounds (with extra redundant wakes) and waits for each task's ack word.
+/// Layout: +0 n, +8 rounds, +16 late_count, +64 + i*64: { +0 word (u32), +4 ack (u32) }.
+@c_fn("green_test_storm_waker_entry")
+priv fn green_test_storm_waker_entry(s: u64) -> u64 {
+    if s == 0u64 || !std.os.linux() { return 0u64 }
+    let n: u64 = rt_load_u64(s, 0u64)
+    let rounds: u64 = rt_load_u64(s, 8u64)
+    for r in 1..rounds + 1u64 {
+        for i in 0..n {
+            let line: u64 = s + 64u64 + i * 64u64
+            let word: u64 = line
+            let sp: u64 = (r * 37u64 + i * 11u64) % 900u64
+            let k: u64 = 0u64
+            while k < sp {
+                let _ = std.u64.black_box(k)
+                k += 1u64
+            }
+            let _ = std.rt.atomic_fetch_add_at<u32>(word, 1u32, std.sync.Ordering.SeqCst)
+            if (r + i) % 2u64 == 0u64 {
+                std.rt.wake_one_u32(word)
+            } else {
+                std.rt.wake_all_u32(word)
+            }
+            for _ in 0..4u64 {
+                std.rt.wake_all_u32(word)
+            }
+        }
+        for i in 0..n {
+            let line: u64 = s + 64u64 + i * 64u64
+            let ack: u64 = line + 4u64
+            let tries: u64 = 0u64
+            while std.rt.atomic_load_at<u32>(ack, std.sync.Ordering.Acquire) != r.to_u32() {
+                let cur: u32 = std.rt.atomic_load_at<u32>(ack, std.sync.Ordering.Acquire)
+                if cur == r.to_u32() { break }
+                let t0: u64 = std.rt.monotonic_ns()
+                park_u32_timeout_raw(ack, cur, 1_000_000_000u64)
+                if std.rt.atomic_load_at<u32>(ack, std.sync.Ordering.Acquire) != r.to_u32()
+                    && std.rt.monotonic_ns() - t0 >= 1_000_000_000u64
+                {
+                    rt_store_u64(s, 16u64, rt_load_u64(s, 16u64) + 1u64)
+                    tries += 1u64
+                    if tries >= 3u64 {
+                        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(55i32) }
+                    }
+                    std.rt.wake_all_u32(line)
+                }
+            }
+        }
+    }
+    0u64
 }
 
 /// System thread that continuously calls `wake_all_u32` on a wait word so its parking bucket lock
@@ -2468,6 +2522,124 @@ test "green idle: an idle carrier slices waits and calls pool_block_hint to star
     if !green_tests_ready("idle_owed_blocking_worker") { return }
     for how in 0..2u64 {
         let (st, _) = green_test_child(|| -> () { green_owed_blocking_worker_child(how) })
+        assert st == 0i32
+    }
+}
+
+priv fn green_pool_worker_token_after_idle_child() {
+    // Run a green carrier on a real pool worker with no rescue thread so the idle wait hits at
+    // least one 1-second `pool_host_wait_slice_ns()` slice and calls `pool_block_hint()`. When the
+    // task resumes, the worker MUST still hold its runnable token (proving `pool_block_hint()` ran
+    // before `exit_blocking(tok)`), and calling `enter_blocking` inside a green task MUST be a
+    // no-op that keeps the runnable token intact for siblings.
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+    tls_set(TLS_POOL_SLOT_PAGE, 0u64)
+    tls_set(TLS_POOL_SLOT_HINT, 0u64)
+    let _ = rt_sanitize_flags()
+    pool_st(root_at(ROOT_POOL_CPUS), 2u64)
+    pool_st(root_at(ROOT_POOL_LIMIT), 2u64)
+    assert pool_start() == 2u64
+    let page: u64 = pool_page()
+    assert pool_ensure_first_worker_on(page)
+    let t0: u64 = std.rt.monotonic_ns()
+    while !pool_rescue_alive(page) && std.rt.monotonic_ns() - t0 < 1_000_000_000u64 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 1u64, std.sync.Ordering.SeqCst)
+    pool_rescue_stop(page)
+    while pool_ld(page + POOL_RESCUE_STATE_OFF) != 0u64 && std.rt.monotonic_ns() - t0 < 2_000_000_000u64 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    let b: u64 = rt_alloc(64u64)
+    assert b != 0u64
+    for i in 0..8u64 { rt_store_u64(b, i * 8u64, 0u64) }
+    std.rt.atomic_store_at<u64>(b, 1u64, std.sync.Ordering.SeqCst)
+    let (code, env, pay) = rt_job_parts_fn(|| -> () {
+        let me: u64 = pool_slot_peek(page)
+        let res: u64 = 1u64
+        if me == 0u64 || me >= POOL_MAX_SLOTS || !pool_slot_holds_p_seqcst(page, me) { res = 32u64 }
+        if pool_host_wait_slice_ns() == 0u64 { res = 33u64 }
+        let sched: u64 = green_sched_new()
+        if sched == 0u64 { res = 34u64 }
+        if res == 1u64 {
+            assert green_sched_spawn(sched, || -> () {
+                let s0: u64 = std.rt.monotonic_ns()
+                while std.rt.monotonic_ns() - s0 < 1_300_000_000u64 {
+                    park_point(b + 32u64, 0u32, .Some(1_300_000_000u64))
+                }
+                if !pool_slot_holds_p_seqcst(page, me) { res = 35u64 }
+                // A green task must not release the carrier's runnable token via enter_blocking.
+                let tok = enter_blocking(.Syscall)
+                if !pool_slot_holds_p_seqcst(page, me) { res = 38u64 }
+                exit_blocking(tok)
+            })
+            let (ok, _) = green_sched_run_all(sched)
+            if !ok { res = 36u64 }
+            green_sched_destroy(sched)
+        }
+        std.rt.atomic_store_at<u64>(b + 8u64, res, std.sync.Ordering.SeqCst)
+    })
+    assert pool_fork(b, code, env, pay)
+    while std.rt.atomic_load_at<u64>(b + 8u64, std.sync.Ordering.Acquire) == 0u64 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    let _ = std.u64.black_box(env)
+    assert rt_load_u64(b, 8u64) == 1u64
+}
+
+test "green idle: a pool worker keeps its runnable token across a sliced idle wait and green enter_blocking" {
+    if !green_tests_ready("pool_worker_token_after_idle") { return }
+    let (st, _) = green_test_child(|| -> () { green_pool_worker_token_after_idle_child() })
+    assert st == 0i32
+}
+
+priv fn green_timeout_race_storm_child(n: u64, rounds: u64) {
+    let bytes: u64 = 64u64 + n * 64u64
+    let s: u64 = rt_alloc(bytes)
+    assert s != 0u64
+    defer rt_free(s)
+    for i in 0..bytes / 8u64 { rt_store_u64(s, i * 8u64, 0u64) }
+    rt_store_u64(s, 0u64, n)
+    rt_store_u64(s, 8u64, rounds)
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    for i in 0..n {
+        assert green_sched_spawn(sched, || -> () {
+            let line: u64 = s + 64u64 + i * 64u64
+            let word: u64 = line
+            let ack: u64 = line + 4u64
+            for r in 1..rounds + 1u64 {
+                let k: u64 = 0u64
+                while true {
+                    let cur: u32 = std.rt.atomic_load_at<u32>(word, std.sync.Ordering.Acquire)
+                    if cur.to_u64() >= r { break }
+                    let sp: u64 = (r * 13u64) % 400u64
+                    let j: u64 = 0u64
+                    while j < sp {
+                        let _ = std.u64.black_box(j)
+                        j += 1u64
+                    }
+                    k += 1u64
+                    park_point(word, cur, .Some(1_000u64 + ((r + k) % 60u64) * 1_000u64))
+                }
+                std.rt.atomic_store_at<u32>(ack, r.to_u32(), std.sync.Ordering.SeqCst)
+                std.rt.wake_all_u32(ack)
+            }
+        })
+    }
+    let waker_fp: u64 = provide { GreenTestThreadSym } { std.ffi.CFn.raw(GreenTestThreadSym.storm_waker_entry()) }
+    let tid: u64 = 0u64
+    assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(waker_fp), thread_ptr(s)) } == 0i32
+    let (ok, _) = green_sched_run_all(sched)
+    assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+    green_sched_destroy(sched)
+    assert ok && rt_load_u64(s, 16u64) == 0u64
+}
+
+test "green timers: short 1..60 us waits racing remote wakes lose nothing and never double-enqueue" {
+    if !green_tests_ready("timeout_race_storm") { return }
+    for n in [1u64, 20u64] {
+        let (st, _) = green_test_child(|| -> () { green_timeout_race_storm_child(n, 1000u64) })
         assert st == 0i32
     }
 }
