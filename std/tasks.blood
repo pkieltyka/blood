@@ -524,11 +524,16 @@ priv fn det_next_rng(seed: u64) -> (u64, u64) {
     let x = seed ^ (seed >> 12u64); let y = x ^ (x << 25u64); let next = y ^ (y >> 27u64)
     (next, next * 0x2545f4914f6cdd1du64)
 }
-/// A deterministic scope under `parent` whose `yield_now` stream starts from `seed`: the one
-/// det_* entry other deterministic layers build on (`AltSeedTasks` in the tests). Its cancel word
-/// lives inline in `ScopeFrame.cancel_cell` (zero heap allocation, zero leak).
+/// Shared inline constructor for [[ScopeFrame]], used by [[det_scope_enter]] and [[green_scope_enter]].
 @inline
-priv fn det_scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>, seed: u64) -> ScopeFrame {
+priv fn make_scope_frame(
+    parent: CancelToken,
+    max_concurrency: std.Option<u64>,
+    seed: u64,
+    owner: u64,
+    sched: u64,
+    owns_carrier: bool,
+) -> ScopeFrame {
     // A native `defer` ignores a cancel from outside, and so must a scope opened there, or its owner
     // would wait for a task that already left. It gets no parent and starts a shield
     // ([[scope_shield_begin]]), so a cancel from inside still reaches the owner's waits and the
@@ -540,11 +545,21 @@ priv fn det_scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>, s
     ScopeFrame {
         outer_mask, parent_cancel_addr: parent_cancel, max_concurrency,
         cancel_cell: ScopeCell { cell: parent_cancel },
-        task_seq: ScopeCell { cell: 0u64 }, rng_cell: ScopeCell { cell: seed }, live: ScopeCell { cell: 0u64 }, owner: task_tid(),
+        task_seq: ScopeCell { cell: 0u64 }, rng_cell: ScopeCell { cell: seed },
+        live: ScopeCell { cell: 0u64 }, owner,
         node: ScopeNode { prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0u64, live_at: 0u64 },
         hub: CancelHubSlot { inner: cancel_hub_new(parent_hub) },
+        sched, owns_carrier,
         _pin: std.Pinned {},
     }
+}
+
+/// A deterministic scope under `parent` whose `yield_now` stream starts from `seed`: the one
+/// det_* entry other deterministic layers build on (`AltSeedTasks` in the tests). Its cancel word
+/// lives inline in `ScopeFrame.cancel_cell` (zero heap allocation, zero leak).
+@inline
+priv fn det_scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>, seed: u64) -> ScopeFrame {
+    make_scope_frame(parent, max_concurrency, seed, task_tid(), 0u64, false)
 }
 
 priv const HUB_UNINIT: u32 = 0u32
@@ -2342,20 +2357,7 @@ priv fn green_scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>)
             (0u64, false)
         }
     }
-    let masked = std.perf.steps() == 0u64 && std.rt.interrupt_masked()
-    let outer_mask = if masked { std.rt.interrupt_mask_word() } else { 0u64 }
-    let parent_hub = if outer_mask != 0u64 { 0u64 } else { cancel_token_hub(parent) }
-    let parent_cancel = if outer_mask != 0u64 { 0u64 } else { cancel_token_cell(parent) }
-    ScopeFrame {
-        outer_mask, parent_cancel_addr: parent_cancel, max_concurrency,
-        cancel_cell: ScopeCell { cell: parent_cancel },
-        task_seq: ScopeCell { cell: 0u64 }, rng_cell: ScopeCell { cell: 0x9e3779b97f4a7c15u64 },
-        live: ScopeCell { cell: 0u64 }, owner: green_owner_tid(),
-        node: ScopeNode { prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0u64, live_at: 0u64 },
-        hub: CancelHubSlot { inner: cancel_hub_new(parent_hub) },
-        sched, owns_carrier,
-        _pin: std.Pinned {},
-    }
+    make_scope_frame(parent, max_concurrency, 0x9e3779b97f4a7c15u64, green_owner_tid(), sched, owns_carrier)
 }
 
 /// `det_take_slot` for `GreenTasks`: only the scope owner parks via [[std.rt.green_wait]] while

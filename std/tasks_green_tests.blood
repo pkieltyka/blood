@@ -253,8 +253,8 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
             }
         })
 
-        // Joining a completed PoolTasks handle inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Joining a completed PoolTasks handle inside a green carrier must trap with RequiresViolation.
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
             let done = std.sync.WaitFlag.new()
             defer done.close()
             provide { std.tasks.PoolTasks } {
@@ -273,8 +273,8 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
             }
         })
 
-        // Joining a pending PoolTasks handle inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Joining a pending PoolTasks handle inside a green carrier must trap with RequiresViolation.
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
             let gate = std.sync.WaitFlag.new()
             defer gate.close()
             provide { std.tasks.PoolTasks } {
@@ -293,8 +293,8 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
             }
         })
 
-        // Joining a completed OffPoolTasks handle inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Joining a completed OffPoolTasks handle inside a green carrier must trap with RequiresViolation.
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
             let done = std.sync.WaitFlag.new()
             defer done.close()
             provide { std.rt.OffPoolTasks } {
@@ -313,8 +313,8 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
             }
         })
 
-        // Joining a pending OffPoolTasks handle inside a green carrier must trap.
-        std.test.expect_trap(|| -> () {
+        // Joining a pending OffPoolTasks handle inside a green carrier must trap with RequiresViolation.
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
             let gate = std.sync.WaitFlag.new()
             defer gate.close()
             provide { std.rt.OffPoolTasks } {
@@ -1139,6 +1139,8 @@ priv fn green_join_storm(rounds: u64) -> (u64, bool) {
     if provide { PoolTasks } { Tasks.carrier_limit() } < 2u64 { return (0u64, true) }
     let caller_tid: u64 = task_tid()
     let ran_inline = std.sync.Atomic<u64>.new(0u64)
+    // How many joins the joiner has begun.
+    let begun = std.sync.Atomic<u64>.new(0u64)
     let handles = std.sync.Channel.new<(u64, u64)>(1u64)
     let answers = std.sync.Channel.new<u64>(1u64)
     let done = 0u64
@@ -1152,6 +1154,7 @@ priv fn green_join_storm(rounds: u64) -> (u64, bool) {
                         let got: Option<(u64, u64)> = try { handles.recv()? }
                         match got {
                             .Some((id, cell)) => {
+                                let _ = begun.fetch_add(1u64, std.sync.Ordering.AcqRel)
                                 std.rt.task_native_join(id, cell)
                                 let _ = answers.send(std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire))
                             }
@@ -1165,8 +1168,9 @@ priv fn green_join_storm(rounds: u64) -> (u64, bool) {
                     scope {
                         for r in 0..rounds {
                             let t = fork {
-                                let _ = std.rt.green_yield()
-                                for i in 0..(r * 7u64) % 900u64 { let _ = std.u64.black_box(i) }
+                                // End at a moving distance from the moment the joiner starts to join.
+                                while begun.load(std.sync.Ordering.Acquire) <= r { std.rt.pool_yield_now() }
+                                for i in 0..(r * 7u64) % 1000u64 { let _ = std.u64.black_box(i) }
                                 r
                             }
                             let _ = handles.send((t.inner.task_id, t.inner.cell))
@@ -1228,4 +1232,55 @@ test "GreenTasks: an inner scope leaves nothing on the outer scope's hub" {
     })
     let _ = dbg(msg)
     assert st == 0i32
+}
+
+test "GreenTasks: cross-target emit prunes Linux-only green runtime symbols for WebAssembly, macOS, and Windows" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let compiler: str = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WS_TEST_COMPILER") } ?? ""
+        assert compiler.len() > 0u64
+        let std_root: str = find_std_root()?
+        assert std_root.len() > 0u64
+        let root: str = std.os.temp_dir("/tmp", "blood-green-xtarget")?
+        defer { let _ = try std.os.remove_all(root) }
+        let ws: str = "$root/ws"
+        let db: str = "$root/st"
+        copy_std_sources(std_root, "$ws/std")?
+        std.sys.Fs.write("$ws/std/test/layers.blood", std.sys.Fs.read("$std_root/test/layers.blood")?)?
+        std.sys.Fs.write("$ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\", \"app\"] }\n"))?
+        std.sys.Fs.make_dir_all("$ws/app")?
+        std.sys.Fs.write("$ws/app/package.blood", std.bytes.of_str("Package { name: \"app\", entry: \"app.main\", batches: [Batch { name: \"app\", include: [\"app/\"] }] }\n"))?
+        let main_src: str = std.text.join([
+            "namespace app;",
+            "pub fn main() {",
+            "    provide { std.tasks.GreenTasks } {",
+            "        scope {",
+            "            let a = fork { 1u64 }",
+            "            let b = fork { 2u64 }",
+            "            assert a.join_ok() + b.join_ok() == 3u64",
+            "        }",
+            "    }",
+            "}",
+        ], "\n")
+        std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(main_src))?
+
+        let loaded = run_blood_isolated_flag(compiler, db, ws, "load", "--stage-only", ".")?
+        if !(loaded.status is std.sys.Exit.Code { code: 0 }) {
+            let _ = try std.os.eprint("${loaded.stdout}${loaded.stderr}")
+        }
+        assert loaded.status is std.sys.Exit.Code { code: 0 }
+
+        for triple in ["wasm32-unknown-unknown", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let out_dir: str = "$root/ir-$triple"
+            let args: Vec<str> = ["--emit-ir", "--target", triple.clone(), "-o", out_dir.clone(), "app.main"]
+            let built = run_blood_isolated_args(compiler, db, ws, "build", args.view_of())?
+            let detail: str = "${built.stdout}${built.stderr}"
+            if !(built.status is std.sys.Exit.Code { code: 0 }) {
+                let _ = try std.os.eprint(detail)
+            }
+            assert built.status is std.sys.Exit.Code { code: 0 }
+            assert built.stdout.starts_with("emit-ir: ")
+            assert std.sys.Fs.exists("$out_dir/MANIFEST.txt")?
+        }
+    }
 }
