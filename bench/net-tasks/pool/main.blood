@@ -1,0 +1,37 @@
+/// `net-tasks-pool PORT`: one PoolTasks job per connection, for the cost of the standard library
+/// before and after GreenTasks.
+namespace bench.netpool;
+
+priv fn serve_raw(raw: i32, data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    let conn = std.os.from_raw(raw)
+    serve_conn(conn, data)
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn accept_loop(l: std.os.Fd, data: std.bytes.Bytes) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    scope {
+        let handlers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            match (try std.sys.Net.accept(l)) {
+                .Ok(c) => {
+                    let raw = std.os.into_raw(move c)
+                    handlers.push_linear(fork { serve_raw(raw, data) })
+                }
+                .Err(_) => break,
+            }
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move handlers) { move h => h.join_ok() }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.arg(0u64) ?? "") ?? 0u64
+        if port == 0u64 || port > 65535u64 { std.sys.Stdio.eprintln("usage: net-tasks-pool PORT"); return 2u8 }
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 4096 }) catch { std.sys.IoError { .. } => return 1u8 }
+        let data = payload()
+        accept_loop(l, data)
+        std.sys.Net.close_quiet(move l)
+        1u8
+    }
+}
