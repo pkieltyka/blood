@@ -1290,7 +1290,8 @@ test "green io: Net program without GreenTasks emits zero green runtime definiti
             "        let _ = try {",
             "            let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?;",
             "            std.sys.Net.close(move l)?",
-            "        }",
+            "        };",
+            "        let _ = provide { std.sys.Dns.Live } { try { let _ = std.sys.Dns.resolve(\"127.0.0.1\")? } }",
             "    }",
             "}",
         ], "\n");
