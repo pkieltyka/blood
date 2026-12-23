@@ -95,6 +95,11 @@ priv fn green_test_prof_peer_carrier_entry(ctx: u64) -> u64 {
         std.rt.park_point(ctx + 16u64, 0u32, .None)
         // Record a second site row after waking, to be flushed on carrier exit.
         prof_table_insert(site_tbl, 0x9ABCu64, 24u64, 33u64, 792u64)
+        // Stay busy until the main thread has seen this carrier marked in flight again.
+        std.rt.atomic_store_at<u32>(ctx, 5u32, std.sync.Ordering.Release)
+        while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) == 5u32 {
+            let _ = green_yield()
+        }
     })
     std.rt.atomic_store_at<u32>(ctx, 1u32, std.sync.Ordering.Release)
     while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) == 1u32 {
@@ -3394,9 +3399,16 @@ test "green profiler: busy peer carrier marks snapshot incomplete; kernel sleep 
         rt_prof_unlock(0u32)
         assert cnt_idle == 55u64
 
-        // 3. Wake peer task so it records a second site row and exits its carrier.
+        // 3. Wake peer task: its carrier is in flight again after the kernel sleep, so a snapshot is
+        //    incomplete until it has flushed the second site row and exited.
         std.rt.atomic_store_at<u32>(ctx + 16u64, 1u32, std.sync.Ordering.Release)
         std.rt.wake_all_u32(ctx + 16u64)
+        while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) != 5u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+        assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 1u64
+        assert rt_prof_snapshot_allocs() is .None
+        std.rt.atomic_store_at<u32>(ctx, 6u32, std.sync.Ordering.Release)
         assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
         assert std.rt.atomic_load_at<u64>(ctx + 24u64, std.sync.Ordering.Acquire) == 1u64
         assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 0u64
@@ -3523,9 +3535,11 @@ test "green clock: timed waits end on time while the clock is behind the carrier
         std.rt.atomic_store_at<u64>(took_b_a, std.rt.monotonic_ns() - tb0, std.sync.Ordering.Release)
         std.rt.atomic_store_at<u64>(done_b_a, 1u64, std.sync.Ordering.Release)
     })
+    // The two stop after 5 s, so a timed wait that never ends fails the checks below, not the runner.
+    let stop_b: u64 = std.rt.monotonic_ns() + 5_000_000_000u64
     for _ in 0..2u64 {
         assert green_sched_spawn(sched_b, || -> () {
-            while std.rt.atomic_load_at<u64>(done_b_a, std.sync.Ordering.Acquire) == 0u64 {
+            while std.rt.atomic_load_at<u64>(done_b_a, std.sync.Ordering.Acquire) == 0u64 && std.rt.monotonic_ns() < stop_b {
                 let _ = green_yield()
             }
         })
