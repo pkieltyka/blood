@@ -6,6 +6,9 @@ pub const FRAME: u64 = 32u64
 pub const ECHO: u8 = 0u8
 pub const WAIT: u8 = 1u8
 pub const DOWNLOAD: u8 = 2u8
+/// An echo with a body: the request is the header, its second word the length of the body. Header and
+/// body are read apart and answered in one send.
+pub const RECORD: u8 = 3u8
 /// The largest chunk of a download.
 pub const CHUNK: u64 = 65536u64
 
@@ -45,6 +48,12 @@ priv fn requests(conn: std.os.Fd, data: std.bytes.Bytes) needs { std.sys.Net, st
                 std.sys.Net.send(conn, data.view_range(0u64, n))?
                 left -= n
             }
+        } else if kind == RECORD {
+            if arg == 0u64 || arg > CHUNK { return }
+            while req.len() < FRAME + arg {
+                if std.sys.Net.recv_upto(conn, mut req, FRAME + arg - req.len())? == 0u64 { return }
+            }
+            std.sys.Net.send(conn, req.view_of())?
         } else {
             return
         }

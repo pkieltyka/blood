@@ -69,6 +69,7 @@ priv fn jobs_of(load: str, one: bool, port: u16, warm: u64) -> Vec<Job> {
     if load == "echo-104" { spread(mut out, many, .Echo, 104u64, 0u64, port) }
     if load == "echo-1000" { spread(mut out, many, .Echo, 1_000u64, 0u64, port) }
     if load == "echo-64" { spread(mut out, many, .Echo, 64u64, 0u64, port) }
+    if load == "record-100" { spread(mut out, many, .Record, 100u64, 0u64, port) }
     if load == "short" { spread(mut out, 4u64, .Short, 0u64, 2_500u64, port) }
     if load == "new" { spread(mut out, 4u64, .Echo, 1_000u64, 0u64, port) }
     if load == "quiet" || load == "mixed" { spread(mut out, 4u64, .Echo, 1_000u64, 5_000u64, port) }
@@ -220,7 +221,7 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
         let sibling = if server.one { m1[18u64] - m0[18u64] } else { 0u64 }
         let ticks = u1 + k1 - u0 - k0
         let line = "server=$name load=$load warm_s=${warm / MS / 1000u64} window_s=${window / MS / 1000u64} rps=${done * 1_000_000_000u64 / window} core_pct=${core * 1_000_000_000u64 / span} cpu_pct=${ticks * 1_000_000_000u64 / span} user_pct=${(u1 - u0) * 1_000_000_000u64 / span}"
-        if done > 0u64 { line.push(" core_us_each=${us(core * 10_000_000u64 / done)} cpu_us_each=${us(ticks * 10_000_000u64 / done)}") }
+        if done > 0u64 { line.push(" core_us_each=${us(core * 10_000_000u64 / done)} cpu_us_each=${us(ticks * 10_000_000u64 / done)} user_us_each=${us((u1 - u0) * 10_000_000u64 / done)}") }
         if delay.n > 0u64 { line.push(" ${delay.fields("delay")}") }
         if lag.n > 0u64 { line.push(" ${lag.fields("lag")}") }
         if serve.n > 0u64 { line.push(" ${serve.fields("serve")}") }
