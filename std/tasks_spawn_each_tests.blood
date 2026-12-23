@@ -284,7 +284,7 @@ test "spawn_each inside a recoverable export: works, and a trapped task that nev
         let more = std.sync.Channel.new<bool>(1u64)
         let live = ScopeCell { cell: 1u64 | (3u64 << std.rt.LIVE_TRAP_SHIFT) }
         scope {
-            assert !spawn_each_more(more, cell_addr(live), scope_token())
+            assert !spawn_each_more(more, cell_addr(live), scope_token(), scope_token())
             assert scope_cancelled()
         }
         std.sync.Channel.release(move more)
@@ -302,7 +302,7 @@ test "spawn_each inside a recoverable export: cancel stops polling before next a
         scope {
             let tok = scope_token()
             tok.cancel()
-            assert !spawn_each_more(more, cell_addr(live), tok)
+            assert !spawn_each_more(more, cell_addr(live), tok, tok)
         }
         // The in-flight task can still post its answer while the owner drains the scope.
         assert more.send(true) is .Ok

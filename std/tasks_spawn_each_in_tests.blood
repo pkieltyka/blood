@@ -1,0 +1,151 @@
+/// Tests of [[std.rt.spawn_each_in]], whose tasks run under an enclosing scope and not under the caller's own.
+namespace std.tasks;
+
+priv struct SiSeen { at: std.sync.Atomic<u64>, ended: std.sync.Atomic<u64>, calm: std.sync.Atomic<u64>, hit: std.sync.Atomic<u64>, next_hit: std.sync.Atomic<u64>, stopped: std.sync.WaitFlag }
+priv fn si_seen() -> SiSeen {
+    SiSeen { at: std.sync.Atomic.new(0u64), ended: std.sync.Atomic.new(0u64), calm: std.sync.Atomic.new(0u64), hit: std.sync.Atomic.new(0u64), next_hit: std.sync.Atomic.new(0u64), stopped: std.sync.WaitFlag.new() }
+}
+priv fn si_until(a: std.sync.Atomic<u64>, n: u64) needs { Tasks } {
+    let t0 = se_now()
+    while se_load(a) < n && se_now() - t0 < 5_000_000_000u64 { let _ = try { sleep(std.time.millis(1))? } }
+}
+
+/// One item, then a `next` that waits until its scope is cancelled.
+priv fn si_next(s: SiSeen) -> Option<SeItem> needs { Tasks } {
+    let id = se_add(s.at, 1u64)
+    if id == 0u64 { return .Some(SeItem { id }) }
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_cancel(.Some(5_000_000_000u64))
+    if se_is_cancelled() { let _ = se_add(s.next_hit, 1u64) }
+    s.stopped.notify_all()
+    .None
+}
+
+/// The item's task cancels the inner scope and is not cancelled itself. Answers how many tasks ended uncancelled.
+priv fn si_gentle() -> u64 needs { Tasks } {
+    let s = si_seen()
+    let t0 = se_now()
+    scope {
+        let all = scope_token()
+        si_gentle_inner(all, s)
+        assert !se_is_cancelled()
+    }
+    assert se_now() - t0 < 3_000_000_000u64
+    assert se_load(s.calm) == 1u64 && se_load(s.ended) == 1u64
+    assert se_load(s.at) == 2u64 && se_load(s.next_hit) == 1u64
+    se_load(s.calm)
+}
+priv fn si_gentle_inner(all: CancelToken, s: SiSeen) needs { Tasks } {
+    scope {
+        let accepting = scope_token()
+        std.rt.spawn_each_in<SeItem>(all, 4u64, || -> Option<SeItem> { si_next(s) }, |move item: SeItem| -> () { se_finish(move item, s.ended) }, |_item: SeItem| -> () {
+            si_until(s.at, 2u64)
+            accepting.cancel()
+            let slept = try { sleep(std.time.millis(20))? }
+            if slept is .Ok(_) && !se_is_cancelled() { let _ = se_add(s.calm, 1u64) }
+        })
+        assert se_is_cancelled()
+    }
+}
+
+/// The task waits until it is cancelled. Cancels the inner scope first when `grace`, and the outer one after that.
+priv fn si_hard(grace: bool) needs { Tasks } {
+    let s = si_seen()
+    let t0 = se_now()
+    scope {
+        let all = scope_token()
+        si_hard_inner(all, grace, s)
+    }
+    assert se_now() - t0 < 3_000_000_000u64
+    assert se_load(s.hit) == 1u64 && se_load(s.ended) == 1u64 && se_load(s.next_hit) == 1u64
+    assert se_load(s.calm) == (if grace { 1u64 } else { 0u64 })
+}
+priv fn si_hard_inner(all: CancelToken, grace: bool, s: SiSeen) needs { Tasks } {
+    scope {
+        let accepting = scope_token()
+        let stop = fork {
+            si_until(s.at, 2u64)
+            if grace {
+                accepting.cancel()
+                // This task is in the cancelled scope too, so a sleep here would not wait.
+                let _ = s.stopped.wait_timeout(5_000_000_000u64)
+                if se_load(s.hit) == 0u64 && se_load(s.ended) == 0u64 { let _ = se_add(s.calm, 1u64) }
+            }
+            all.cancel()
+        }
+        std.rt.spawn_each_in<SeItem>(all, 4u64, || -> Option<SeItem> { si_next(s) }, |move item: SeItem| -> () { se_finish(move item, s.ended) }, |_item: SeItem| -> () {
+            let never = std.sync.WaitFlag.new()
+            let _ = never.wait_cancel(.Some(5_000_000_000u64))
+            if se_is_cancelled() { let _ = se_add(s.hit, 1u64) }
+        })
+        stop.join_ok()
+    }
+}
+
+test "spawn_each_in on GreenTasks: cancelling the calling scope stops next and leaves the task alone" { assert provide { GreenTasks } { si_gentle() } == 1u64 }
+test "spawn_each_in on PoolTasks: cancelling the calling scope stops next and leaves the task alone" { assert provide { PoolTasks } { si_gentle() } == 1u64 }
+test "spawn_each_in on GreenTasks: cancelling the enclosing scope reaches next and the task, also after a grace time" { provide { GreenTasks } { si_hard(false); si_hard(true) } }
+test "spawn_each_in on PoolTasks: cancelling the enclosing scope reaches next and the task, also after a grace time" { provide { PoolTasks } { si_hard(false); si_hard(true) } }
+
+priv fn si_note(order: std.sync.Mutex<std.Vec<u64>>, n: u64) { order.with { mut v => v.push(n) } }
+/// Three tasks are ready when 100 items arrive that never wait. Answers the order in which all of them
+/// ran: the items as 0 to 99, the tasks as 1000 to 1002.
+priv fn si_order() -> std.Vec<u64> needs { Tasks } {
+    let order = std.sync.Mutex.new<std.Vec<u64>>(std.Vec.new())
+    let s = si_seen()
+    scope {
+        let queued = [fork { si_note(order, 1000u64 + i) } for i in 0..3u64]
+        spawn_each<SeItem>(200u64, || -> Option<SeItem> {
+            let id = se_add(s.at, 1u64)
+            if id < 100u64 { .Some(SeItem { id }) } else { .None }
+        }, |move item: SeItem| -> () { se_finish(move item, s.ended) }, |item: SeItem| -> () {
+            si_note(order, item.id)
+        })
+        for q in move queued { q.join_ok() }
+    }
+    let got = std.sync.Mutex.into_inner(move order)
+    // `se_finish` adds up the numbers from 1.
+    assert se_load(s.ended) == 5050u64
+    got
+}
+test "spawn_each: on a carrier an item runs at once, and ready tasks get their turn after 64 items" {
+    if !std.rt.green_platform_ok() { return }
+    provide { GreenTasks } {
+        // From the carrier's root, and from one of its tasks.
+        let child: std.Vec<u64> = scope {
+            let t = fork { si_order() }
+            t.join_ok()
+        }
+        for got in [si_order(), move child] {
+            assert got.len() == 103u64
+            for i in 0..103u64 {
+                let want = if i < 64u64 { i } else if i < 67u64 { 936u64 + i } else { i - 3u64 }
+                assert (got.get(i) ?? 9999u64) == want
+            }
+        }
+    }
+}
+
+/// The example in the doc comment of `spawn_each`, with a sum as the work.
+priv fn si_documented() -> u64 needs { Tasks } {
+    let jobs = std.sync.Channel.new<u64>(4u64)
+    let sum = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        let feeder = fork {
+            for i in 1..101u64 { let _ = jobs.send(i) }
+            jobs.close()
+        }
+        spawn_each<u64>(8u64, || -> Option<u64> {
+            try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        }, |move _job: u64| -> () {}, |job: u64| -> () {
+            let _ = se_add(sum, job)
+        })
+        feeder.join_ok()
+    }
+    std.sync.Channel.release(move jobs)
+    se_load(sum)
+}
+test "spawn_each: the documented example runs every job of a channel (GreenTasks, PoolTasks)" {
+    assert provide { GreenTasks } { si_documented() } == 5050u64
+    assert provide { PoolTasks } { si_documented() } == 5050u64
+}

@@ -265,7 +265,7 @@ priv fn win_abi_probe_source() -> str {
     // across the other hosts).
     for i in 0..ERRNO_ROWS.len {
         let code: i32 = if std.os.target_os() == 2u8 { ERRNO_ROWS[i].code } else { ERRNO_SPECS[i].windows }
-        std.os.sys_abi_tests.row(mut s, ERRNO_ROWS[i].name, code.to_i64())
+        if code != -1i32 { std.os.sys_abi_tests.row(mut s, ERRNO_ROWS[i].name, code.to_i64()) }
     }
 
     // 2. Winsock2, <ws2tcpip.h>, and DNS constants + structs.
@@ -716,7 +716,7 @@ priv fn posix_abi_probe_source() -> str {
 
     // Every live std.os.E* constant via ERRNO_ROWS (catches any wrong os_errno index directly).
     for i in 0..ERRNO_ROWS.len {
-        std.os.sys_abi_tests.row(mut s, ERRNO_ROWS[i].name, ERRNO_ROWS[i].code.to_i64())
+        if ERRNO_ROWS[i].code != -1i32 { std.os.sys_abi_tests.row(mut s, ERRNO_ROWS[i].name, ERRNO_ROWS[i].code.to_i64()) }
     }
 
     std.os.sys_abi_tests.row(mut s, "O_RDONLY", std.os.O_RDONLY.to_i64()); std.os.sys_abi_tests.row(mut s, "O_WRONLY", std.os.O_WRONLY.to_i64()); std.os.sys_abi_tests.row(mut s, "O_RDWR", std.os.O_RDWR.to_i64())

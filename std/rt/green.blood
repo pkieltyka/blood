@@ -2114,6 +2114,24 @@ priv fn green_ready_push(sched: u64, task: u64) {
     }
 }
 
+/// Puts `task` before every other task of `sched`'s ready queue.
+priv fn green_ready_push_first(sched: u64, task: u64) {
+    let head: u64 = rt_load_u64(sched, GSCHED_READY_HEAD);
+    rt_store_u64(task, GTASK_NEXT, head);
+    rt_store_u64(sched, GSCHED_READY_HEAD, task);
+    if head == 0u64 { rt_store_u64(sched, GSCHED_READY_TAIL, task) }
+}
+
+/// Puts `task` directly behind the first task of `sched`'s ready queue.
+priv fn green_ready_push_second(sched: u64, task: u64) {
+    let head: u64 = rt_load_u64(sched, GSCHED_READY_HEAD);
+    if head == 0u64 { green_ready_push(sched, task); return () }
+    let next: u64 = rt_load_u64(head, GTASK_NEXT);
+    rt_store_u64(task, GTASK_NEXT, next);
+    rt_store_u64(head, GTASK_NEXT, task);
+    if next == 0u64 { rt_store_u64(sched, GSCHED_READY_TAIL, task) }
+}
+
 /// Pops the next ready task from `sched`'s FIFO ready queue, or returns `0` if empty.
 priv fn green_ready_pop(sched: u64) -> u64 {
     let head: u64 = rt_load_u64(sched, GSCHED_READY_HEAD);
@@ -2931,6 +2949,22 @@ priv fn green_yield_current() {
     }
 }
 
+/// Dispatches `GREEN_OP_YIELD_SECOND`: lets the first ready task run, and then the caller again,
+/// before every other ready task.
+priv fn green_yield_second_current() {
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let task: u64 = green_current_waiter(sched);
+    if task == 0u64 { return () }
+    green_ready_push_second(sched, task);
+    if rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
+        green_root_wait_until_consumed(sched, task)
+    } else {
+        // Queued and `READY` before the switch, as when a waker is faster than a park.
+        std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_READY, std.sync.Ordering.Release);
+        green_task_switch_to_sched(false)
+    }
+}
+
 /// Dispatches `GREEN_OP_IO_TICK`: increments `GSCHED_IO_TICKS` on the active carrier and yields
 /// with `GSCHED_POLL_DUE = 1` every `GREEN_IO_TICK_LIMIT` (16) consecutive calls without a switch.
 @overflow(trap)
@@ -2981,6 +3015,9 @@ priv fn green_hook_run() {
     } else if op == GREEN_OP_IO_TICK {
         green_io_tick_hook();
         1u64
+    } else if op == GREEN_OP_YIELD_SECOND {
+        green_yield_second_current();
+        1u64
     } else {
         0u64
     };
@@ -3002,6 +3039,18 @@ pub fn green_yield() -> u64 {
     if sched == 0u64 { return 0u64 }
     let hook_code: u64 = rt_load_u64(sched, GSCHED_HOOK_CODE);
     det_sched_dispatch(POOL_HOOK_GREEN, sched + GSCHED_SLOT_FP, hook_code, GREEN_OP_YIELD, 0u64)
+}
+
+/// Runs the first ready task until it waits, yields or ends, and then the calling task again, before
+/// every other ready task. After [[green_sched_spawn_parts]] with `first` that is the new task.
+@overflow(wrap)
+pub fn green_yield_second() {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return () }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return () }
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    if sched == 0u64 { return () }
+    let hook_code: u64 = rt_load_u64(sched, GSCHED_HOOK_CODE);
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, sched + GSCHED_SLOT_FP, hook_code, GREEN_OP_YIELD_SECOND, 0u64)
 }
 
 /// First half of untimed parking: locks `addr`'s bucket, checks `*addr == expect`, and if equal
@@ -3256,9 +3305,9 @@ priv fn green_task_dispose(sched: u64, task: u64) {
 /// `sched`'s slab pool, associating it with `live` (the enclosing `GreenTasks` scope's live word,
 /// or `0` for raw scheduler tasks). Copies the `pay`-byte capture packet into heap storage owned
 /// by the task before returning. Returns `false` if no guarded stack, task record, or capture copy
-/// can be allocated.
+/// can be allocated. The task goes to the end of the ready queue, or with `first` to its front.
 @overflow(trap)
-pub fn green_sched_spawn_parts(sched: u64, live: u64, code: u64, raw_env: u64, pay: u64) -> bool {
+pub fn green_sched_spawn_parts(sched: u64, live: u64, code: u64, raw_env: u64, pay: u64, first: bool = false) -> bool {
     if sched == 0u64 { return false }
     if rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
@@ -3308,7 +3357,7 @@ pub fn green_sched_spawn_parts(sched: u64, live: u64, code: u64, raw_env: u64, p
     rt_store_u64(task, GTASK_WAIT_EPOCH, 0u64);
     green_state_init_fresh(task + GTASK_SAVED);
     rt_store_u64(sched, GSCHED_LIVE_TASKS, rt_load_u64(sched, GSCHED_LIVE_TASKS) + 1u64);
-    green_ready_push(sched, task);
+    if first { green_ready_push_first(sched, task) } else { green_ready_push(sched, task) }
     true
 }
 
