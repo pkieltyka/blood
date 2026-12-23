@@ -752,16 +752,21 @@ test "on green: wait_any cancelled scope, claim wake (inbox/handoff/close), remo
 // 6. Mutex (fixed 8 forked green tasks with in-section yields for real contention)
 // ============================================================================
 
+/// Counts `iters` times under `m`. Returns how often the holder, at the start and the end of its
+/// section, did not see itself as the owner or saw the lock poisoned.
 priv fn sog_mutex_counter_task(m: Mutex<u64>, iters: u64) -> u64 {
     sog_assert_green();
+    let bad: u64 = 0u64;
     for i in 0u64..iters {
-        let _ = m.with(|mut v: u64| -> u64 {
+        bad = bad + m.with(|mut v: u64| -> u64 {
+            let before: u64 = if !m.is_held_by_current_task() || m.is_poisoned() { 1u64 } else { 0u64 };
             if (i & 7u64) == 0u64 { let _ = std.rt.green_yield(); }
             v = v + 1u64;
-            v
+            let after: u64 = if !m.is_held_by_current_task() || m.is_poisoned() { 1u64 } else { 0u64 };
+            before + after
         });
     }
-    iters
+    bad
 }
 
 priv fn sog_mutex_unit_task(m: Mutex<()>, ext: Atomic<u64>, iters: u64) {
@@ -850,10 +855,10 @@ test "on green: Mutex<u64>, Mutex<()>, Mutex<BigBlock>, try_with, and Mutex<Byte
             let t5 = fork { sog_mutex_counter_task(m, iters) };
             let t6 = fork { sog_mutex_counter_task(m, iters) };
             let t7 = fork { sog_mutex_counter_task(m, iters) };
-            let _ = std.tasks.Task.join(move t0); let _ = std.tasks.Task.join(move t1);
-            let _ = std.tasks.Task.join(move t2); let _ = std.tasks.Task.join(move t3);
-            let _ = std.tasks.Task.join(move t4); let _ = std.tasks.Task.join(move t5);
-            let _ = std.tasks.Task.join(move t6); let _ = std.tasks.Task.join(move t7);
+            // A task that waited for the lock must record itself as its owner.
+            let bad = t0.join_ok() + t1.join_ok() + t2.join_ok() + t3.join_ok()
+                + t4.join_ok() + t5.join_ok() + t6.join_ok() + t7.join_ok();
+            assert bad == 0u64;
         }
         assert !m.is_locked() && !m.is_held_by_current_task();
         assert Mutex.into_inner<u64>(move m) == 8u64 * iters;
@@ -1753,6 +1758,101 @@ priv fn sog_run_close_storm(cap: u64, per: u64) needs { std.test.Asserts } {
         let rem_sum: u64 = 0u64;
         for x in rem { rem_sum = rem_sum + x }
         assert sent == recvd + rem.len() && sent_sum == recvd_sum + rem_sum;
+    }
+}
+
+/// Starts once every consumer has its own `Receiver`, then receives as [[rx_consume]] does until the
+/// channel is closed or `quota` items are taken, letting the other consumers run between items.
+priv fn sog_rx_consume(job: RxJob) -> MpmcOut {
+    let local: Vec<u64> = Vec.new<u64>();
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+    if job.linear {
+        let r = receiver_clone_at<LinTicket>(job.chan_a);
+        sog_wait_u32_ge(job.ready_a, job.need);
+        while job.quota == 0u64 || local.len() < job.quota {
+            match rx_recv_lin(r, local.len()) { Option.Some(id) => local.push(id), Option.None => break }
+            let _ = std.rt.green_yield();
+        }
+        Receiver.release<LinTicket>(move r);
+    } else {
+        let r = receiver_clone_at<u64>(job.chan_a);
+        sog_wait_u32_ge(job.ready_a, job.need);
+        while job.quota == 0u64 || local.len() < job.quota {
+            match rx_recv_u64(r, local.len()) { Option.Some(id) => local.push(id), Option.None => break }
+            let _ = std.rt.green_yield();
+        }
+        Receiver.release<u64>(move r);
+    }
+    let count = local.len();
+    rx_record(job, local);
+    MpmcOut { count, sum: 0u64, xsum: 0u64, errs: 0u64 }
+}
+
+/// 3 producers and 4 competing consumers over one channel. Consumer 0 leaves after 10 items; every
+/// item arrives exactly once, and every linear ticket is consumed once.
+priv fn sog_run_rx_mpmc(cap: u64, per: u64, linear: bool) needs { std.tasks.Tasks, std.test.Asserts } {
+    let producers: u64 = 3u64;
+    let consumers: u64 = 4u64;
+    let total = producers * per;
+    let ch_u = Channel.new<u64>(cap);
+    let ch_l = Channel.new<LinTicket>(cap);
+    let chan_a = if linear { ch_l.ptr } else { ch_u.ptr };
+    let seen_m = Mutex.new<Vec<u64>>(Vec.filled(total, 0u64));
+    let ready = Atomic.new<u32>(0u32);
+    let sending = Atomic.new<u32>(0u32);
+    let done = Atomic.new<u32>(0u32);
+    let tickets = Atomic.new<u64>(0u64);
+    let outs: Vec<MpmcOut> = [];
+    // The last `Sink` to go closes the channel, and a producer may finish before the next one starts.
+    let keep_u = ch_u.sink();
+    let keep_l = ch_l.sink();
+    let job = RxJob {
+        id: 0u64, producers, per, chan_a,
+        seen_sa: mutex_state_addr<Vec<u64>>(seen_m),
+        seen_oa: mutex_owner_addr<Vec<u64>>(seen_m),
+        seen_va: mutex_value_addr<Vec<u64>>(seen_m),
+        ready_a: atomic_addr_of(ready), done_a: atomic_addr_of(done), ticket_a: atomic_addr_of(tickets),
+        need: consumers.to_u32(), quota: 0u64, linear,
+    };
+    scope {
+        let rx = [fork {
+            sog_assert_green();
+            let mine = job;
+            mine.quota = if i == 0u64 { 10u64 } else { 0u64 };
+            sog_rx_consume(mine)
+        } for i in 0u64..consumers];
+        // `need: 0` turns off `rx_produce`'s start barrier, which spins and would hold the carrier.
+        let tx = [fork {
+            sog_assert_green();
+            let mine = job;
+            mine.id = i;
+            mine.ready_a = atomic_addr_of(sending);
+            mine.need = 0u32;
+            rx_produce(mine)
+        } for i in 0u64..producers];
+        for t in move tx { assert t.join_ok() == 0u64 }
+        for t in move rx { outs.push(t.join_ok()) }
+    }
+    Sink.release<u64>(move keep_u);
+    Sink.release<LinTicket>(move keep_l);
+    let got: u64 = 0u64;
+    for o in outs { got = got + o.count }
+    assert outs[0].count == 10u64 && got == total;
+    for c in Mutex.into_inner<Vec<u64>>(move seen_m) { assert c == 1u64 }
+    assert Atomic.into_inner(move tickets) == (if linear { total } else { 0u64 });
+    assert Channel.into_vec<u64>(move ch_u).len() == 0u64;
+    let left = Atomic.new<u64>(0u64);
+    ch_l.close_drain(|move t: LinTicket| { let _ = lin_ticket_consume(move t); let _ = left.fetch_add(1u64, Ordering.AcqRel); });
+    assert Atomic.into_inner(move left) == 0u64;
+}
+
+test "on green: competing Receiver<u64> and Receiver<LinTicket> (cap=1, cap=4, unbounded) receive every item exactly once" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        for cap in [1u64, 4u64, 0u64] {
+            sog_run_rx_mpmc(cap, 100u64, false);
+            sog_run_rx_mpmc(cap, 100u64, true);
+        }
     }
 }
 
