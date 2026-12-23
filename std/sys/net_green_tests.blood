@@ -1707,6 +1707,10 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
         let (es1, ec1) = ng_tcp_pair_default()?;
         defer std.sys.Net.close_quiet(move es1)
         defer std.sys.Net.close_quiet(move ec1)
+        provide { std.os.Libc } {
+            let _ = try std.os.set_option(ec1, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 2_097_152i32);
+            let _ = try std.os.set_option(es1, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 2_097_152i32);
+        }
         std.sys.Net.set_nonblocking(ec1, true)?;
 
         let outer_tid: i64 = ng_os_tid();
@@ -1733,6 +1737,7 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
                     let sent_ok: bool = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
                         scope {
                             let t = fork {
+                                defer { let _ = try std.sys.Net.shutdown_write(ec1) }
                                 let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
                                 match p_res {
                                     .Err(_) => false,
@@ -1740,12 +1745,14 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
                                         let _ = try std.sys.Poll.register(mut p, ec1.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable).with(.Edge));
                                         let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
                                         let at: u64 = 0u64;
+                                        let max_n: u64 = 0u64;
                                         let stalled: bool = false;
                                         while at < total {
                                             let r: Result<u64, std.sys.IoError> = try { Result.Ok(std.sys.Net.send_from(ec1, payload_bytes, at)?) } catch { e => Result.Err(e) };
                                             match r {
                                                 .Ok(n) => {
                                                     if n == 0u64 { stalled = true; break }
+                                                    if n > max_n { max_n = n }
                                                     at = at + n;
                                                     if at >= total { break }
                                                     // Edge-triggered contract: only retry after the next writable edge event.
@@ -1760,7 +1767,7 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
                                             }
                                         }
                                         let _ = try std.sys.Poll.close(mut p);
-                                        !stalled && at == total
+                                        !stalled && at == total && max_n > 262_144u64
                                     },
                                 }
                             };
@@ -1782,6 +1789,10 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
         let (es2, ec2) = ng_tcp_pair_default()?;
         defer std.sys.Net.close_quiet(move es2)
         defer std.sys.Net.close_quiet(move ec2)
+        provide { std.os.Libc } {
+            let _ = try std.os.set_option(ec2, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 2_097_152i32);
+            let _ = try std.os.set_option(es2, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 2_097_152i32);
+        }
         std.sys.Net.set_nonblocking(ec2, true)?;
         let half: u64 = total / 2u64;
         let ran_inline2 = std.sync.Atomic.new<u64>(0u64);
@@ -1807,6 +1818,7 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
                     let sent_ok: bool = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
                         scope {
                             let t = fork {
+                                defer { let _ = try std.sys.Net.shutdown_write(ec2) }
                                 let p_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) };
                                 match p_res {
                                     .Err(_) => false,
@@ -1814,6 +1826,7 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
                                         let _ = try std.sys.Poll.register(mut p, ec2.borrow().raw_fd(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Writable).with(.Edge));
                                         let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
                                         let at: u64 = 0u64;
+                                        let max_n: u64 = 0u64;
                                         let stalled: bool = false;
                                         while at < total {
                                             let a_sl: [u8] = if at < half { payload_vec.view_of()[at..half] } else { b"" };
@@ -1822,6 +1835,7 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
                                             match r {
                                                 .Ok(n) => {
                                                     if n == 0u64 { stalled = true; break }
+                                                    if n > max_n { max_n = n }
                                                     at = at + n;
                                                     if at >= total { break }
                                                     let w: u64 = try { std.sys.Poll.wait(mut p, mut evs, Option.Some(500_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 };
@@ -1835,7 +1849,7 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
                                             }
                                         }
                                         let _ = try std.sys.Poll.close(mut p);
-                                        !stalled && at == total
+                                        !stalled && at == total && max_n > 262_144u64
                                     },
                                 }
                             };
@@ -1856,16 +1870,24 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
         // Part 3: Two tasks park in Net.accept on a blocking listener; a sibling sets the listener
         // non-blocking and opens ONE connection. Epoll wakes both parked acceptors: one accepts the
         // connection and the other fails WouldBlock immediately (without re-parking), and the
-        // listener stays non-blocking.
+        // listener stays non-blocking. A 2 s watchdog cancels on hang so a regression asserts.
         let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 };
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?;
         defer std.sys.Net.close_quiet(move listener)
         let lport: u16 = std.sys.Net.local_port(listener)?;
         let laddr = std.sys.SocketAddr.localhost(lport);
         let acc_ready = std.sync.Atomic.new<u64>(0u64);
+        let acc_done = std.sync.WaitFlag.new();
+        defer std.sync.WaitFlag.close(move acc_done)
 
         let (a1_res, a2_res): (u64, u64) = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
             scope {
+                let tok = std.tasks.scope_token();
+                let watchdog = fork {
+                    if !acc_done.wait_timeout(2_000_000_000u64) {
+                        tok.cancel();
+                    }
+                };
                 let task_a1 = fork {
                     let _ = acc_ready.fetch_add(1u64, std.sync.Ordering.AcqRel);
                     let r: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Net.accept(listener)?) } catch { e => Result.Err(e) };
@@ -1901,6 +1923,8 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
                 let r1 = task_a1.join_ok();
                 let r2 = task_a2.join_ok();
                 assert task_b.join_ok()
+                acc_done.notify_all();
+                watchdog.join_ok();
                 (r1, r2)
             }
         };
@@ -1908,14 +1932,59 @@ test "net green: non-blocking edge-triggered send_from/send_vectored2 are uncapp
         assert !ng_is_blocking(listener.borrow().raw_fd())
         let _ = std.sync.Atomic.into_inner(move acc_ready);
 
-        // Part 4: Unbound UDP socket reports port_of == 0 before bind and > 0 after bind
-        // (foundation of the send_to unbound-EAGAIN guard).
+        // Part 4: Unbound UDP send_to with no free ephemeral port (Linux IP_LOCAL_PORT_RANGE =
+        // level 0, opt 51 pinned to a single already-bound port P) must fail WouldBlock promptly on
+        // a green carrier instead of spinning forever in epoll. Skips the range check if the kernel
+        // refuses IP_LOCAL_PORT_RANGE.
+        let holder: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?;
+        defer std.sys.Net.close_quiet(move holder)
+        let hp: u16 = std.sys.Net.local_port(holder)?;
+        assert hp > 0u16
         let u_fd: std.os.Fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?;
         defer std.sys.Net.close_quiet(move u_fd)
         let p_before: u16 = provide { std.os.Libc } { std.os.port_of(u_fd)? };
         assert p_before == 0u16
-        std.sys.Net.bind(u_fd, std.sys.SocketAddr.localhost(0u16))?;
-        let p_after: u16 = provide { std.os.Libc } { std.os.port_of(u_fd)? };
+        let range_val: i32 = (hp.to_u32() * 65537u32).cast_signed();
+        let range_set: bool = try {
+            provide { std.os.Libc } { std.os.set_option(u_fd, 0i32, 51i32, range_val)? }
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        };
+        if range_set {
+            let udp_done = std.sync.WaitFlag.new();
+            defer std.sync.WaitFlag.close(move udp_done)
+            let udp_res: u64 = provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+                scope {
+                    let tok = std.tasks.scope_token();
+                    let wd = fork {
+                        if !udp_done.wait_timeout(2_000_000_000u64) {
+                            tok.cancel();
+                        }
+                    };
+                    let sender = fork {
+                        let r: Result<u64, std.sys.IoError> = try {
+                            Result.Ok(std.sys.Net.send_to(u_fd, std.sys.SocketAddr.localhost(hp), b"x")?)
+                        } catch {
+                            e => Result.Err(e),
+                        };
+                        udp_done.notify_all();
+                        match r {
+                            .Ok(_) => 1u64,
+                            .Err(e) => if e.kind is .WouldBlock { 2u64 } else { 9u64 },
+                        }
+                    };
+                    let out = sender.join_ok();
+                    wd.join_ok();
+                    out
+                }
+            };
+            assert udp_res == 2u64
+        }
+        let u_bind: std.os.Fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?;
+        defer std.sys.Net.close_quiet(move u_bind)
+        std.sys.Net.bind(u_bind, std.sys.SocketAddr.localhost(0u16))?;
+        let p_after: u16 = provide { std.os.Libc } { std.os.port_of(u_bind)? };
         assert p_after > 0u16
     }
 }

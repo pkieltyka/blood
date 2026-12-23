@@ -798,6 +798,54 @@ priv fn system_wait_cancellable(mut p: std.sys.Poller, mut out: std.Vec<std.sys.
     system_wait_sliced(mut p, mut out, timeout_ns, CANCEL_POLL_BACKSTOP_NS)?
 }
 
+/// Blocking wait on a Linux `GreenTasks` carrier (called before any `enter_blocking` bracket):
+/// polls `p.fd` with a zero timeout and parks on `p.fd` through `std.rt.green_io_wait` until an
+/// event arrives, the deadline expires, or the scope cancels. A cancel during the wait returns at
+/// once after one zero-timeout poll; a wait entered in an already-cancelled scope sleeps green for
+/// at most [[CANCEL_POLL_SLICE_NS]] (20 ms, clamped to remaining `timeout_ns`) via
+/// [[std.rt.green_sleep_ns]] before its final zero-timeout poll, matching [[system_wait_cancellable]].
+/// Returns `Option.None` if `green_io_wait` reports `GREEN_IO_OFF` so the caller falls through to
+/// the blocking OS path.
+priv fn system_wait_green(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> std.Option<u64> needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
+    let d: u64 = std.rt.green_io_deadline(timeout_ns);
+    let start_ns: u64 = if timeout_ns is std.Option.Some { .. } { std.rt.monotonic_ns() } else { 0u64 };
+    loop {
+        let n: u64 = system_wait(mut p, mut out, std.Option.Some { value: 0u64 })?;
+        if n > 0u64 || p.interrupted { return std.Option.Some { value: n } }
+        let pre_cancelled: bool = std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED;
+        let r: i64 = std.rt.green_io_wait(p.fd, std.rt.GREEN_IO_READ, d);
+        if r == std.rt.GREEN_IO_READY {
+            continue
+        } else if r == std.rt.GREEN_IO_TIMED_OUT {
+            return std.Option.Some { value: 0u64 }
+        } else if r == std.rt.GREEN_IO_CANCELLED {
+            if pre_cancelled {
+                let cap: u64 = match timeout_ns {
+                    std.Option.None {} => CANCEL_POLL_SLICE_NS,
+                    std.Option.Some { value: ns } => {
+                        let now: u64 = std.rt.monotonic_ns();
+                        let spent: u64 = if now >= start_ns { now - start_ns } else { 0u64 };
+                        let rem: u64 = if ns > spent { ns - spent } else { 0u64 };
+                        std.num.min<u64>(rem, CANCEL_POLL_SLICE_NS)
+                    },
+                };
+                if cap > 0u64 {
+                    let _ = std.rt.green_sleep_ns(cap);
+                }
+            }
+            return std.Option.Some { value: system_wait(mut p, mut out, std.Option.Some { value: 0u64 })? }
+        } else if r == std.rt.GREEN_IO_CLOSED {
+            fail std.sys.io_of(std.os.EBADF, "")
+        } else if r == std.rt.GREEN_IO_OFF {
+            return std.Option.None
+        } else if r < 0i64 {
+            fail std.sys.io_of((0i64 - r).to_i32(), "")
+        } else {
+            return std.Option.None
+        }
+    }
+}
+
 /// [[system_wait_cancellable]] for a pool thread whose runnable token was just handed off: while the
 /// pool has no confirmed-running rescue thread ([[std.rt.pool_host_wait_slice_ns]] non-zero, re-read
 /// before every step), the kernel wait runs in those bounded slices and re-runs the scheduler
