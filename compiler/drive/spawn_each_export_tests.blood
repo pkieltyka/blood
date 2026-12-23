@@ -63,6 +63,9 @@ priv fn se_probe_check(ok: bool) { assert ok }
             if id == 1u64 { return .Some(1u64) }
             late_in.notify_all()
             let _ = never.wait_cancel(.Some(5_000_000_000u64))
+            // Wait past `spawn_each_more`'s 10 ms poll interval (uncut by cancel) so the loop
+            // exits to `par_scope_exit` before this late answer is sent into `more`.
+            let _ = never.wait_timeout(50_000_000u64)
             .None
         }, |move _id: u64| -> () { }, |id: u64| -> () {
             if id == 1u64 {
