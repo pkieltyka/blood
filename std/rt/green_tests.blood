@@ -3633,7 +3633,7 @@ priv fn green_test_reset_child_env(threads_val: str) {
     std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
     std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 0u64, std.sync.Ordering.SeqCst)
     std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), 0u32, std.sync.Ordering.SeqCst)
-    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_EXT_512 | TLS_FLAG_UNWIND_LOCKS_MASK))
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (SAN_LATCH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64))
     rt_state_set(STATE_ENVIRON, envp)
 }
 
