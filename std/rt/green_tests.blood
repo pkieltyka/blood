@@ -47,11 +47,12 @@ priv shareable extern service GreenTestThreadSym {
     @c_symbol("green_test_remote_spawn_entry") fn remote_spawn_entry() -> std.ffi.CFn<u64>;
 }
 
-/// Test-only binding to libc `exit` so the helper-carrier exit test exercises the full process
-/// exit path (including `atexit` handlers) rather than `_exit`.
+/// Test-only binding to libc `exit` and `setenv` so helper-carrier tests exercise the full
+/// process exit path (including `atexit` handlers) and direct `BLOOD_THREADS` env latching.
 @target(os: "linux")
 priv shareable extern service GreenTestExitSys {
     fn exit(code: i32) = "exit";
+    fn setenv(name: str, value: str, overwrite: i32) -> i32 = "setenv";
 }
 
 /// Scans a profiler site table (`PROF_SITE_SLOTS` slots) and returns the count recorded for
@@ -3626,6 +3627,7 @@ priv fn green_test_reset_child_env(threads_val: str) {
     rt_free(envp)
     std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
     std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), limit, std.sync.Ordering.SeqCst)
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & ((POOL_WORKER_BIT | BLK_WORKER_BIT) ^ 0xFFFF_FFFF_FFFF_FFFFu64))
 }
 
 test "green helpers: green_width reads BLOOD_THREADS, caches result, and leaves pool idle" {
@@ -3687,32 +3689,21 @@ test "green helpers: green_width reads BLOOD_THREADS, caches result, and leaves 
     })
     assert sti == 0i32
 
-    // 5. Direct rt_sanitize_flags() latching from STATE_ENVIRON when the child is single-threaded.
-    let (stl, _) = green_test_child(|| -> () {
+    // 5. Direct rt_sanitize_flags() latching from libc `environ` when the child is single-threaded.
+    let (stl, msg_l) = green_test_child(|| -> () {
         if host_multi_threaded() { return () }
-        let envp: u64 = rt_alloc(32u64)
-        assert envp != 0u64
-        let idx: u64 = 0u64
-        rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_THREADS=4"))
-        idx = idx + 1u64
-        if parent_scrub {
-            rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_RT_SCRUB=1"))
-            idx = idx + 1u64
-        }
-        if parent_nocache {
-            rt_store_u64(envp, idx * 8u64, green_test_cstr("BLOOD_RT_NOCACHE=1"))
-            idx = idx + 1u64
-        }
-        rt_store_u64(envp, idx * 8u64, 0u64)
+        assert provide { GreenTestExitSys } { GreenTestExitSys.setenv("BLOOD_THREADS", "4", 1i32) } == 0i32
         std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
         std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 0u64, std.sync.Ordering.SeqCst)
         std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), 0u32, std.sync.Ordering.SeqCst)
-        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (SAN_LATCH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64))
-        rt_state_set(STATE_ENVIRON, envp)
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & ((SAN_LATCH_MASK | POOL_WORKER_BIT | BLK_WORKER_BIT) ^ 0xFFFF_FFFF_FFFF_FFFFu64))
         assert green_width() == 4u64
         assert pool_state() == POOL_IDLE
         assert rt_scrub_enabled() == parent_scrub && rt_nocache_enabled() == parent_nocache
     })
+    if stl != 0i32 {
+        provide { std.os.Libc } { std.os.write_stderr(msg_l) }
+    }
     assert stl == 0i32
 }
 
