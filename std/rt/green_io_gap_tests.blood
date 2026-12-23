@@ -5,6 +5,7 @@ namespace std.rt;
 priv shareable extern service GigSys {
     fn pipe2(fds: u64, flags: i32) -> i32 = "pipe2";
     fn write(fd: i32, buf: u64, len: u64) -> i64 = "write";
+    fn dup(fd: i32) -> i32 = "dup";
 }
 
 @target(os: "linux")
@@ -101,6 +102,7 @@ test "green io: an idle carrier sleeps once, also after wakes from outside and a
     if !gio_supported() || !std.os.linux() { return () }
     let (a, b) = gio_socketpair()
     let (xa, xb) = gio_socketpair()
+    let dup_fd: i32 = -1i32
     provide { std.tasks.GreenTasks } {
         scope {
             let t = fork { gig_wait(a, GREEN_IO_READ, 10_000_000_000u64) }
@@ -108,7 +110,8 @@ test "green io: an idle carrier sleeps once, also after wakes from outside and a
             let ghost = fork { gig_wait(xa, GREEN_IO_READ, 20_000_000u64) }
             let _ = green_yield()
             let sched = tls_get(TLS_GREEN_SCHED)
-            let _ = provide { GioSys } { GioSys.dup2(xa, 901i32) }
+            dup_fd = provide { GigSys } { GigSys.dup(xa) }
+            assert dup_fd >= 0i32
             gio_close_raw(xa)
             let _ = ghost.join_ok()
             let _ = gio_try_send_byte(xb, 1u8)
@@ -123,7 +126,7 @@ test "green io: an idle carrier sleeps once, also after wakes from outside and a
             assert waits <= 10u64
         }
     }
-    gio_close_raw(901i32)
+    gio_close_raw(dup_fd)
     gio_close_std(xb)
     gio_close_std(a)
     gio_close_std(b)
