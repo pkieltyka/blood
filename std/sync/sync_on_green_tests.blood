@@ -24,9 +24,6 @@
 ///   hold the carrier OS thread by design.
 /// - `atomic_tests` "park_u32, wake_one_u32, and wake_all_u32 stress across threads": calls raw
 ///   `park_u32`, which holds the carrier OS thread by design.
-/// - `wait_any_tests` "wait_any on a pipe wakes..." and "a polling wait_any ends Cancelled...":
-///   wait on an OS descriptor through `std.sys.Poll`, which holds the carrier thread until step 4c
-///   wires `Poll` onto `green_io_wait`.
 /// - `@export`-frame tests (`wait_flag_tests` sliced export cancel round, `barrier_tests` "normal
 ///   rounds inside export depth", `semaphore_tests` / `barrier_tests` / `latch_tests` /
 ///   `channel_tests` `@__blood_mutex_unwind` export poison-repair children): green scheduling is
@@ -709,7 +706,7 @@ test "on green: WaitFlag wait_cancel, shared-flag cancel isolation, defer mask, 
 }
 
 // ============================================================================
-// 5. wait_any (non-descriptor cases; pipe/poll cases deferred to step 4c)
+// 5. wait_any (channels, timers, inboxes, and live OS pipe descriptors)
 // ============================================================================
 
 test "on green: wait_any cancelled scope, claim wake (inbox/handoff/close), remove_chan, cancel, and stress" {
@@ -837,6 +834,96 @@ test "on green: wait_any cancelled scope, claim wake (inbox/handoff/close), remo
         assert taken + rest == rounds * (rounds + 1u64) / 2u64;
         Receiver.release<u64>(move keep);
         Channel.release<u64>(move sch);
+    }
+}
+
+test "on green: wait_any on a live pipe wakes on write and a polling wait_any ends Cancelled leaving a post-cancel inbox signal pending" {
+    if !sog_supported() { return }
+    provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. wait_any on a pipe wakes when a sibling green task writes it, beside an idle inbox.
+        let ends = WtFdPair { read_fd: -1, write_fd: -1 };
+        let made = provide { WtPipeSys } { WtPipeSys.pipe(mut ends)? };
+        assert made == 0;
+        let wfd = ends.write_fd;
+        let rfd = std.os.from_raw(ends.read_fd);
+        let s = IoSlot.new();
+        let ib = s.inbox();
+        let io = wt_io(mut s, rfd.borrow());
+        let (w, d) = scope {
+            sog_assert_green();
+            let t = fork {
+                sog_assert_green();
+                let _ = std.rt.green_sleep_ns(20u64 * WT_MS);
+                if std.os.linux() || std.os.target_os() == 1u8 {
+                    let _ = try { provide { WtPipeSys } { WtPipeSys.pipe_write(wfd, WtByte { byte: 1u8 }, 1u64)? } } catch { std.os.Errno { .. } => -1i64 };
+                }
+            };
+            let t0 = wait_clock_ns();
+            let w = wt_wait(mut s, [ib, io], .Some(t0 + 30u64 * WT_SEC));
+            let d = wait_clock_ns() - t0;
+            let _ = std.tasks.Task.join(move t);
+            (w, d)
+        };
+        let removed = wt_remove(mut s, io);
+        let closed = wt_close(move s);
+        let rraw = std.os.into_raw(move rfd);
+        let a = provide { WtPipeSys } { WtPipeSys.pipe_close(rraw)? };
+        let b = provide { WtPipeSys } { WtPipeSys.pipe_close(wfd)? };
+        assert io.is_valid() && w == 1u64 && d < 10u64 * WT_SEC;
+        assert removed && closed && a == 0 && b == 0;
+
+        // 2. A polling wait_any over a live pipe ends Cancelled on a scope cancel and leaves an
+        //    inbox signal sent after it pending.
+        let ends2 = WtFdPair { read_fd: -1, write_fd: -1 };
+        let made2 = provide { WtPipeSys } { WtPipeSys.pipe(mut ends2)? };
+        assert made2 == 0;
+        let wfd2 = ends2.write_fd;
+        let rfd2 = std.os.from_raw(ends2.read_fd);
+        let page = wt_page();
+        let sigs = Channel.unbounded<InboxSignal>();
+        let sent = Atomic.new<u32>(0u32);
+        let res: (u64, bool) = scope {
+            sog_assert_green();
+            let tok = std.tasks.scope_token();
+            let waiter = fork {
+                sog_assert_green();
+                let s2 = IoSlot.new();
+                let _ = std.rt.io_slot_bind(mut s2, page, 8u64);
+                let ib2 = s2.inbox();
+                let io2 = wt_io(mut s2, rfd2.borrow());
+                match sigs.send(move wt_sig(s2, ib2)) {
+                    Result.Ok { .. } => (),
+                    Result.Err(error) => wt_drop_send_err(move error),
+                }
+                let w2 = wt_wait(mut s2, [io2, ib2], .Some(wait_clock_ns() + 30u64 * WT_SEC));
+                loop (k: u64 = 0u64) {
+                    if sent.load(Ordering.Acquire) != 0u32 || k >= 10_000u64 { break }
+                    let _ = std.rt.green_yield();
+                    continue(k + 1u64)
+                }
+                let found = io_slot_find_kind(s2, ib2, WAIT_KIND_INBOX);
+                let cell = if found is .Some(v) { s2.rows[v].cell } else { 0u64 };
+                let pending = cell != 0u64 && std.rt.atomic_load_at<u32>(cell + INBOX_PENDING, Ordering.Acquire) != 0u32;
+                let _ = wt_remove(mut s2, io2);
+                let ok2 = wt_close(move s2);
+                if ok2 { (w2, pending) } else { (WT_IOERR, pending) }
+            };
+            assert wt_until_parked(page, 8u64);
+            tok.cancel();
+            if wt_take_sig(sigs) is .Some(sig) {
+                let _ = sig.signal();
+                InboxSignal.release(move sig);
+            }
+            sent.store(1u32, Ordering.Release);
+            match std.tasks.Task.join(move waiter) { .Ok(v) => v, .Err(_) => (WT_IOERR, false) }
+        };
+        let _ = Atomic.into_inner(move sent);
+        sigs.close_drain(|move left: InboxSignal| { InboxSignal.release(move left); });
+        let rraw2 = std.os.into_raw(move rfd2);
+        let a2 = provide { WtPipeSys } { WtPipeSys.pipe_close(rraw2)? };
+        let b2 = provide { WtPipeSys } { WtPipeSys.pipe_close(wfd2)? };
+        assert res.0 == WT_CANCELLED && res.1 && a2 == 0 && b2 == 0;
+        std.rt.cell_free(page);
     }
 }
 
