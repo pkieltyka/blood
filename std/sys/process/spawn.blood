@@ -213,17 +213,14 @@ priv fn drain_window(
     wait_ns: Option<u64>,
 ) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
     let moved: u64 = 0;
-    let failed: Option<std.sys.IoError> = provide { std.sys.Poll.Live } {
-        let outcome: Option<std.sys.IoError> = try {
-            if open_streams(active) > 0 {
-                let _ = std.sys.Poll.wait(mut poller, mut events, wait_ns)?;
-                moved = read_events(mut active, events)?
-            };
-            Option.None
-        } catch {
-            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+    let failed: Option<std.sys.IoError> = try {
+        if open_streams(active) > 0 {
+            let _ = std.rt.poll_wait_os(mut poller, mut events, wait_ns)?;
+            moved = read_events(mut active, events)?
         };
-        outcome
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
     };
     match failed {
         Option.Some(value) => fail value,

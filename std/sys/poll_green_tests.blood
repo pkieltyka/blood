@@ -16,6 +16,13 @@ priv fn pg_sleep_ms(ms: u64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
 }
 
+priv fn pg_sigmask_set() -> std.sys.SigSet {
+    let none = std.sys.SigSet { words: [0u64; 16] };
+    let now = std.sys.SigSet { words: [0u64; 16] };
+    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut none, mut now) };
+    now
+}
+
 priv fn pg_tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 };
     let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?;
@@ -611,4 +618,90 @@ test "poll green: 16-call green_io_tick yields zero-timeout and always-ready Pol
         let _ = std.sync.Atomic.into_inner(move quiet_saw_at);
         let _ = std.sync.Atomic.into_inner(move quiet_parked);
     }
+}
+
+test "poll green: overlapping run_batch calls hold the carrier thread and do not leak blocked signals" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    let before_set: std.sys.SigSet = pg_sigmask_set();
+    let before_guard: u64 = before_set.words[0u64] & std.sys.BATCH_GUARD_BITS;
+    let sib_bad = std.sync.Atomic.new<u64>(0u64);
+    let done = std.sync.Atomic.new<u64>(0u64);
+
+    let sigblk_script: str = r#"while IFS= read -r l; do case "$l" in SigBlk:*) printf '%s' "$l";; esac; done < /proc/self/status"#;
+    let base_cmd: std.sys.Command = std.sys.command("/bin/sh");
+    std.sys.arg(mut base_cmd, "-c");
+    std.sys.arg(mut base_cmd, sigblk_script);
+    let base_child: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run_status(base_cmd)? };
+    assert base_child.status is std.sys.Exit.Code { code: 0 }
+    assert base_child.stdout.starts_with("SigBlk:")
+
+    provide {
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Process = std.sys.SystemProcess,
+    } {
+        scope {
+            let b1 = fork {
+                let c1: std.sys.Command = std.sys.command("/bin/sh");
+                std.sys.arg(mut c1, "-c");
+                std.sys.arg(mut c1, "sleep 0.3");
+                let cmds1: Vec<std.sys.Command> = Vec.new<std.sys.Command>();
+                cmds1.push(c1);
+                try {
+                    let outs = std.sys.run_batch(cmds1, 1u64)?;
+                    outs.len() == 1u64 && (outs[0u64].status is std.sys.Exit.Code { code: 0 })
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            };
+            let b2 = fork {
+                let c2: std.sys.Command = std.sys.command("/bin/sh");
+                std.sys.arg(mut c2, "-c");
+                std.sys.arg(mut c2, "sleep 0.6");
+                let cmds2: Vec<std.sys.Command> = Vec.new<std.sys.Command>();
+                cmds2.push(c2);
+                try {
+                    let outs = std.sys.run_batch(cmds2, 1u64)?;
+                    outs.len() == 1u64 && (outs[0u64].status is std.sys.Exit.Code { code: 0 })
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            };
+            let sib = fork {
+                while done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    if (pg_sigmask_set().words[0u64] & std.sys.BATCH_GUARD_BITS) != before_guard {
+                        let _ = sib_bad.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    }
+                    let _ = std.rt.green_yield();
+                }
+                true
+            };
+            let ok1: bool = b1.join_ok();
+            let ok2: bool = b2.join_ok();
+            done.store(1u64, std.sync.Ordering.Release);
+            assert sib.join_ok()
+            assert ok1 && ok2
+        };
+    }
+
+    let after_set: std.sys.SigSet = pg_sigmask_set();
+    let after_cmd: std.sys.Command = std.sys.command("/bin/sh");
+    std.sys.arg(mut after_cmd, "-c");
+    std.sys.arg(mut after_cmd, sigblk_script);
+    let after_child: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run_status(after_cmd)? };
+
+    // Restore the caller's signal mask before assertions so a regression does not leak into other tests.
+    if after_set.words[0u64] != before_set.words[0u64] {
+        let restore: std.sys.SigSet = before_set;
+        let old = std.sys.SigSet { words: [0u64; 16] };
+        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut restore, mut old) };
+    }
+
+    let bad_count: u64 = sib_bad.load(std.sync.Ordering.Acquire);
+    let _ = std.sync.Atomic.into_inner(move sib_bad);
+    let _ = std.sync.Atomic.into_inner(move done);
+
+    assert after_child.status is std.sys.Exit.Code { code: 0 }
+    assert bad_count == 0u64
+    assert (after_set.words[0u64] & std.sys.BATCH_GUARD_BITS) == before_guard
+    assert after_child.stdout == base_child.stdout
 }

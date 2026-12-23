@@ -2453,8 +2453,8 @@ priv fn green_scope_exit(frame: ScopeFrame) {
 /// use [[PoolTasks]] for CPU work.
 ///
 /// - Everything else holds the thread: computation, file calls (including `sendfile`'s fallback
-///   file read), `std.sys.Dns.resolve`, and C calls. A loop that spins on an atomic until a sibling
-///   changes it never ends.
+///   file read), `std.sys.run_batch`, `std.sys.Dns.resolve`, and C calls. A loop that spins on an
+///   atomic until a sibling changes it never ends.
 /// - `width()` is 1, so `par_map` and `par_for` run items one after another; items that wait for
 ///   each other hang there and need `fork`.
 /// - A task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
