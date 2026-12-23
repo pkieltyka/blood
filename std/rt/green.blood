@@ -679,6 +679,9 @@ priv fn green_task_switch_to_sched() {
     if task == 0u64 || sched == 0u64 || !std.os.linux() { return () }
     let resumed: i32 = provide { GreenSys } { GreenSys.setjmp(task + GTASK_JMP) };
     if resumed == 0i32 {
+        // Flush any unflushed profiler deltas while the task's state is still current so an exit
+        // while this task is paused never loses its counts. No-op (one load) when profiling is off.
+        rt_prof_flush_thread(false);
         rt_store_u64(task, GTASK_STATE, GREEN_TASK_READY);
         tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
         green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
@@ -782,9 +785,12 @@ priv fn green_sched_step_task(sched: u64, task: u64) -> bool {
 }
 
 /// Allocates and initializes a single-carrier `GreenSched`, or returns `0` if unsupported/OOM.
+/// Installs the calling thread's alternate signal stack via [[ThreadSys.thread_init]] (idempotent)
+/// so green stack overflows produce the standard crash report even on threads not started by Blood's pool.
 @overflow(trap)
 pub fn green_sched_new() -> u64 {
     if !green_platform_ok() { return 0u64 }
+    provide { ThreadSys } { ThreadSys.thread_init() };
     let page: u64 = pool_page();
     let hook_fp: u64 = pool_hook_addr();
     if page == 0u64 || hook_fp == 0u64 { return 0u64 }
@@ -919,6 +925,9 @@ pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
     let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
     let prev_task: u64 = tls_get(TLS_GREEN_TASK);
 
+    // Flush the root's profiler deltas before hiding root state so an exit while root is paused
+    // never drops its counts. No-op (one load) when profiling is off.
+    rt_prof_flush_thread(false);
     // Enter scheduler context: save root state, load scheduler state, clear TLS_FLAG_GREEN.
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
     green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
