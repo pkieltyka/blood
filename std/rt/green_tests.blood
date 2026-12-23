@@ -2754,3 +2754,67 @@ test "green timers: short 1..60 us waits racing remote wakes lose nothing and ne
         assert st == 0i32
     }
 }
+
+priv fn green_pool_yield_for_queued_child(how: u64) {
+    // Pool with 2 runnable tokens: the forking thread keeps one busy, pool job A holds the other
+    // and calls `pool_yield_now()` until queued job B has run (how 0: directly in job A; how 1:
+    // inside a green task running on job A's worker).
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+    tls_set(TLS_POOL_SLOT_PAGE, 0u64)
+    tls_set(TLS_POOL_SLOT_HINT, 0u64)
+    let _ = rt_sanitize_flags()
+    pool_st(root_at(ROOT_POOL_CPUS), 2u64)
+    pool_st(root_at(ROOT_POOL_LIMIT), 8u64)
+    let _ = pool_start()
+    let page: u64 = pool_page()
+    assert pool_ensure_first_worker_on(page)
+    let b: u64 = rt_alloc(128u64)
+    assert b != 0u64
+    for i in 0..16u64 { rt_store_u64(b, i * 8u64, 0u64) }
+    std.rt.atomic_store_at<u64>(b, 1u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(b + 64u64, 1u64, std.sync.Ordering.SeqCst)
+    let (ac, ae, ap) = rt_job_parts_fn(|| -> () {
+        let spin: u64 = b
+        std.rt.atomic_store_at<u32>(spin + 8u64, 1u32, std.sync.Ordering.SeqCst)
+        if how == 0u64 {
+            while std.rt.atomic_load_at<u32>(spin + 16u64, std.sync.Ordering.Acquire) == 0u32 {
+                pool_yield_now()
+            }
+        } else {
+            let sched: u64 = green_sched_new()
+            assert sched != 0u64
+            assert green_sched_spawn(sched, || -> () {
+                while std.rt.atomic_load_at<u32>(spin + 16u64, std.sync.Ordering.Acquire) == 0u32 {
+                    pool_yield_now()
+                }
+            })
+            let (ok, _) = green_sched_run_all(sched)
+            assert ok
+            green_sched_destroy(sched)
+        }
+        std.rt.atomic_store_at<u32>(spin + 24u64, 1u32, std.sync.Ordering.SeqCst)
+    })
+    assert pool_fork(b, ac, ae, ap)
+    while std.rt.atomic_load_at<u32>(b + 8u64, std.sync.Ordering.Acquire) == 0u32 {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    let (bc, be, bp) = rt_job_parts_fn(|| -> () {
+        std.rt.atomic_store_at<u32>(b + 16u64, 1u32, std.sync.Ordering.SeqCst)
+    })
+    assert pool_fork(b + 64u64, bc, be, bp)
+    let t0: u64 = std.rt.monotonic_ns()
+    while std.rt.atomic_load_at<u32>(b + 24u64, std.sync.Ordering.Acquire) == 0u32 {
+        assert std.rt.monotonic_ns() - t0 <= 3_000_000_000u64
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+    let _ = std.u64.black_box(ae)
+    let _ = std.u64.black_box(be)
+}
+
+test "green pool yield: pool_yield_now from a green task lets a queued pool job run" {
+    if !green_tests_ready("pool_yield_for_queued") { return }
+    for how in 0..2u64 {
+        let (st, _) = green_test_child(|| -> () { green_pool_yield_for_queued_child(how) })
+        assert st == 0i32
+    }
+}
