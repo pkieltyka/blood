@@ -1233,3 +1233,54 @@ test "GreenTasks: an inner scope leaves nothing on the outer scope's hub" {
     let _ = dbg(msg)
     assert st == 0i32
 }
+
+test "GreenTasks: cross-target emit prunes Linux-only green runtime symbols for WebAssembly, macOS, and Windows" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let compiler: str = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WS_TEST_COMPILER") } ?? ""
+        assert compiler.len() > 0u64
+        let std_root: str = find_std_root()?
+        assert std_root.len() > 0u64
+        let root: str = std.os.temp_dir("/tmp", "blood-green-xtarget")?
+        defer { let _ = try std.os.remove_all(root) }
+        let ws: str = "$root/ws"
+        let db: str = "$root/st"
+        copy_std_sources(std_root, "$ws/std")?
+        std.sys.Fs.write("$ws/std/test/layers.blood", std.sys.Fs.read("$std_root/test/layers.blood")?)?
+        std.sys.Fs.write("$ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\", \"app\"] }\n"))?
+        std.sys.Fs.make_dir_all("$ws/app")?
+        std.sys.Fs.write("$ws/app/package.blood", std.bytes.of_str("Package { name: \"app\", entry: \"app.main\", batches: [Batch { name: \"app\", include: [\"app/\"] }] }\n"))?
+        let main_src: str = std.text.join([
+            "namespace app;",
+            "pub fn main() {",
+            "    provide { std.tasks.GreenTasks } {",
+            "        scope {",
+            "            let a = fork { 1u64 }",
+            "            let b = fork { 2u64 }",
+            "            assert a.join_ok() + b.join_ok() == 3u64",
+            "        }",
+            "    }",
+            "}",
+        ], "\n")
+        std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(main_src))?
+
+        let loaded = run_blood_isolated_flag(compiler, db, ws, "load", "--stage-only", ".")?
+        if !(loaded.status is std.sys.Exit.Code { code: 0 }) {
+            let _ = try std.os.eprint("${loaded.stdout}${loaded.stderr}")
+        }
+        assert loaded.status is std.sys.Exit.Code { code: 0 }
+
+        for triple in ["wasm32-unknown-unknown", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let out_dir: str = "$root/ir-$triple"
+            let args: Vec<str> = ["--emit-ir", "--target", triple.clone(), "-o", out_dir.clone(), "app.main"]
+            let built = run_blood_isolated_args(compiler, db, ws, "build", args.view_of())?
+            let detail: str = "${built.stdout}${built.stderr}"
+            if !(built.status is std.sys.Exit.Code { code: 0 }) {
+                let _ = try std.os.eprint(detail)
+            }
+            assert built.status is std.sys.Exit.Code { code: 0 }
+            assert built.stdout.starts_with("emit-ir: ")
+            assert std.sys.Fs.exists("$out_dir/MANIFEST.txt")?
+        }
+    }
+}

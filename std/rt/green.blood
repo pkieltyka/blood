@@ -1108,7 +1108,7 @@ priv fn green_inbox_drain(sched: u64) -> u64 {
 /// to the ready queue and remote tasks to their carrier's lock-free inbox + raw wake.
 @overflow(trap)
 priv fn green_wake_bucket(page: u64, addr: u64, all: bool) -> u64 {
-    if page == 0u64 || addr == 0u64 { return 0u64 }
+    if !std.os.linux() || page == 0u64 || addr == 0u64 { return 0u64 }
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     if table == 0u64 { return 0u64 }
     let bkt: u64 = green_bucket_for(table, addr);
@@ -1431,6 +1431,7 @@ priv fn green_task_switch_to_sched(is_yield: bool) {
 /// wraps idle kernel waits in `enter_blocking`/`exit_blocking` so pool tokens are released while idle.
 @overflow(trap)
 priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
+    if !std.os.linux() { return (false, 0u64) }
     let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
     let ok: bool = true;
     let steps: u64 = 0u64;
@@ -1740,7 +1741,10 @@ pub fn green_park(addr: u64, expect: u32) {
 @cold
 @overflow(wrap)
 priv fn green_sched_step_task(sched: u64, task: u64) {
-    if !std.os.linux() { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) }
+    if !std.os.linux() {
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64);
+        return ()
+    }
     let st: u64 = rt_load_u64(task, GTASK_STATE);
     if st == GREEN_TASK_DONE { return () }
     let back: i32 = provide { GreenSys } { GreenSys.setjmp(sched + GSCHED_JMP) };
