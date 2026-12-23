@@ -502,9 +502,12 @@ test "poll green: close from sibling wakes Poll.Live.wait with EBADF and zero-ti
                 while ep_fd_atom.load(std.sync.Ordering.Acquire) == 0u64 && close_done.load(std.sync.Ordering.Acquire) == 0u64 {
                     pg_sleep_ms(1u64);
                 }
-                if close_done.load(std.sync.Ordering.Acquire) == 0u64 {
-                    pg_sleep_ms(15u64);
-                    let raw_ep: i32 = (ep_fd_atom.load(std.sync.Ordering.Acquire) - 1u64).to_i32();
+                let pub_ep: u64 = ep_fd_atom.load(std.sync.Ordering.Acquire);
+                if pub_ep != 0u64 {
+                    if close_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                        pg_sleep_ms(15u64);
+                    }
+                    let raw_ep: i32 = (pub_ep - 1u64).to_i32();
                     provide { std.os.Libc } {
                         let _ = try std.os.close(move std.os.from_raw(raw_ep))
                     }
@@ -818,10 +821,12 @@ test "poll green: untimed Poll.Live.wait on a Signals watcher wakes on SIGUSR1 w
                 while waiter_in.load(std.sync.Ordering.Acquire) == 0u64 && done.load(std.sync.Ordering.Acquire) == 0u64 {
                     let _ = std.rt.green_yield();
                 }
+                while ticks.load(std.sync.Ordering.Acquire) < 3u64 && done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    pg_sleep_ms(2u64);
+                }
                 if done.load(std.sync.Ordering.Acquire) != 0u64 {
                     false
                 } else {
-                    pg_sleep_ms(20u64);
                     let sent: bool = try {
                         std.sys.Process.kill(self_pid, std.sys.Signal.number(std.sys.Signal.Usr1))?;
                         true
@@ -833,7 +838,9 @@ test "poll green: untimed Poll.Live.wait on a Signals watcher wakes on SIGUSR1 w
             };
             let ticker = fork {
                 while done.load(std.sync.Ordering.Acquire) == 0u64 {
-                    let _ = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    if waiter_in.load(std.sync.Ordering.Acquire) != 0u64 {
+                        let _ = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                    }
                     pg_sleep_ms(2u64);
                 }
                 pg_os_tid() == root_tid
