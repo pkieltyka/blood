@@ -2057,6 +2057,10 @@ test "green lifetime: remote waker paused after unlink and after push while root
         }
         let sched1: u64 = green_sched_new()
         assert sched1 != 0u64
+        // Open sched1's poller before recycling so the late `green_notify_carrier` exercises
+        // `green_poller_is_valid`'s read of `GSCHED_PAGE` concurrently with record reuse.
+        let (ep1, _) = green_poller_ensure(sched1)
+        assert ep1 >= 0i32
         let w1 = SpikeProbe {}
         let w2 = SpikeProbe {}
         let root_exited = SpikeProbe {}
