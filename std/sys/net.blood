@@ -493,6 +493,93 @@ priv enum SockDeadline {
     At { end_ns: u64 },
 }
 
+/// True when this thread is a Linux `GreenTasks` carrier running its root or a green task.
+@inline
+priv fn net_green_on_linux() -> bool {
+    std.os.linux() && std.rt.green_on_carrier()
+}
+
+/// True when a POSIX socket data call should try `MSG_DONTWAIT` first (either a pool thread may
+/// hand off on `EAGAIN` or a Linux green carrier may park on its poller).
+@inline
+priv fn net_may_nonblock_try() -> bool {
+    net_pool_may_handoff() || net_green_on_linux()
+}
+
+/// Resolves `dl` once (if still `Unchecked`) from the socket's `SO_SNDTIMEO`/`SO_RCVTIMEO`.
+priv fn net_resolve_sock_deadline(raw: i32, is_send: bool, dl: SockDeadline) -> SockDeadline needs { std.os.Libc } {
+    match dl {
+        .Unchecked => match net_sock_timeout_end_ns(raw, is_send) {
+            .Some(end_ns) => SockDeadline.At { end_ns },
+            .None => SockDeadline.None,
+        },
+        other => other,
+    }
+}
+
+/// Resolves `dl` once (if still `Unchecked`) and waits for `raw`/`dir` on the active Linux green
+/// carrier. Fails `EAGAIN` when the socket deadline expires; returns `> 0` when ready or `-1`
+/// when `green_io_wait` reports `GREEN_IO_OFF` so the caller falls through to its OS wait path.
+priv fn net_green_wait_with_dl(
+    raw: i32,
+    dir: u32,
+    is_send: bool,
+    dl: SockDeadline,
+) -> (i32, SockDeadline) needs { std.os.Libc } fails { std.os.Errno } {
+    let resolved: SockDeadline = net_resolve_sock_deadline(raw, is_send, dl);
+    let (end_ns, has_dl): (u64, bool) = match resolved {
+        .At { end_ns } => (end_ns, true),
+        _ => (0u64, false),
+    };
+    let rc: i32 = net_green_wait(raw, dir, end_ns, has_dl)?;
+    if rc == 0i32 {
+        fail std.os.Errno { code: std.os.EAGAIN }
+    }
+    (rc, resolved)
+}
+
+/// Runs a blocking-socket `accept` or `accept_nonblocking` on a Linux green carrier without an
+/// `enter_blocking` bracket: temporarily sets `O_NONBLOCK` around each syscall, restores blocking
+/// mode unconditionally before returning, failing, or waiting, and parks on `green_io_wait` with
+/// `SO_RCVTIMEO` on `EAGAIN`. Returns `Option.None` if `green_io_wait` reports `GREEN_IO_OFF`.
+priv fn net_green_accept_loop(
+    listener: std.os.Fd,
+    raw: i32,
+    nonblocking_client: bool,
+) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
+    let dl: SockDeadline = SockDeadline.Unchecked;
+    loop {
+        let got: Result<std.os.Fd, std.os.Errno> = {
+            std.os.fcntl_nonblocking(raw, true)?;
+            defer { let _ = try std.os.fcntl_nonblocking(raw, false) }
+            try {
+                Result.Ok(if nonblocking_client {
+                    std.os.accept_nonblocking(listener)?
+                } else {
+                    std.os.accept(listener)?
+                })
+            } catch {
+                e => Result.Err(e),
+            }
+        };
+        match move got {
+            .Ok(client) => break Option.Some(move client),
+            .Err(err) => {
+                if net_posix_is_eagain(err.code) {
+                    let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_READ, false, dl)?;
+                    dl = next_dl;
+                    if gr < 0i32 {
+                        break Option.None
+                    }
+                    continue
+                } else {
+                    fail err
+                }
+            },
+        }
+    }
+}
+
 /// Resolves `dl` once (if still `Unchecked`) and waits for `raw`/`events` in bounded slices until
 /// ready, the socket deadline expires, or an error occurs, failing `EAGAIN` when the deadline
 /// expires.
@@ -502,13 +589,7 @@ priv fn net_poll_slice_with_dl(
     is_send: bool,
     dl: SockDeadline,
 ) -> SockDeadline needs { std.os.Libc } fails { std.os.Errno } {
-    let resolved: SockDeadline = match dl {
-        .Unchecked => match net_sock_timeout_end_ns(raw, is_send) {
-            .Some(end_ns) => SockDeadline.At { end_ns },
-            .None => SockDeadline.None,
-        },
-        other => other,
-    }
+    let resolved: SockDeadline = net_resolve_sock_deadline(raw, is_send, dl);
     let (end_ns, has_dl): (u64, bool) = match resolved {
         .At { end_ns } => (end_ns, true),
         _ => (0u64, false),
@@ -657,6 +738,19 @@ pub layer std.sys.Net.Live: std.sys.Net {
     }
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let raw = listener.borrow().raw_fd();
+        if net_green_on_linux() {
+            let (bstate, _) = net_fd_block_state(raw);
+            if bstate is .Blocking {
+                let accepted: Option<std.os.Fd> = try {
+                    provide { std.os.Libc } { net_green_accept_loop(listener, raw, false)? }
+                } catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, ""),
+                };
+                if move accepted is .Some(client) {
+                    return move client
+                }
+            }
+        }
         let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
         let tok = net_token_or_none(blk);
         defer std.rt.exit_blocking(tok)
@@ -677,6 +771,19 @@ pub layer std.sys.Net.Live: std.sys.Net {
     }
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let raw = listener.borrow().raw_fd();
+        if net_green_on_linux() {
+            let (bstate, _) = net_fd_block_state(raw);
+            if bstate is .Blocking {
+                let accepted: Option<std.os.Fd> = try {
+                    provide { std.os.Libc } { net_green_accept_loop(listener, raw, true)? }
+                } catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, ""),
+                };
+                if move accepted is .Some(client) {
+                    return move client
+                }
+            }
+        }
         let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
         let tok = net_token_or_none(blk);
         defer std.rt.exit_blocking(tok)
@@ -701,7 +808,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             .None => Option.None,
             .Some(ts) => Option.Some(net_deadline_end_ns(ts)),
         };
-        let should_enter: bool = std.os.timeout_ms(timeout) != 0i32;
+        let should_enter: bool = !net_green_on_linux() && std.os.timeout_ms(timeout) != 0i32;
         let tok = if should_enter {
             std.rt.enter_blocking(std.rt.BlockKind.Syscall)
         } else {
@@ -747,7 +854,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && bytes.len > 0u64 && net_pool_may_handoff() {
+        if (std.os.target() is .Linux | .MacOs) && bytes.len > 0u64 && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
                     let total = bytes.len;
@@ -769,9 +876,27 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                     let (bstate, _) = net_fd_block_state(raw);
                                     if bstate is .NonBlocking { fail err }
                                     let can_slice: bool = bstate is .Blocking;
+                                    let dl: SockDeadline = SockDeadline.Unchecked;
+                                    if can_slice && net_green_on_linux() {
+                                        while at < total {
+                                            let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_WRITE, true, dl)?;
+                                            dl = next_dl;
+                                            if gr < 0i32 { break }
+                                            let r: Result<u64, std.os.Errno> = try { Result.Ok(send_with_flags(fd, bytes[at..std.os.io_end(at, total)], std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
+                                            match r {
+                                                .Ok(n) => {
+                                                    if n == 0u64 { fail std.os.Errno { code: std.os.EPIPE } }
+                                                    at = at + n
+                                                    dl = SockDeadline.Unchecked
+                                                },
+                                                .Err(e) if e.code == std.os.EAGAIN => continue,
+                                                .Err(e) => fail e,
+                                            }
+                                        }
+                                        if at >= total { break }
+                                    }
                                     let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
                                     defer std.rt.exit_blocking(tok)
-                                    let dl: SockDeadline = SockDeadline.Unchecked;
                                     while at < total {
                                         if !can_slice || (std.rt.pool_host_wait_slice_ns() == 0u64 && !(dl is .At { .. })) {
                                             std.os.send_all(fd, bytes[at..total])?
@@ -833,7 +958,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             fail std.sys.io(std.sys.IoKind.Invalid, "")
         } else if from == end {
             0
-        } else if (std.os.target() is .Linux | .MacOs) && net_pool_may_handoff() {
+        } else if (std.os.target() is .Linux | .MacOs) && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
                     let slice = tx.view_of()[from..end];
@@ -850,21 +975,41 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                 let (bstate, _) = net_fd_block_state(raw);
                                 if bstate is .NonBlocking { fail err }
                                 let can_slice: bool = bstate is .Blocking;
-                                let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
-                                defer std.rt.exit_blocking(tok)
                                 let dl: SockDeadline = SockDeadline.Unchecked;
-                                loop {
-                                    if !can_slice || (std.rt.pool_host_wait_slice_ns() == 0u64 && !(dl is .At { .. })) {
-                                        break std.os.send(fd, slice)?
-                                    } else {
-                                        dl = net_poll_slice_with_dl(raw, std.os.POLLOUT, true, dl)?;
+                                let green_done: Option<u64> = if can_slice && net_green_on_linux() {
+                                    loop {
+                                        let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_WRITE, true, dl)?;
+                                        dl = next_dl;
+                                        if gr < 0i32 { break Option.None }
                                         let r: Result<u64, std.os.Errno> = try { Result.Ok(send_with_flags(fd, slice, std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
                                         match r {
-                                            .Ok(n) => break n,
+                                            .Ok(n) => break Option.Some(n),
                                             .Err(e) if e.code == std.os.EAGAIN => continue,
                                             .Err(e) => fail e,
                                         }
                                     }
+                                } else {
+                                    Option.None
+                                };
+                                match green_done {
+                                    .Some(n) => n,
+                                    .None => {
+                                        let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
+                                        defer std.rt.exit_blocking(tok)
+                                        loop {
+                                            if !can_slice || (std.rt.pool_host_wait_slice_ns() == 0u64 && !(dl is .At { .. })) {
+                                                break std.os.send(fd, slice)?
+                                            } else {
+                                                dl = net_poll_slice_with_dl(raw, std.os.POLLOUT, true, dl)?;
+                                                let r: Result<u64, std.os.Errno> = try { Result.Ok(send_with_flags(fd, slice, std.os.MSG_NOSIGNAL | NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
+                                                match r {
+                                                    .Ok(n) => break n,
+                                                    .Err(e) if e.code == std.os.EAGAIN => continue,
+                                                    .Err(e) => fail e,
+                                                }
+                                            }
+                                        }
+                                    },
                                 }
                             } else {
                                 fail err
@@ -898,7 +1043,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
     fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
         let has_data = a.len > 0u64 || b.len > 0u64;
         if has_data && (std.os.target() is .Linux | .MacOs) {
-            if net_pool_may_handoff() {
+            if net_may_nonblock_try() {
                 try {
                     provide { std.os.Libc } {
                         let first: Result<u64, std.os.Errno> = try {
@@ -914,7 +1059,26 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                     let (bstate, _) = net_fd_block_state(raw);
                                     if bstate is .NonBlocking { fail err }
                                     let can_slice: bool = bstate is .Blocking;
-                                    net_send_vectored2_posix_blocking(fd, raw, a, b, can_slice)?
+                                    let green_done: Option<u64> = if can_slice && net_green_on_linux() {
+                                        let dl: SockDeadline = SockDeadline.Unchecked;
+                                        loop {
+                                            let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_WRITE, true, dl)?;
+                                            dl = next_dl;
+                                            if gr < 0i32 { break Option.None }
+                                            let r: Result<u64, std.os.Errno> = try { Result.Ok(send_vectored2_flags(fd.borrow(), a, b, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
+                                            match r {
+                                                .Ok(n) => break Option.Some(n),
+                                                .Err(e) if e.code == std.os.EAGAIN => continue,
+                                                .Err(e) => fail e,
+                                            }
+                                        }
+                                    } else {
+                                        Option.None
+                                    };
+                                    match green_done {
+                                        .Some(n) => n,
+                                        .None => net_send_vectored2_posix_blocking(fd, raw, a, b, can_slice)?,
+                                    }
                                 } else {
                                     fail err
                                 }
@@ -949,7 +1113,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
     }
     fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
         let should_enter = len > 0u64 && offset <= std.sys.MAX_FILE_LEN && !(std.os.target() is .Wasm);
-        if should_enter && std.rt.pool_host_wait_slice_ns() != 0u64 {
+        if should_enter && (std.rt.pool_host_wait_slice_ns() != 0u64 || net_green_on_linux()) {
             let (bstate, _) = net_fd_block_state(fd.borrow().raw_fd());
             if bstate is .Blocking {
                 return Option.None
@@ -969,7 +1133,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         std.Option.Some { value: std.sys.NativeSocketFd.from_host(fd) }
     }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 && net_pool_may_handoff() {
+        if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
                     let first: Result<u64, std.os.Errno> = try {
@@ -985,21 +1149,41 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                 let (bstate, _) = net_fd_block_state(raw);
                                 if bstate is .NonBlocking { fail err }
                                 let can_slice: bool = bstate is .Blocking;
-                                let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
-                                defer std.rt.exit_blocking(tok)
                                 let dl: SockDeadline = SockDeadline.Unchecked;
-                                loop {
-                                    if !can_slice || (std.rt.pool_host_wait_slice_ns() == 0u64 && !(dl is .At { .. })) {
-                                        break into.read_from_fd_upto(fd, max_bytes)?
-                                    } else {
-                                        dl = net_poll_slice_with_dl(raw, std.os.POLLIN, false, dl)?;
+                                let green_done: Option<u64> = if can_slice && net_green_on_linux() {
+                                    loop {
+                                        let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_READ, false, dl)?;
+                                        dl = next_dl;
+                                        if gr < 0i32 { break Option.None }
                                         let r: Result<u64, std.os.Errno> = try { Result.Ok(net_recv_upto_flags(fd, mut into, max_bytes, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
                                         match r {
-                                            .Ok(n) => break n,
+                                            .Ok(n) => break Option.Some(n),
                                             .Err(e) if e.code == std.os.EAGAIN => continue,
                                             .Err(e) => fail e,
                                         }
                                     }
+                                } else {
+                                    Option.None
+                                };
+                                match green_done {
+                                    .Some(n) => n,
+                                    .None => {
+                                        let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
+                                        defer std.rt.exit_blocking(tok)
+                                        loop {
+                                            if !can_slice || (std.rt.pool_host_wait_slice_ns() == 0u64 && !(dl is .At { .. })) {
+                                                break into.read_from_fd_upto(fd, max_bytes)?
+                                            } else {
+                                                dl = net_poll_slice_with_dl(raw, std.os.POLLIN, false, dl)?;
+                                                let r: Result<u64, std.os.Errno> = try { Result.Ok(net_recv_upto_flags(fd, mut into, max_bytes, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
+                                                match r {
+                                                    .Ok(n) => break n,
+                                                    .Err(e) if e.code == std.os.EAGAIN => continue,
+                                                    .Err(e) => fail e,
+                                                }
+                                            }
+                                        }
+                                    },
                                 }
                             } else if err.code == std.os.ENOTSOCK {
                                 let raw = fd.borrow().raw_fd();
@@ -1060,7 +1244,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && bytes.len <= std.os.IO_MAX && net_pool_may_handoff() {
+        if (std.os.target() is .Linux | .MacOs) && bytes.len <= std.os.IO_MAX && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
                     let first: Result<u64, std.os.Errno> = try {
@@ -1076,21 +1260,41 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                 let (bstate, _) = net_fd_block_state(raw);
                                 if bstate is .NonBlocking { fail err }
                                 let can_slice: bool = bstate is .Blocking;
-                                let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
-                                defer std.rt.exit_blocking(tok)
                                 let dl: SockDeadline = SockDeadline.Unchecked;
-                                loop {
-                                    if !can_slice || (std.rt.pool_host_wait_slice_ns() == 0u64 && !(dl is .At { .. })) {
-                                        break std.os.send_to(fd, addr, bytes)?
-                                    } else {
-                                        dl = net_poll_slice_with_dl(raw, std.os.POLLOUT, true, dl)?;
+                                let green_done: Option<u64> = if can_slice && net_green_on_linux() {
+                                    loop {
+                                        let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_WRITE, true, dl)?;
+                                        dl = next_dl;
+                                        if gr < 0i32 { break Option.None }
                                         let r: Result<u64, std.os.Errno> = try { Result.Ok(send_to_flags(fd, addr, bytes, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
                                         match r {
-                                            .Ok(n) => break n,
+                                            .Ok(n) => break Option.Some(n),
                                             .Err(e) if e.code == std.os.EAGAIN => continue,
                                             .Err(e) => fail e,
                                         }
                                     }
+                                } else {
+                                    Option.None
+                                };
+                                match green_done {
+                                    .Some(n) => n,
+                                    .None => {
+                                        let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
+                                        defer std.rt.exit_blocking(tok)
+                                        loop {
+                                            if !can_slice || (std.rt.pool_host_wait_slice_ns() == 0u64 && !(dl is .At { .. })) {
+                                                break std.os.send_to(fd, addr, bytes)?
+                                            } else {
+                                                dl = net_poll_slice_with_dl(raw, std.os.POLLOUT, true, dl)?;
+                                                let r: Result<u64, std.os.Errno> = try { Result.Ok(send_to_flags(fd, addr, bytes, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
+                                                match r {
+                                                    .Ok(n) => break n,
+                                                    .Err(e) if e.code == std.os.EAGAIN => continue,
+                                                    .Err(e) => fail e,
+                                                }
+                                            }
+                                        }
+                                    },
                                 }
                             } else {
                                 fail err
@@ -1117,7 +1321,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 && net_pool_may_handoff() {
+        if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
                     let first: Result<std.sys.DatagramInfo, std.os.Errno> = try {
@@ -1133,22 +1337,42 @@ pub layer std.sys.Net.Live: std.sys.Net {
                                 let (bstate, _) = net_fd_block_state(raw);
                                 if bstate is .NonBlocking { fail err }
                                 let can_slice: bool = bstate is .Blocking;
-                                let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
-                                defer std.rt.exit_blocking(tok)
                                 let dl: SockDeadline = SockDeadline.Unchecked;
-                                loop {
-                                    if !can_slice || (std.rt.pool_host_wait_slice_ns() == 0u64 && !(dl is .At { .. })) {
-                                        let info: std.sys.DatagramInfo = std.os.recv_from_into(fd, mut into, max)?;
-                                        break info
-                                    } else {
-                                        dl = net_poll_slice_with_dl(raw, std.os.POLLIN, false, dl)?;
+                                let green_done: Option<std.sys.DatagramInfo> = if can_slice && net_green_on_linux() {
+                                    loop {
+                                        let (gr, next_dl) = net_green_wait_with_dl(raw, std.rt.GREEN_IO_READ, false, dl)?;
+                                        dl = next_dl;
+                                        if gr < 0i32 { break Option.None }
                                         let r: Result<std.sys.DatagramInfo, std.os.Errno> = try { Result.Ok(recv_from_into_flags(fd, mut into, max, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
                                         match r {
-                                            .Ok(info) => break info,
+                                            .Ok(info) => break Option.Some(info),
                                             .Err(e) if e.code == std.os.EAGAIN => continue,
                                             .Err(e) => fail e,
                                         }
                                     }
+                                } else {
+                                    Option.None
+                                };
+                                match green_done {
+                                    .Some(info) => info,
+                                    .None => {
+                                        let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall);
+                                        defer std.rt.exit_blocking(tok)
+                                        loop {
+                                            if !can_slice || (std.rt.pool_host_wait_slice_ns() == 0u64 && !(dl is .At { .. })) {
+                                                let info: std.sys.DatagramInfo = std.os.recv_from_into(fd, mut into, max)?;
+                                                break info
+                                            } else {
+                                                dl = net_poll_slice_with_dl(raw, std.os.POLLIN, false, dl)?;
+                                                let r: Result<std.sys.DatagramInfo, std.os.Errno> = try { Result.Ok(recv_from_into_flags(fd, mut into, max, NET_MSG_DONTWAIT)?) } catch { e => Result.Err(e) };
+                                                match r {
+                                                    .Ok(info) => break info,
+                                                    .Err(e) if e.code == std.os.EAGAIN => continue,
+                                                    .Err(e) => fail e,
+                                                }
+                                            }
+                                        }
+                                    },
                                 }
                             } else {
                                 fail err
@@ -1229,6 +1453,14 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if net_green_on_linux() {
+            try {
+                provide { std.os.Libc } { connect_fd_at(fd, addr, false)? }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            return ()
+        }
         let raw = fd.borrow().raw_fd();
         let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
         let tok = net_token_or_none(blk);
