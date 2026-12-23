@@ -721,3 +721,464 @@ test "green dispose: destroying a scheduler frees the arena block and overflow o
     }
     assert green_map_used() == used_before
 }
+
+/// Linux `prlimit` binding used in child processes to force a real kernel `mmap` refusal (`RLIMIT_AS`).
+@target(os: "linux")
+priv shareable extern service GreenTestLimitSys {
+    fn prlimit(pid: i32, res: i32, new_rlim: u64, old_rlim: u64) -> i32 = "prlimit";
+}
+
+@repr(C) @interior_mut
+priv struct GreenTestPair {
+    w0: u64 = 0u64,
+    w1: u64 = 0u64,
+    w2: u64 = 0u64,
+    w3: u64 = 0u64,
+}
+
+priv fn green_test_pair_addr(p: GreenTestPair) -> u64 = @intrinsic("atomic_addr");
+
+priv fn green_test_child(run: || -> ()) -> (i32, str) {
+    provide { std.os.Libc, std.test.TrapChild } {
+        try {
+            std.test.child_report(run)?
+        } catch {
+            std.os.Errno { .. } => (-1i32, "harness"),
+        }
+    }
+}
+
+priv fn green_test_pair_run(a: || -> (), b: || -> ()) {
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    assert green_sched_spawn(sched, a)
+    assert green_sched_spawn(sched, b)
+    let (ok, _) = green_sched_run_all(sched)
+    assert ok
+    green_sched_destroy(sched)
+}
+
+/// Every `RtTls` word listed in section 2 of the plan that must follow a task across waits.
+priv fn green_swapped_tls_word(i: u64) -> u64 {
+    match i {
+        0u64 => TLS_CANCEL_CELL,
+        1u64 => TLS_CANCEL_HUB,
+        2u64 => TLS_CANCEL_WAIT,
+        3u64 => TLS_PENDING_BOX,
+        4u64 => TLS_PENDING_DROP,
+        5u64 => TLS_NATIVE_JOIN_LIVE,
+        6u64 => TLS_NATIVE_JOIN_CELL,
+        7u64 => TLS_MASK_DEPTH,
+        8u64 => TLS_CONT_STATE,
+        9u64 => TLS_JOB_ID,
+        10u64 => TLS_PROF_FLUSHED_ALLOCS,
+        11u64 => TLS_PROF_FLUSHED_BYTES,
+        _ => TLS_PROF_FLUSHED_COPIES,
+    }
+}
+
+priv fn green_tls_words_probe(tag: u64) -> u64 {
+    let bad: u64 = 0u64
+    for i in 0..13u64 { tls_set(green_swapped_tls_word(i), tag + i) }
+    for _ in 0..3u64 {
+        assert green_yield() == 1u64
+        for i in 0..13u64 {
+            if tls_get(green_swapped_tls_word(i)) != tag + i { bad += 1u64 }
+        }
+    }
+    for i in 0..13u64 { tls_set(green_swapped_tls_word(i), 0u64) }
+    bad
+}
+
+priv fn green_slice_mismatch(xs: [u64], want: u64) -> u64 {
+    let bad: u64 = 0u64
+    for x in xs { if x != want { bad += 1u64 } }
+    bad
+}
+
+priv fn green_cells_probe(tag: u64, n: u64) -> u64 {
+    let bad: u64 = 0u64
+    provide { std.mem.Arena } {
+        let xs: [u64] = std.slice.new<u64>(n, tag)
+        rt_state_set(STATE_ACTIVE_SCOPE, tag)
+        let v: Vec<u64> = make_heap_vec(n, tag)
+        for _ in 0..3u64 {
+            let wm: u64 = rt_state_get(STATE_ARENA_WM)
+            let bytes: u64 = rt_state_get(STATE_HEAP_BYTES)
+            assert green_yield() == 1u64
+            if rt_state_get(STATE_ARENA_WM) != wm { bad += 1u64 }
+            if rt_state_get(STATE_HEAP_BYTES) != bytes { bad += 1u64 }
+            if rt_state_get(STATE_ACTIVE_SCOPE) != tag { bad += 1u64 }
+        }
+        rt_state_set(STATE_ACTIVE_SCOPE, 0u64)
+        bad += green_slice_mismatch(xs, tag)
+        if v[0u64] != tag { bad += 1u64 }
+    }
+    bad
+}
+
+@budget(max_buffer_copies: 4)
+priv fn green_copy_budget_four() -> u64 {
+    let n: u64 = 0u64
+    for i in 0..4u64 {
+        buf_copy_charge(0u64)
+        assert green_yield() == 1u64
+        n += i + 1u64
+    }
+    n
+}
+
+@budget(max_heap_allocs: 3)
+priv fn green_heap_budget_bust() {
+    for i in 0..5u64 {
+        let v: Vec<u64> = make_heap_vec(16u64, i)
+        assert green_yield() == 1u64
+        let _ = std.u64.black_box(v[0u64])
+    }
+}
+
+priv fn green_arena_drops_one(tag: str) -> u64 {
+    let bad: u64 = 0u64
+    provide { std.mem.Arena } {
+        let long: str = "arena-owned-string-over-23-bytes-${tag}"
+        let xs: [str] = std.slice.new<str>(5u64, long.clone())
+        if rt_state_get(STATE_ARENA_DROPS) == 0u64 { bad += 100u64 }
+        assert green_yield() == 1u64
+        for x in xs { if x != long { bad += 1u64 } }
+        assert green_yield() == 1u64
+    }
+    assert green_yield() == 1u64
+    bad
+}
+
+priv fn green_arena_drops_probe(tag: str, rounds: u64) -> u64 {
+    let bad: u64 = 0u64
+    for _ in 0..rounds {
+        bad += green_arena_drops_one(tag)
+    }
+    if rt_state_get(STATE_ARENA_DROPS) != 0u64 { bad += 1000u64 }
+    bad
+}
+
+@inline(never)
+priv fn green_frame_200k(x: u64) -> u64 {
+    let pad: [u64; 25600] = [x; 25600]
+    assert green_yield() == 1u64
+    std.u64.black_box(pad[std.u64.black_box(25599u64)])
+}
+
+/// Probes whether `addr` is writable by the kernel (`clock_gettime` syscall 228 on Linux x86-64):
+/// returns `false` (`EFAULT`) on a guard page without killing the process.
+priv fn green_addr_writable(addr: u64) -> bool {
+    if !std.os.linux() { return false }
+    provide { GreenSys } { GreenSys.syscall2(228i64, 1i64, addr.to_i64()) == 0i64 }
+}
+
+/// Counts stacks in `sched` whose 16 KiB low guard has any writable page or whose body ends are
+/// not writable.
+priv fn green_count_bad_guards(sched: u64) -> u64 {
+    let bad: u64 = 0u64
+    let slab: u64 = rt_load_u64(sched, GSCHED_SLABS_HEAD)
+    while slab != 0u64 {
+        for i in 0..GREEN_SLAB_STACKS {
+            let b: u64 = rt_load_u64(slab, GSLAB_BASE) + i * GREEN_STACK_BYTES
+            if green_addr_writable(b) || green_addr_writable(b + 8192u64) || green_addr_writable(b + GREEN_GUARD_BYTES - 16u64) {
+                bad += 1u64
+            }
+            if !green_addr_writable(b + GREEN_GUARD_BYTES) || !green_addr_writable(b + GREEN_STACK_BYTES - 16u64) {
+                bad += 1u64
+            }
+        }
+        slab = rt_load_u64(slab, GSLAB_NEXT)
+    }
+    bad
+}
+
+/// Reads current process resident pages (field 2 of `/proc/self/statm`).
+priv fn green_rss_pages() -> u64 {
+    if !std.os.linux() { return 0u64 }
+    let fd: i32 = provide { GreenSys } { GreenSys.open_ro("/proc/self/statm", GREEN_O_RDONLY_CLOEXEC, 0u32) }
+    assert fd >= 0i32
+    let buf = GreenReadBuf { bytes: [0u8; 512] }
+    let n: i64 = provide { GreenSys } { GreenSys.read_buf(fd, mut buf, 512u64) }
+    let _ = provide { GreenSys } { GreenSys.close_fd(fd) }
+    assert n > 0i64
+    let i: u64 = 0u64
+    while buf.bytes[i] != ' ' { i += 1u64 }
+    i += 1u64
+    let v: u64 = 0u64
+    while buf.bytes[i] != ' ' {
+        v = v * 10u64 + (buf.bytes[i] - '0').to_u64()
+        i += 1u64
+    }
+    v
+}
+
+priv fn green_parked_rss_growth(resume: bool) -> u64 {
+    let page: u64 = pool_page()
+    let start: u64 = 0u64
+    for round in 0..220u64 {
+        if round == 20u64 { start = green_rss_pages() }
+        let sched: u64 = green_sched_new()
+        let out = GreenTestPair {}
+        let o: u64 = green_test_pair_addr(out)
+        assert green_sched_spawn(sched, || -> () {
+            provide { std.mem.Arena } {
+                let xs: [u64] = std.slice.new<u64>(50000u64, 3u64)
+                std.rt.atomic_store_at<u64>(page + GREEN_FAULT_GETCTX_OFF, 1u64, std.sync.Ordering.SeqCst)
+                assert green_yield() == 1u64
+                rt_store_u64(o, 0u64, 1u64 + green_slice_mismatch(xs, 3u64))
+            }
+        })
+        assert green_sched_spawn(sched, || -> () {})
+        let (ok, _) = green_sched_run_all(sched)
+        assert !ok
+        if resume {
+            let (again, _) = green_sched_run_all(sched)
+            assert again && rt_load_u64(o, 0u64) == 1u64
+        }
+        green_sched_destroy(sched)
+    }
+    let end: u64 = green_rss_pages()
+    if end > start { end - start } else { 0u64 }
+}
+
+priv fn green_guards_reuse_child(no_madv: u64) {
+    let page: u64 = pool_page()
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_NO_GUARD_MADV_OFF, no_madv, std.sync.Ordering.SeqCst)
+    let sched: u64 = green_sched_new()
+    let out = GreenTestPair {}
+    let o: u64 = green_test_pair_addr(out)
+    for round in 0..3u64 {
+        for i in 0..200u64 {
+            assert green_sched_spawn(sched, || -> () {
+                assert green_frame_200k(i) == i
+                assert green_yield() == 1u64
+                rt_store_u64(o, 0u64, rt_load_u64(o, 0u64) + 1u64)
+            })
+        }
+        assert green_sched_slab_count(sched) == 4u64
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok && rt_load_u64(o, 0u64) == (round + 1u64) * 200u64
+        assert green_sched_free_count(sched) == 256u64
+        assert green_count_bad_guards(sched) == 0u64
+    }
+    green_sched_destroy(sched)
+    assert green_map_used() == 0u64
+}
+
+priv fn green_second_slab_refused_child(how: u64) {
+    let page: u64 = pool_page()
+    let sched: u64 = green_sched_new()
+    let out = GreenTestPair {}
+    let o: u64 = green_test_pair_addr(out)
+    for _ in 0..64u64 {
+        assert green_sched_spawn(sched, || -> () {
+            assert green_yield() == 1u64
+            rt_store_u64(o, 0u64, rt_load_u64(o, 0u64) + 1u64)
+        })
+    }
+    let used: u64 = green_map_used()
+    let lim: u64 = rt_alloc(32u64)
+    if how == 0u64 {
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_GUARD_OFF, 1u64, std.sync.Ordering.SeqCst)
+    } else if how == 1u64 {
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, used + 1u64, std.sync.Ordering.SeqCst)
+    } else {
+        // RLIMIT_AS (9) at 1 MiB: kernel refuses the next 16 MiB slab mmap.
+        assert provide { GreenTestLimitSys } { GreenTestLimitSys.prlimit(0i32, 9i32, 0u64, lim + 16u64) } == 0i32
+        rt_store_u64(lim, 0u64, 1048576u64)
+        rt_store_u64(lim, 8u64, rt_load_u64(lim, 24u64))
+        assert provide { GreenTestLimitSys } { GreenTestLimitSys.prlimit(0i32, 9i32, lim, 0u64) } == 0i32
+    }
+    assert !green_sched_spawn(sched, || -> () {})
+    assert green_map_used() == used && green_sched_slab_count(sched) == 1u64 && green_sched_free_count(sched) == 0u64
+    if how == 1u64 {
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, 0u64, std.sync.Ordering.SeqCst)
+    } else if how == 2u64 {
+        assert provide { GreenTestLimitSys } { GreenTestLimitSys.prlimit(0i32, 9i32, lim + 16u64, 0u64) } == 0i32
+    }
+    assert green_sched_spawn(sched, || -> () {
+        assert green_yield() == 1u64
+        rt_store_u64(o, 0u64, rt_load_u64(o, 0u64) + 1u64)
+    })
+    let (ok, _) = green_sched_run_all(sched)
+    assert ok && rt_load_u64(o, 0u64) == 65u64
+    green_sched_destroy(sched)
+    rt_free(lim)
+    assert green_map_used() == 0u64
+}
+
+priv fn green_parallel_slab_churn(x: u64) -> u64 {
+    let done: u64 = 0u64
+    for _ in 0..30u64 {
+        let sched: u64 = green_sched_new()
+        for _ in 0..70u64 {
+            if green_sched_spawn(sched, || -> () { assert green_yield() == 1u64 }) { done += 1u64 }
+        }
+        let (ok, _) = green_sched_run_all(sched)
+        if !ok { done += 1000000u64 }
+        green_sched_destroy(sched)
+    }
+    done + x
+}
+
+priv fn green_scale_20k_child(no_madv: u64) {
+    let page: u64 = pool_page()
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_NO_GUARD_MADV_OFF, no_madv, std.sync.Ordering.SeqCst)
+    let out = GreenTestPair {}
+    let o: u64 = green_test_pair_addr(out)
+    let sched: u64 = green_sched_new()
+    for i in 0..20000u64 {
+        assert green_sched_spawn(sched, || -> () {
+            let v: Vec<u64> = Vec.with_capacity<u64>(4u64)
+            v.push(i)
+            let id: u64 = current_job_id()
+            for _ in 0..3u64 {
+                assert green_yield() == 1u64
+                v.push(i)
+            }
+            if v.len() != 4u64 || v[0u64] != i || v[3u64] != i || current_job_id() != id {
+                rt_store_u64(o, 0u64, rt_load_u64(o, 0u64) + 1u64)
+            }
+            rt_store_u64(o, 8u64, rt_load_u64(o, 8u64) + 1u64)
+        })
+    }
+    let (ok, _) = green_sched_run_all(sched)
+    green_sched_destroy(sched)
+    assert ok && rt_load_u64(o, 0u64) == 0u64 && rt_load_u64(o, 8u64) == 20000u64
+    assert green_map_used() == 0u64
+}
+
+test "green state swap: all 13 RtTls words, rt_state cells, copy budget, and arena drops follow each task" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let out = GreenTestPair {}
+    let o: u64 = green_test_pair_addr(out)
+
+    // All 13 RtTls words.
+    green_test_pair_run(
+        || -> () { rt_store_u64(o, 0u64, green_tls_words_probe(0x1000u64)) },
+        || -> () { rt_store_u64(o, 8u64, green_tls_words_probe(0x2000u64)) },
+    )
+    assert rt_load_u64(o, 0u64) == 0u64 && rt_load_u64(o, 8u64) == 0u64
+
+    // STATE_ARENA_WM, STATE_ACTIVE_SCOPE, STATE_HEAP_BYTES.
+    green_test_pair_run(
+        || -> () { rt_store_u64(o, 0u64, green_cells_probe(0x700u64, 16u64)) },
+        || -> () { rt_store_u64(o, 8u64, green_cells_probe(0x900u64, 300u64)) },
+    )
+    assert rt_load_u64(o, 0u64) == 0u64 && rt_load_u64(o, 8u64) == 0u64
+
+    // STATE_BUFFER_COPIES + STATE_COPY_DEADLINE (@budget(max_buffer_copies)).
+    let copy_lim: u64 = rt_state_get(STATE_COPY_DEADLINE)
+    let copy_before: u64 = rt_state_get(STATE_BUFFER_COPIES)
+    green_test_pair_run(
+        || -> () { rt_store_u64(o, 0u64, green_copy_budget_four()) },
+        || -> () {
+            for _ in 0..6u64 {
+                for _ in 0..10u64 { buf_copy_charge(0u64) }
+                assert green_yield() == 1u64
+            }
+        },
+    )
+    assert rt_load_u64(o, 0u64) == 10u64
+    assert rt_state_get(STATE_COPY_DEADLINE) == copy_lim && rt_state_get(STATE_BUFFER_COPIES) == copy_before
+
+    // STATE_ARENA_DROPS: arena values owning heap memory drop cleanly on their own task.
+    green_test_pair_run(
+        || -> () { rt_store_u64(o, 0u64, green_arena_drops_probe("a", 2u64)) },
+        || -> () { rt_store_u64(o, 8u64, green_arena_drops_probe("bb", 5u64)) },
+    )
+    assert rt_load_u64(o, 0u64) == 0u64 && rt_load_u64(o, 8u64) == 0u64
+
+    // A task that breaks its own heap budget after yields still traps.
+    let (bust_st, bust_msg) = green_test_child(|| -> () {
+        green_test_pair_run(|| -> () { green_heap_budget_bust() }, || -> () { assert green_yield() == 1u64 })
+    })
+    assert (bust_st & 127i32) == 0i32 && ((bust_st >> 8i32) & 255i32) == 101i32
+    assert bust_msg.contains("blood trap: heap_budget_exceeded")
+}
+
+test "green nesting and spawning: nested scheduler and task-spawned children preserve outer state" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let out = GreenTestPair {}
+    let o: u64 = green_test_pair_addr(out)
+    green_test_pair_run(
+        || -> () {
+            provide { std.mem.Arena } {
+                let a: [u64] = std.slice.new<u64>(100u64, 42u64)
+                let id: u64 = current_job_id()
+                assert green_yield() == 1u64
+                green_test_pair_run(
+                    || -> () { rt_store_u64(o, 0u64, green_cells_probe(0x300u64, 32u64)) },
+                    || -> () { rt_store_u64(o, 8u64, green_tls_words_probe(0x400u64)) },
+                )
+                assert green_yield() == 1u64
+                assert current_job_id() == id
+                rt_store_u64(o, 16u64, green_slice_mismatch(a, 42u64))
+            }
+        },
+        || -> () { rt_store_u64(o, 24u64, green_tls_words_probe(0x500u64)) },
+    )
+    assert rt_load_u64(o, 0u64) + rt_load_u64(o, 8u64) + rt_load_u64(o, 16u64) + rt_load_u64(o, 24u64) == 0u64
+
+    // A running task can spawn children onto its own scheduler.
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    let sum = SpikeProbe {}
+    let sum_a: u64 = spike_probe_addr(sum)
+    assert green_sched_spawn(sched, || -> () {
+        for i in 0..10u64 {
+            assert green_sched_spawn(sched, || -> () {
+                assert green_yield() == 1u64
+                rt_store_u64(sum_a, 0u64, rt_load_u64(sum_a, 0u64) + i + 1u64)
+            })
+            assert green_yield() == 1u64
+        }
+    })
+    let (ok, _) = green_sched_run_all(sched)
+    green_sched_destroy(sched)
+    assert ok && rt_load_u64(sum_a, 0u64) == 55u64
+}
+
+test "green slabs: guards hold after use, release, and reuse in both guard modes" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let (a, _) = green_test_child(|| -> () { green_guards_reuse_child(0u64) })
+    let (b, _) = green_test_child(|| -> () { green_guards_reuse_child(1u64) })
+    assert a == 0i32 && b == 0i32
+}
+
+test "green slabs: refused second slab (guard, budget, RLIMIT_AS) leaves live tasks and budget intact" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    for how in 0..3u64 {
+        let (st, _) = green_test_child(|| -> () { green_second_slab_refused_child(how) })
+        assert st == 0i32
+    }
+}
+
+test "green slabs: parallel carriers mapping and destroying slabs refund the whole VMA budget" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let (st, _) = green_test_child(|| -> () {
+        provide { std.tasks.PoolTasks } {
+            let xs: [u64; 8] = [0u64; 8]
+            let done: Vec<u64> = std.tasks.par_map(xs, { x: u64 => green_parallel_slab_churn(x) })
+            for d in done { assert d == 2100u64 }
+        }
+        assert green_map_used() == 0u64
+    })
+    assert st == 0i32
+}
+
+test "green scale: 20,000 live tasks with owned values keep separate state in both guard modes" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let (a, _) = green_test_child(|| -> () { green_scale_20k_child(0u64) })
+    let (b, _) = green_test_child(|| -> () { green_scale_20k_child(1u64) })
+    assert a == 0i32 && b == 0i32
+}
+
+test "green dispose: parked task arena leak bounded over 200 rounds and parked tasks can still finish" {
+    if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) { return }
+    let (st_resume, _) = green_test_child(|| -> () { assert green_parked_rss_growth(true) < 5000u64 })
+    let (st_destroy, _) = green_test_child(|| -> () { assert green_parked_rss_growth(false) < 5000u64 })
+    assert st_resume == 0i32 && st_destroy == 0i32
+}

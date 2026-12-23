@@ -939,10 +939,13 @@ pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
     (ok, steps)
 }
 
-/// Destroys `sched`, disposing any unrun or parked tasks (freeing their arena blocks/overflow
-/// chains and stack slots without running Blood destructors on abandoned stacks — callers should
-/// normally run all tasks to completion before destroying a scheduler), unmapping all owned stack
-/// slabs, and refunding their VMA mapping budget.
+/// Destroys `sched`, unmapping all owned stack slabs and refunding their VMA mapping budget.
+///
+/// Callers must run a scheduler to completion before destroying it (a `GreenTasks` scope in 3c-1
+/// never destroys a scheduler while tasks remain parked). Disposing parked tasks here frees their
+/// stack slots, env packets, saved arena blocks, and arena overflow chains, but does not unwind
+/// their stacks — any heap values still owned by abandoned parked tasks leak because their
+/// destructors do not run.
 @overflow(trap)
 pub fn green_sched_destroy(sched: u64) {
     if sched == 0u64 { return () }
