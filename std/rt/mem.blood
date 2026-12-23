@@ -871,6 +871,15 @@ pub const POOL_HOOK_GREEN: u64 = 3u64;
 /// followed by the published hook job code pointer at `+16`.
 pub const GREEN_LINE_OFF: u64 = 48128u64;
 pub const GREEN_HOOK_CODE_OFF: u64 = GREEN_LINE_OFF + 16u64;
+pub const GREEN_TABLE_OFF: u64 = GREEN_LINE_OFF + 24u64;
+
+/// Shared `GreenTable` layout constants (defined here so `green_completion_word` in `mem.blood`
+/// and `green_wait` in `sync.blood` never pull `std/rt/green.blood` into programs without green).
+pub const GREEN_BUCKETS: u64 = 256u64;
+pub const GREEN_BUCKET_STRIDE: u64 = 64u64;
+pub const GREEN_COMP_SLOTS: u64 = 64u64;
+pub const GREEN_COMP_STRIDE: u64 = 64u64;
+pub const GTBL_COMP_OFF: u64 = GREEN_BUCKETS * GREEN_BUCKET_STRIDE;
 
 /// Green hook operations dispatched through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, arg)`.
 pub const GREEN_OP_YIELD: u64 = 1u64;
@@ -893,6 +902,92 @@ pub fn green_wake_u32(addr: u64, all: bool) {
     if code == 0u64 { return () }
     let op: u64 = if all { GREEN_OP_WAKE_ALL } else { GREEN_OP_WAKE_ONE };
     let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, op, addr);
+}
+
+/// Dispatches a green-thread park on `*addr == expect` (with optional `timeout_ns`) when running
+/// on an active green carrier (`TLS_FLAG_GREEN` set and green hook published on the pool page).
+/// Returns `true` if handled on the green carrier (including an immediate `Some(0)` timeout), or
+/// `false` if the caller should fall through to its ordinary system wait. Lives in `std/rt/mem.blood`
+/// so `park_point`, user `Mutex`, and `Clock.Live.sleep` share one VM/Wasm-safe dispatch without
+/// referencing `std/rt/green.blood`.
+@overflow(trap)
+pub fn green_park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> bool {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return false }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return false }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return false }
+    let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if code == 0u64 { return false }
+    if timeout_ns is .Some(0u64) { return true }
+    let has_to: u64 = if timeout_ns is .Some { 1u64 } else { 0u64 };
+    let to_ns: u64 = match timeout_ns { .Some(ns) => ns, .None => 0u64 };
+    let req = GreenParkReq { addr, expect: expect.to_u64(), has_timeout: has_to, timeout_ns: to_ns };
+    let req_a: u64 = green_park_req_addr(req);
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_PARK_POINT, req_a);
+    let _ = std.u64.black_box(req_a);
+    true
+}
+
+/// Returns the address of the completion sequence `u32` word in `page`'s published `GreenTable`
+/// keyed by a scope's `live` address, or `0` if green has not published a table.
+@overflow(wrap)
+pub fn green_completion_word(page: u64, live: u64) -> u64 {
+    if page == 0u64 { return 0u64 }
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { return 0u64 }
+    let idx: u64 = ((live >> 6u64) ^ (live >> 14u64)) & (GREEN_COMP_SLOTS - 1u64);
+    table + GTBL_COMP_OFF + idx * GREEN_COMP_STRIDE
+}
+
+/// True when the current native thread is executing on an active green carrier (`TLS_FLAG_GREEN`
+/// set). Always `false` under the BIR VM and on WebAssembly without reading TLS.
+@inline
+pub fn green_on_carrier() -> bool {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return false }
+    (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64
+}
+
+/// Returns the active green carrier scheduler pointer on this thread when `TLS_FLAG_GREEN` is
+/// set, or `0` off a carrier, under the BIR VM, or on WebAssembly.
+@inline
+pub fn green_active_sched() -> u64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
+    tls_get(TLS_GREEN_SCHED)
+}
+
+/// Returns the running green child task's lock/scope identity (`TLS_GREEN_TASK | 1`, odd so it
+/// never collides with 16-aligned OS thread IDs), or `0` for the carrier root (`TLS_GREEN_TASK ==
+/// 0`), off a carrier, under the BIR VM, or on WebAssembly.
+@inline
+pub fn green_self_task_id() -> u64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
+    let task: u64 = tls_get(TLS_GREEN_TASK);
+    if task != 0u64 { task | 1u64 } else { 0u64 }
+}
+
+/// Untouched task-local word used by [[green_sleep_ns]] to arm a carrier timer without a wake.
+@repr(C) @interior_mut
+priv struct GreenSleepWord {
+    word: u32 = 0u32,
+}
+
+priv fn green_sleep_word_addr(w: GreenSleepWord) -> u64 = @intrinsic("atomic_addr");
+
+/// Sleeps for `ns` nanoseconds on the active green carrier's timer heap (deaf to cancellation,
+/// matching `std.sys.Clock.Live.sleep`) by parking on a task-local untouched word via
+/// [[green_park_point]]. Returns `true` if handled on a carrier, or `false` off a carrier, under
+/// the BIR VM, or on WebAssembly.
+@overflow(trap)
+pub fn green_sleep_ns(ns: u64) -> bool {
+    if !green_on_carrier() { return false }
+    if ns == 0u64 { return true }
+    let w = GreenSleepWord {}
+    let wa: u64 = green_sleep_word_addr(w)
+    let ok: bool = green_park_point(wa, 0u32, std.Option.Some(ns))
+    let _ = std.u64.black_box(wa)
+    ok
 }
 
 /// Emits a single processor spin-wait hint for short busy-wait and CAS backoff loops:

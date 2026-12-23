@@ -139,9 +139,14 @@ pub fn Mutex.is_poisoned<T: ?Discard + std.Portable>(m: Mutex<T>) -> bool {
 /// Non-zero unique per-OS-thread ID from `current_tid` (the VM answers the running fiber's id).
 @inline priv fn mutex_os_tid() -> u64 = @intrinsic("current_tid");
 
-/// Owner ID for suspendable locks; returns [[mutex_os_tid]] today and will return the tagged
-/// continuation `TLS_TASK_ID` once cooperative parking is wired.
-@inline priv fn mutex_self_tid() -> u64 { mutex_os_tid() }
+/// Owner ID for suspendable locks: returns the running green child task's tagged identity
+/// (`task | 1`, odd, never colliding with 16-aligned OS thread IDs) when on a green task, or
+/// [[mutex_os_tid]] for the carrier root, off-carrier threads, and VM fibers.
+@inline
+priv fn mutex_self_tid() -> u64 {
+    let gid = std.rt.green_self_task_id()
+    if gid != 0u64 { gid } else { mutex_os_tid() }
+}
 
 @inline
 priv fn mutex_same_thread(owner: u64, self_tid: u64) -> bool {
@@ -282,6 +287,10 @@ priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bo
             if !swapped { cur = prev; continue }
         }
         parked = true;
+        if suspendable && std.rt.green_park_point(state_a, MUTEX_LOCKED_CONTENDED, std.Option.None) {
+            cur = std.rt.atomic_load_at<u32>(state_a, Ordering.Relaxed);
+            continue
+        }
         if hint {
             let tok = std.rt.enter_blocking(.ContendedMutex);
             // Sliced whenever no rescue thread is confirmed running (not only while a recovery

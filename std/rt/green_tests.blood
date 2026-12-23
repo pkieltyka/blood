@@ -2818,3 +2818,148 @@ test "green pool yield: pool_yield_now from a green task lets a queued pool job 
         assert st == 0i32
     }
 }
+
+priv fn green_root_is_zero(sched: u64) -> bool {
+    (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64
+        && tls_get(TLS_GREEN_SCHED) == sched
+        && tls_get(TLS_GREEN_TASK) == 0u64
+        && green_current_waiter(sched) == sched + GSCHED_ROOT_TASK
+}
+
+priv fn green_root_await_u32(word: u64, want: u32) {
+    loop {
+        let cur: u32 = std.rt.atomic_load_at<u32>(word, std.sync.Ordering.Acquire)
+        if cur >= want { break () }
+        park_point(word, cur, std.Option.None)
+    }
+}
+
+priv fn green_root_bump_u32(word: u64, all: bool) {
+    let _ = std.rt.atomic_fetch_add_at<u32>(word, 1u32, std.sync.Ordering.Release)
+    if all { std.rt.wake_all_u32(word) } else { std.rt.wake_one_u32(word) }
+}
+
+test "green root: TLS_GREEN_TASK stays 0 before, between, and after root waits while green_current_waiter resolves root" {
+    if !green_tests_ready("root_tls_zero") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let w: u64 = rt_alloc(64u64)
+        for i in 0..8u64 { rt_store_u64(w, i * 8u64, 0u64) }
+        assert green_current_waiter(0u64) == 0u64
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        assert green_current_waiter(sched) == 0u64
+        let (a, c, d) = green_carrier_enter(sched)
+        assert green_root_is_zero(sched)
+        for r in 1..200u64 {
+            assert green_sched_spawn(sched, || -> () {
+                let me: u64 = tls_get(TLS_GREEN_TASK)
+                assert me != 0u64 && me != sched + GSCHED_ROOT_TASK && green_current_waiter(sched) == me
+                let _ = green_yield()
+                assert tls_get(TLS_GREEN_TASK) == me
+                green_root_bump_u32(w, r % 2u64 == 0u64)
+            })
+            green_root_await_u32(w, r.to_u32())
+            assert green_root_is_zero(sched)
+            park_point(w + 8u64, 0u32, std.Option.Some(1_000u64))
+            assert green_root_is_zero(sched)
+            let _ = green_yield()
+            assert green_root_is_zero(sched)
+        }
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok && green_root_is_zero(sched)
+        green_carrier_exit(sched, a, c, d)
+        assert (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 && green_current_waiter(sched) == 0u64
+        green_sched_destroy(sched)
+        rt_free(w)
+    })
+    assert st == 0i32
+}
+
+test "green root: a second carrier inside a task restores the task's identity on exit" {
+    if !green_tests_ready("root_nested_carrier") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let w: u64 = rt_alloc(64u64)
+        for i in 0..8u64 { rt_store_u64(w, i * 8u64, 0u64) }
+        let outer: u64 = green_sched_new()
+        assert outer != 0u64
+        assert green_sched_spawn(outer, || -> () {
+            let me: u64 = tls_get(TLS_GREEN_TASK)
+            let inner: u64 = green_sched_new()
+            assert inner != 0u64
+            let (a, c, d) = green_carrier_enter(inner)
+            assert green_root_is_zero(inner)
+            assert green_sched_spawn(inner, || -> () { green_root_bump_u32(w, true) })
+            green_root_await_u32(w, 1u32)
+            assert green_root_is_zero(inner)
+            let (ok, _) = green_sched_run_all(inner)
+            assert ok
+            green_carrier_exit(inner, a, c, d)
+            green_sched_destroy(inner)
+            assert tls_get(TLS_GREEN_TASK) == me && tls_get(TLS_GREEN_SCHED) == outer
+            green_root_await_u32(w + 8u64, 1u32)
+            assert tls_get(TLS_GREEN_TASK) == me
+            green_root_bump_u32(w + 16u64, true)
+        })
+        assert green_sched_spawn(outer, || -> () { green_root_bump_u32(w + 8u64, true) })
+        let (ok, _) = green_sched_run_all(outer)
+        assert ok && std.rt.atomic_load_at<u32>(w + 16u64, std.sync.Ordering.Acquire) == 1u32
+        green_sched_destroy(outer)
+        rt_free(w)
+    })
+    assert st == 0i32
+}
+
+test "green root: root and a child task on one wait word each consume one wake" {
+    if !green_tests_ready("root_shared_word") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let w: u64 = rt_alloc(64u64)
+        for i in 0..8u64 { rt_store_u64(w, i * 8u64, 0u64) }
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        let (a, c, d) = green_carrier_enter(sched)
+        for r in 1..100u64 {
+            assert green_sched_spawn(sched, || -> () {
+                green_root_await_u32(w, r.to_u32())
+                green_root_bump_u32(w + 8u64, true)
+            })
+            assert green_sched_spawn(sched, || -> () {
+                let _ = green_yield()
+                let _ = std.rt.atomic_fetch_add_at<u32>(w, 1u32, std.sync.Ordering.Release)
+                std.rt.wake_one_u32(w)
+                std.rt.wake_one_u32(w)
+            })
+            green_root_await_u32(w, r.to_u32())
+            green_root_await_u32(w + 8u64, r.to_u32())
+            assert green_root_is_zero(sched)
+        }
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok
+        green_carrier_exit(sched, a, c, d)
+        green_sched_destroy(sched)
+        rt_free(w)
+    })
+    assert st == 0i32
+}
+
+test "green dispatch: green_park_point handles waits only while on an active carrier" {
+    if !green_tests_ready("green_park_point_dispatch") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let w: u64 = rt_alloc(16u64)
+        rt_store_u64(w, 0u64, 0u64)
+        assert !green_park_point(w, 0u32, std.Option.Some(0u64))
+            && !green_park_point(w, 0u32, std.Option.Some(1_000u64))
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        assert !green_park_point(w, 0u32, std.Option.Some(1_000u64))
+        let (a, c, d) = green_carrier_enter(sched)
+        assert green_park_point(w, 0u32, std.Option.Some(0u64))
+        assert green_park_point(w, 1u32, std.Option.None)
+        let t0: u64 = std.rt.monotonic_ns()
+        assert green_park_point(w, 0u32, std.Option.Some(3_000_000u64))
+        assert std.rt.monotonic_ns() - t0 >= 3_000_000u64
+        green_carrier_exit(sched, a, c, d)
+        green_sched_destroy(sched)
+        rt_free(w)
+    })
+    assert st == 0i32
+}
