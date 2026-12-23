@@ -1,0 +1,2213 @@
+/// The existing `std/sync` concurrency tests that apply on a single thread, run under
+/// [[std.tasks.GreenTasks]]. Cases come from `semaphore_tests`, `barrier_tests`, `latch_tests`,
+/// `wait_flag_tests`, `wait_any_tests`, `mutex_tests`, `shared_tests`, `atomic_tests`, and
+/// `channel_tests`; where those files provide reusable helpers without `par_map` or busy-spins,
+/// this file calls them directly.
+///
+/// Every test asserts `std.rt.green_on_carrier()` inside its forked tasks so a silent fallback to
+/// `PoolTasks` fails immediately. Contention tests use `fork` with fixed worker counts (never
+/// `par_map`, which runs sequentially at `width() == 1`, and never `*_pool_n`) and yield inside
+/// critical sections or gates so sibling green tasks genuinely interleave on the carrier.
+///
+/// Left out, with the reason:
+/// - Single-threaded, compile/layout, trap-only, and pure BIR VM fiber tests in all nine files:
+///   they never enter `PoolTasks` or `GreenTasks`.
+/// - `channel_tests` "Vyukov ring waits for in-flight reservations..." and "Vyukov ring
+///   recv_timeout enforces zero and finite deadlines...": the test artificially leaves a ring slot
+///   reserved and spins the receiver until a sibling publishes it; on one carrier that sibling
+///   cannot run while the receiver spins.
+/// - `mutex_tests` "Mutex held by another native thread...": compares raw OS thread IDs across
+///   sibling workers, which share one carrier OS thread under `GreenTasks`. Replaced below with a
+///   two-green-task ownership check using `is_locked`, `is_held_by_current_task`, and `try_with`.
+/// - `mutex_tests` "the Mutex poison transition wakes a contender..." and `mutex_lock_no_hint_at`
+///   parked-poison subcase: wait on raw `park_u32_timeout` / non-suspendable runtime locks, which
+///   hold the carrier OS thread by design.
+/// - `atomic_tests` "park_u32, wake_one_u32, and wake_all_u32 stress across threads": calls raw
+///   `park_u32`, which holds the carrier OS thread by design.
+/// - `wait_any_tests` "wait_any on a pipe wakes..." and "a polling wait_any ends Cancelled...":
+///   wait on an OS descriptor through `std.sys.Poll`, which holds the carrier thread until step 4c
+///   wires `Poll` onto `green_io_wait`.
+/// - `@export`-frame tests (`wait_flag_tests` sliced export cancel round, `barrier_tests` "normal
+///   rounds inside export depth", `semaphore_tests` / `barrier_tests` / `latch_tests` /
+///   `channel_tests` `@__blood_mutex_unwind` export poison-repair children): green scheduling is
+///   disabled while `TLS_EXPORT_DEPTH != 0`, so those tests would fall back to `PoolTasks`.
+/// - `shared_tests` "P0-4 Part 1": invokes the compiler in a temporary directory and uses no
+///   task scheduler.
+/// - The four skipped `repro: ...` tests in `semaphore_tests` and `latch_tests`: scope cancellation
+///   does not wake `Semaphore.acquire` or `Latch.wait`.
+namespace std.sync;
+
+priv fn sog_supported() -> bool {
+    !std.rt.fibers_active() && std.perf.steps() == 0u64 && std.rt.green_platform_ok()
+}
+
+priv fn sog_assert_green() {
+    assert std.rt.green_on_carrier()
+}
+
+priv fn sog_wait_u32_ge(addr: u64, want: u32) {
+    while std.rt.atomic_load_at<u32>(addr, Ordering.Acquire) < want {
+        let _ = std.rt.green_yield();
+    }
+}
+
+priv fn sog_wait_u64_ge(addr: u64, want: u64) {
+    while std.rt.atomic_load_at<u64>(addr, Ordering.Acquire) < want {
+        let _ = std.rt.green_yield();
+    }
+}
+
+priv fn sog_wait_sender_armed(ch: Channel<u64>) {
+    while chan_full_wake_pending(ch) != 0u32 {
+        let _ = std.rt.green_yield();
+    }
+    chan_settle(chan_addrs<u64>(ch.ptr), 10_000_000u64);
+}
+
+priv fn sog_hold_chan_lock_until(a: ChanAddrs, la: u64, ra: u64) {
+    sog_assert_green();
+    chan_with_lock<u64, ()>(a, |move q: ChanQueue<u64>| -> (ChanQueue<u64>, ()) {
+        std.rt.atomic_store_at<u32>(la, 1u32, Ordering.Release);
+        std.rt.wake_all_u32(la);
+        while std.rt.atomic_load_at<u32>(ra, Ordering.Acquire) == 0u32 {
+            std.rt.park_point(ra, 0u32, .Some(500_000u64));
+        }
+        (q, ())
+    });
+}
+
+// ============================================================================
+// 1. Semaphore
+// ============================================================================
+
+test "on green: Semaphore acquire_timeout expires, survives spurious wakes, and wakes on release" {
+    if !sog_supported() { return }
+    let s = Semaphore.new(0u64);
+    let seq_addr: u64 = atomic_addr_of(s.seq);
+    let stop = Atomic.new<u32>(0u32);
+    let storm_got: bool = true;
+    let storm_elapsed: u64 = 0u64;
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        scope {
+            sog_assert_green();
+            let t0: u64 = std.rt.monotonic_ns();
+            assert !s.acquire_timeout(1u64, std.time.millis(25));
+            let dt: u64 = std.rt.monotonic_ns() - t0;
+            assert dt >= 20_000_000u64 && dt < 1_000_000_000u64;
+
+            let spam = fork {
+                sog_assert_green();
+                while stop.load(Ordering.Acquire) == 0u32 {
+                    std.rt.wake_all_u32(seq_addr);
+                    let _ = std.rt.green_yield();
+                }
+            };
+            let ts: u64 = std.rt.monotonic_ns();
+            storm_got = s.acquire_timeout(std.u64.MAX, std.time.millis(30));
+            storm_elapsed = std.rt.monotonic_ns() - ts;
+            stop.store(1u32, Ordering.Release);
+            let _ = std.tasks.Task.join(move spam);
+        }
+    }
+    assert !storm_got && storm_elapsed >= 20_000_000u64;
+
+    let payload = Atomic.new<u64>(0u64);
+    let woke_ok: bool = false;
+    let sh = Shared.new<Semaphore>(Semaphore.new(0u64));
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        scope {
+            let t = fork {
+                sog_assert_green();
+                sem_t_sleep_ms(10u64);
+                payload.store(0x1234_5678u64, Ordering.Relaxed);
+                sem_t_shared_release_only(sh, 1u64);
+            };
+            woke_ok = sh.with(|sem: Semaphore| -> bool {
+                sem.acquire_timeout(1u64, std.time.Duration { ns: std.i64.MAX })
+            });
+            let _ = std.tasks.Task.join(move t);
+        }
+    }
+    Shared.release<Semaphore>(move sh);
+    assert woke_ok && payload.load(Ordering.Relaxed) == 0x1234_5678u64;
+}
+
+test "on green: Semaphore weighted waiter does not strand unit waiter and batch release wakes all 6" {
+    if !sog_supported() { return }
+    let s = Semaphore.new(0u64);
+    let ready = Atomic.new<u32>(0u32);
+    let unit_done = WaitFlag.new();
+    let big_done = Atomic.new<u32>(0u32);
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        scope {
+            let big = fork {
+                sog_assert_green();
+                let _ = ready.fetch_add(1u32, Ordering.AcqRel);
+                s.acquire(5u64);
+                big_done.store(1u32, Ordering.Release);
+            };
+            let small = fork {
+                sog_assert_green();
+                let _ = ready.fetch_add(1u32, Ordering.AcqRel);
+                s.acquire(1u64);
+                unit_done.notify_all();
+            };
+            sem_t_wait_until_ge(ready, 2u32);
+            s.release(1u64);
+            assert unit_done.wait_timeout(2_000_000_000u64);
+            assert big_done.load(Ordering.Acquire) == 0u32;
+            s.release(5u64);
+            let _ = std.tasks.Task.join(move small);
+            let _ = std.tasks.Task.join(move big);
+        }
+        for _ in 0u64..24u64 {
+            let rs = Semaphore.new(0u64);
+            let small_ready = Atomic.new<u32>(0u32);
+            let small_done = WaitFlag.new();
+            scope {
+                let small = fork {
+                    sog_assert_green();
+                    small_ready.store(1u32, Ordering.Release);
+                    rs.acquire(1u64);
+                    small_done.notify_all();
+                };
+                sem_t_wait_until_ge(small_ready, 1u32);
+                let big = fork { sog_assert_green(); rs.acquire(5u64); };
+                rs.release(1u64);
+                assert small_done.wait_timeout(2_000_000_000u64);
+                rs.release(5u64);
+                let _ = std.tasks.Task.join(move small);
+                let _ = std.tasks.Task.join(move big);
+            }
+            assert rs.available_permits() == 0u64;
+        }
+        let batch = Semaphore.new(0u64);
+        let woke = Atomic.new<u32>(0u32);
+        scope {
+            let a = fork { sog_assert_green(); batch.acquire(1u64); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let b = fork { sog_assert_green(); batch.acquire(1u64); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let c = fork { sog_assert_green(); batch.acquire(1u64); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let d = fork { sog_assert_green(); batch.acquire(1u64); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let e = fork { sog_assert_green(); batch.acquire(1u64); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let f = fork { sog_assert_green(); batch.acquire(1u64); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            sem_t_sleep_ms(10u64);
+            batch.release(6u64);
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move b);
+            let _ = std.tasks.Task.join(move c);
+            let _ = std.tasks.Task.join(move d);
+            let _ = std.tasks.Task.join(move e);
+            let _ = std.tasks.Task.join(move f);
+        }
+        assert woke.load(Ordering.Acquire) == 6u32 && batch.available_permits() == 0u64;
+    }
+    assert big_done.load(Ordering.Acquire) == 1u32 && s.available_permits() == 0u64;
+}
+
+priv fn sog_sem_stress_worker(s: Semaphore, in_flight: Atomic<u64>, violation: Atomic<u32>, cap: u64, weight: u64, iters: u64) {
+    sog_assert_green();
+    for i in 0u64..iters {
+        if (i & 3u64) == 0u64 {
+            while !s.acquire_timeout(weight, std.time.millis(5)) {}
+        } else {
+            s.acquire(weight);
+        }
+        let now: u64 = in_flight.fetch_add(weight, Ordering.AcqRel) + weight;
+        if now > cap { violation.store(1u32, Ordering.Release); }
+        let _ = std.rt.green_yield();
+        let _ = in_flight.fetch_sub(weight, Ordering.AcqRel);
+        s.release(weight);
+    }
+}
+
+test "on green: Semaphore concurrency-cap stress, Shared<Semaphore>, nonblocking, and seq wrap" {
+    if !sog_supported() { return }
+    let cap: u64 = 3u64;
+    let s = Semaphore.new(cap);
+    let in_flight = Atomic.new<u64>(0u64);
+    let violation = Atomic.new<u32>(0u32);
+    let iters: u64 = 200u64;
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        scope {
+            let t0 = fork { sog_sem_stress_worker(s, in_flight, violation, cap, 1u64, iters); };
+            let t1 = fork { sog_sem_stress_worker(s, in_flight, violation, cap, 1u64, iters); };
+            let t2 = fork { sog_sem_stress_worker(s, in_flight, violation, cap, 2u64, iters); };
+            let t3 = fork { sog_sem_stress_worker(s, in_flight, violation, cap, 2u64, iters); };
+            let t4 = fork { sog_sem_stress_worker(s, in_flight, violation, cap, 3u64, iters); };
+            let _ = std.tasks.Task.join(move t0);
+            let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2);
+            let _ = std.tasks.Task.join(move t3);
+            let _ = std.tasks.Task.join(move t4);
+        }
+        assert violation.load(Ordering.Acquire) == 0u32 && in_flight.load(Ordering.Acquire) == 0u64;
+        assert s.available_permits() == cap;
+
+        let sh = Shared.new<Semaphore>(Semaphore.new(1u64));
+        let done = Atomic.new<u64>(0u64);
+        scope {
+            let a = fork { sog_assert_green(); sem_t_shared_acquire_release(sh, 1u64, done); };
+            let b = fork { sog_assert_green(); sem_t_shared_acquire_release(sh, 1u64, done); };
+            let c = fork { sog_assert_green(); sem_t_shared_acquire_release(sh, 1u64, done); };
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move b);
+            let _ = std.tasks.Task.join(move c);
+        }
+        assert done.load(Ordering.Acquire) == 3u64;
+        Shared.release<Semaphore>(move sh);
+
+        let conc = Semaphore.new(2u64);
+        let entered = WaitFlag.new();
+        let hold_done = WaitFlag.new();
+        scope {
+            let holder = fork { sog_assert_green(); sem_t_hold_permit(conc, entered, hold_done); };
+            assert entered.wait_timeout(2_000_000_000u64);
+            assert !conc.try_acquire(2u64);
+            assert conc.acquire_timeout(1u64, std.time.nanos(0u64));
+            assert !conc.try_acquire(1u64);
+            conc.release(1u64);
+            let r = conc.try_with_permit(1u64, || -> u64 { 7u64 });
+            assert r is .Some { value: 7u64 };
+            hold_done.notify_all();
+            let _ = std.tasks.Task.join(move holder);
+        }
+        assert conc.available_permits() == 2u64;
+
+        let sw = Semaphore.new(0u64);
+        sw.seq.store(0xFFFF_FFFFu32, Ordering.Release);
+        scope {
+            let w = fork { sog_assert_green(); sw.acquire(1u64); };
+            for _ in 0u64..1000u64 {
+                if sw.waiters.load(Ordering.Acquire) >= 1u64 { break }
+                sem_t_sleep_ms(1u64);
+            }
+            assert sw.waiters.load(Ordering.Acquire) >= 1u64;
+            sw.release(1u64);
+            let _ = std.tasks.Task.join(move w);
+        }
+        assert sw.available_permits() == 0u64 && sw.seq.load(Ordering.Acquire) == 0u32;
+    }
+}
+
+// ============================================================================
+// 2. Barrier
+// ============================================================================
+
+test "on green: Barrier rounds, 100-round Shared<Barrier> reuse, oversubscribed, and 2^32 wake wrap" {
+    if !sog_supported() { return }
+    let n: u64 = 4u64;
+    let rounds: u64 = 40u64;
+    let b = Barrier.new(n);
+    let marks: Vec<Atomic<u64>> = Vec.zeroed_atomic_u64(rounds * n);
+    let leaders: Vec<Atomic<u32>> = Vec.zeroed_atomic_u32(rounds);
+    let bad = Atomic.new<u32>(0u32);
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        scope {
+            let t0 = fork { sog_assert_green(); barrier_t_round_worker(b, 0u64, n, rounds, marks, leaders, bad); };
+            let t1 = fork { sog_assert_green(); barrier_t_round_worker(b, 1u64, n, rounds, marks, leaders, bad); };
+            let t2 = fork { sog_assert_green(); barrier_t_round_worker(b, 2u64, n, rounds, marks, leaders, bad); };
+            let t3 = fork { sog_assert_green(); barrier_t_round_worker(b, 3u64, n, rounds, marks, leaders, bad); };
+            let _ = std.tasks.Task.join(move t0);
+            let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2);
+            let _ = std.tasks.Task.join(move t3);
+        }
+        assert bad.load(Ordering.Acquire) == 0u32;
+        let lv: [Atomic<u32>] = leaders.view_of();
+        for r in 0u64..rounds { assert lv[r].load(Ordering.Acquire) == 1u32 }
+
+        let sh = Shared.new<Barrier>(Barrier.new(3u64));
+        let total_leaders = Atomic.new<u32>(0u32);
+        scope {
+            let t0 = fork { sog_assert_green(); barrier_t_shared_wait(sh, total_leaders, 100u64); };
+            let t1 = fork { sog_assert_green(); barrier_t_shared_wait(sh, total_leaders, 100u64); };
+            let t2 = fork { sog_assert_green(); barrier_t_shared_wait(sh, total_leaders, 100u64); };
+            let _ = std.tasks.Task.join(move t0);
+            let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2);
+        }
+        Shared.release<Barrier>(move sh);
+        assert total_leaders.load(Ordering.Acquire) == 100u32;
+
+        let b2 = Barrier.new(2u64);
+        let l2 = Atomic.new<u32>(0u32);
+        let fin2 = Atomic.new<u32>(0u32);
+        scope {
+            let a = fork { sog_assert_green(); if b2.wait() { let _ = l2.fetch_add(1u32, Ordering.AcqRel); }; let _ = fin2.fetch_add(1u32, Ordering.AcqRel); };
+            let c = fork { sog_assert_green(); if b2.wait() { let _ = l2.fetch_add(1u32, Ordering.AcqRel); }; let _ = fin2.fetch_add(1u32, Ordering.AcqRel); };
+            let d = fork { sog_assert_green(); if b2.wait() { let _ = l2.fetch_add(1u32, Ordering.AcqRel); }; let _ = fin2.fetch_add(1u32, Ordering.AcqRel); };
+            let e = fork { sog_assert_green(); if b2.wait() { let _ = l2.fetch_add(1u32, Ordering.AcqRel); }; let _ = fin2.fetch_add(1u32, Ordering.AcqRel); };
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move c);
+            let _ = std.tasks.Task.join(move d);
+            let _ = std.tasks.Task.join(move e);
+        }
+        assert fin2.load(Ordering.Acquire) == 4u32 && l2.load(Ordering.Acquire) == 2u32;
+
+        let bw = Barrier.new(2u64);
+        let base_gen: u64 = 0xFFFF_FFFFu64;
+        bw.gen.store(base_gen, Ordering.Release);
+        bw.arrived.store(base_gen * 2u64, Ordering.Release);
+        bw.wake.store(0xFFFF_FFFFu32, Ordering.Release);
+        let lw = Atomic.new<u32>(0u32);
+        scope {
+            let t = fork { sog_assert_green(); if bw.wait() { let _ = lw.fetch_add(1u32, Ordering.AcqRel); } };
+            if bw.wait() { let _ = lw.fetch_add(1u32, Ordering.AcqRel); }
+            let _ = std.tasks.Task.join(move t);
+        }
+        assert lw.load(Ordering.Acquire) == 1u32 && bw.gen.load(Ordering.Acquire) == 0x1_0000_0000u64 && bw.wake.load(Ordering.Acquire) == 0u32;
+    }
+}
+
+// ============================================================================
+// 3. Latch
+// ============================================================================
+
+test "on green: Latch timeout, payload visibility, concurrent waiters, Shared<Latch>, and arrive_and_wait" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        let l = Latch.new(2u64);
+        let p1 = Atomic.new<u64>(0u64);
+        let p2 = Atomic.new<u64>(0u64);
+        let woke_ok: bool = false;
+        scope {
+            sog_assert_green();
+            let t0: u64 = std.rt.monotonic_ns();
+            assert !l.wait_timeout(std.time.millis(25));
+            let dt: u64 = std.rt.monotonic_ns() - t0;
+            assert dt >= 20_000_000u64 && dt < 1_000_000_000u64;
+            let a = fork { sog_assert_green(); latch_t_sleep_ms(5u64); p1.store(101u64, Ordering.Relaxed); l.count_down(); };
+            let b = fork { sog_assert_green(); latch_t_sleep_ms(12u64); p2.store(202u64, Ordering.Relaxed); l.count_down(); };
+            woke_ok = l.wait_timeout(std.time.seconds(2));
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move b);
+        }
+        assert woke_ok && l.count() == 0u64 && p1.load(Ordering.Relaxed) == 101u64 && p2.load(Ordering.Relaxed) == 202u64;
+
+        let go = Latch.new(3u64);
+        let woke = Atomic.new<u32>(0u32);
+        let sh = Shared.new<Latch>(Latch.new(2u64));
+        scope {
+            let w0 = fork { sog_assert_green(); go.wait(); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let w1 = fork { sog_assert_green(); go.wait(); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let w2 = fork { sog_assert_green(); go.wait(); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let w3 = fork { sog_assert_green(); if go.wait_timeout(std.time.seconds(2)) { let _ = woke.fetch_add(1u32, Ordering.AcqRel); } };
+            let s0 = fork { sog_assert_green(); latch_t_shared_count_down(sh); };
+            let s1 = fork { sog_assert_green(); latch_t_shared_count_down(sh); };
+            latch_t_sleep_ms(5u64);
+            go.count_down_by(2u64);
+            latch_t_sleep_ms(5u64);
+            assert woke.load(Ordering.Acquire) == 0u32;
+            go.count_down();
+            let _ = std.tasks.Task.join(move w0);
+            let _ = std.tasks.Task.join(move w1);
+            let _ = std.tasks.Task.join(move w2);
+            let _ = std.tasks.Task.join(move w3);
+            let _ = std.tasks.Task.join(move s0);
+            let _ = std.tasks.Task.join(move s1);
+        }
+        assert woke.load(Ordering.Acquire) == 4u32;
+        assert sh.with(|lv: Latch| -> bool { lv.wait(); lv.try_wait() });
+        Shared.release<Latch>(move sh);
+
+        let aw = Latch.new(4u64);
+        let slots: Vec<Atomic<u64>> = Vec.zeroed_atomic_u64(4u64);
+        let bad = Atomic.new<u32>(0u32);
+        scope {
+            let t0 = fork { sog_assert_green(); latch_t_arrive_worker(aw, slots, 0u64, 4u64, bad); };
+            let t1 = fork { sog_assert_green(); latch_t_arrive_worker(aw, slots, 1u64, 4u64, bad); };
+            let t2 = fork { sog_assert_green(); latch_t_arrive_worker(aw, slots, 2u64, 4u64, bad); };
+            let t3 = fork { sog_assert_green(); latch_t_arrive_worker(aw, slots, 3u64, 4u64, bad); };
+            let _ = std.tasks.Task.join(move t0);
+            let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2);
+            let _ = std.tasks.Task.join(move t3);
+        }
+        assert aw.count() == 0u64 && bad.load(Ordering.Acquire) == 0u32;
+    }
+}
+
+// ============================================================================
+// 4. WaitFlag
+// ============================================================================
+
+test "on green: WaitFlag notify_all, multi-waiter, spurious wake storms, and u64.MAX payload" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. Prompt notify_all wakeup.
+        let done = WaitFlag.new();
+        let wake_ns = Atomic.new<u64>(0u64);
+        let (waited_ok, after_ns) = scope {
+            let t = fork {
+                sog_assert_green();
+                let gate = WaitFlag.new();
+                let _ = gate.wait_timeout(15_000_000u64);
+                WaitFlag.close(move gate);
+                wake_ns.store(std.rt.monotonic_ns(), Ordering.Release);
+                done.notify_all();
+            };
+            let ok = done.wait_timeout(2_000_000_000u64);
+            let now = std.rt.monotonic_ns();
+            let _ = std.tasks.Task.join(move t);
+            (ok, now)
+        };
+        let notified_at = Atomic.into_inner<u64>(move wake_ns);
+        WaitFlag.close(move done);
+        assert waited_ok;
+        if after_ns > notified_at { assert after_ns - notified_at < 50_000_000u64 }
+
+        // 2. Multiple concurrent waiters.
+        let go = WaitFlag.new();
+        let ready = Atomic.new<u32>(0u32);
+        let woke = Atomic.new<u32>(0u32);
+        scope {
+            let a = fork { sog_assert_green(); let _ = ready.fetch_add(1u32, Ordering.AcqRel); if go.wait_timeout(2_000_000_000u64) { let _ = woke.fetch_add(1u32, Ordering.AcqRel); } };
+            let b = fork { sog_assert_green(); let _ = ready.fetch_add(1u32, Ordering.AcqRel); if go.wait_timeout(2_000_000_000u64) { let _ = woke.fetch_add(1u32, Ordering.AcqRel); } };
+            let c = fork { sog_assert_green(); let _ = ready.fetch_add(1u32, Ordering.AcqRel); if go.wait_timeout(2_000_000_000u64) { let _ = woke.fetch_add(1u32, Ordering.AcqRel); } };
+            sog_wait_u32_ge(atomic_addr_of(ready), 3u32);
+            go.notify_all();
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move b);
+            let _ = std.tasks.Task.join(move c);
+        }
+        let _ = Atomic.into_inner<u32>(move ready);
+        assert Atomic.into_inner<u32>(move woke) == 3u32;
+        WaitFlag.close(move go);
+
+        // 3. Spurious wake_one/wake_all storm with green yield in spam loop.
+        let sf = WaitFlag.new();
+        let sf_addr = atomic_addr_of(sf.state);
+        let stop = Atomic.new<u32>(0u32);
+        let wakes = Atomic.new<u64>(0u64);
+        let (got_false, elapsed) = scope {
+            let spammer = fork {
+                sog_assert_green();
+                while stop.load(Ordering.Acquire) == 0u32 {
+                    std.rt.wake_one_u32(sf_addr);
+                    std.rt.wake_all_u32(sf_addr);
+                    let _ = wakes.fetch_add(1u64, Ordering.Relaxed);
+                    let _ = std.rt.green_yield();
+                }
+            };
+            let t0: u64 = std.rt.monotonic_ns();
+            let gf = !sf.wait_timeout(35_000_000u64);
+            let dt = std.rt.monotonic_ns() - t0;
+            stop.store(1u32, Ordering.Release);
+            let _ = std.tasks.Task.join(move spammer);
+            (gf, dt)
+        };
+        assert got_false && Atomic.into_inner<u64>(move wakes) > 0u64;
+        assert elapsed >= 25_000_000u64 && elapsed < 1_000_000_000u64;
+        let _ = Atomic.into_inner<u32>(move stop);
+        WaitFlag.close(move sf);
+
+        // 4. Spurious wakes + u64.MAX timeout + release payload visibility across 4 waiters.
+        let pf = WaitFlag.new();
+        let pf_addr = atomic_addr_of(pf.state);
+        let payload = Atomic.new<u64>(0u64);
+        let payload_addr = atomic_addr_of(payload);
+        let p_ready = Atomic.new<u32>(0u32);
+        let p_ok = Atomic.new<u32>(0u32);
+        scope {
+            let w1 = fork { sog_assert_green(); let _ = p_ready.fetch_add(1u32, Ordering.AcqRel); if pf.wait_timeout(std.u64.MAX) && std.rt.atomic_load_at<u64>(payload_addr, Ordering.Relaxed) == 0xCAFE_BABEu64 { let _ = p_ok.fetch_add(1u32, Ordering.AcqRel); } };
+            let w2 = fork { sog_assert_green(); let _ = p_ready.fetch_add(1u32, Ordering.AcqRel); if pf.wait_timeout(2_000_000_000u64) && std.rt.atomic_load_at<u64>(payload_addr, Ordering.Relaxed) == 0xCAFE_BABEu64 { let _ = p_ok.fetch_add(1u32, Ordering.AcqRel); } };
+            let w3 = fork { sog_assert_green(); let _ = p_ready.fetch_add(1u32, Ordering.AcqRel); if pf.wait_timeout(std.u64.MAX) && std.rt.atomic_load_at<u64>(payload_addr, Ordering.Relaxed) == 0xCAFE_BABEu64 { let _ = p_ok.fetch_add(1u32, Ordering.AcqRel); } };
+            let w4 = fork { sog_assert_green(); let _ = p_ready.fetch_add(1u32, Ordering.AcqRel); if pf.wait_timeout(2_000_000_000u64) && std.rt.atomic_load_at<u64>(payload_addr, Ordering.Relaxed) == 0xCAFE_BABEu64 { let _ = p_ok.fetch_add(1u32, Ordering.AcqRel); } };
+            sog_wait_u32_ge(atomic_addr_of(p_ready), 4u32);
+            for _ in 0u64..16u64 { std.rt.wake_all_u32(pf_addr); let _ = std.rt.green_yield(); }
+            payload.store(0xCAFE_BABEu64, Ordering.Relaxed);
+            let n1 = fork { sog_assert_green(); pf.notify_all() };
+            let n2 = fork { sog_assert_green(); pf.notify_all() };
+            pf.notify_all();
+            let _ = std.tasks.Task.join(move n1);
+            let _ = std.tasks.Task.join(move n2);
+            let _ = std.tasks.Task.join(move w1);
+            let _ = std.tasks.Task.join(move w2);
+            let _ = std.tasks.Task.join(move w3);
+            let _ = std.tasks.Task.join(move w4);
+        }
+        let _ = Atomic.into_inner<u64>(move payload);
+        let _ = Atomic.into_inner<u32>(move p_ready);
+        assert Atomic.into_inner<u32>(move p_ok) == 4u32;
+        WaitFlag.close(move pf);
+    }
+}
+
+test "on green: WaitFlag wait_cancel, shared-flag cancel isolation, defer mask, and wake wrap" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. Cancelled scope + live timeout + notify_all.
+        let f = WaitFlag.new();
+        let (unbounded, timed, was_set, armed, set_wins) = scope {
+            sog_assert_green();
+            std.tasks.scope_token().cancel();
+            let u = f.wait_cancel(.None);
+            let tm = f.wait_cancel(.Some(2_000_000_000u64));
+            let ws = f.is_set();
+            let arm = (f.state.load(Ordering.Acquire) & WAIT_FLAG_HAS_WAKE) != 0u32;
+            f.notify_all();
+            let sw = f.wait_cancel(.None);
+            (u, tm, ws, arm, sw)
+        };
+        assert !unbounded && !timed && !was_set && !armed && set_wins;
+        WaitFlag.close(move f);
+
+        let f2 = WaitFlag.new();
+        let (early, elapsed, woke) = scope {
+            sog_assert_green();
+            let t0: u64 = wait_clock_ns();
+            let e = f2.wait_cancel(.Some(25_000_000u64));
+            let dt = wait_clock_ns() - t0;
+            let t = fork { sog_assert_green(); wf_nap(10_000_000u64); f2.notify_all(); };
+            let w = f2.wait_cancel(.Some(2_000_000_000u64));
+            let _ = std.tasks.Task.join(move t);
+            (e, dt, w)
+        };
+        assert !early && elapsed >= 20_000_000u64 && elapsed < 500_000_000u64 && woke;
+        WaitFlag.close(move f2);
+
+        // 2. Unbounded cancel + shared flag rounds + defer cancel mask.
+        let f3 = WaitFlag.new();
+        let (took, bumped) = wf_cancel_round(f3, false, .None);
+        assert took is .Some(ns) && ns < 100_000_000u64 && bumped && !f3.is_set();
+        WaitFlag.close(move f3);
+
+        wf_shared_flag_round(.None);
+        wf_shared_flag_round(.Some(2_000_000_000u64));
+        wf_shared_flag_round(.Some(std.u64.MAX));
+        if std.rt.rt_tls_has_ext512() {
+            let (held, got) = wf_masked_round();
+            assert held && got;
+        }
+
+        // 3. Wake counter wrap to 0 and WAIT_FLAG_HAS_WAKE flip.
+        let g = WaitFlag.new();
+        let (g_armed, g_woke, g_took) = scope {
+            let t = fork { sog_assert_green(); let a = wf_await_armed(g); g.notify_all(); a };
+            let t0: u64 = wait_clock_ns();
+            let w = g.wait_cancel(.Some(2_000_000_000u64));
+            let dt = wait_clock_ns() - t0;
+            let a = match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => false };
+            (a, w, dt)
+        };
+        assert g_armed && g_woke && g_took < 1_500_000_000u64 && g.wake.load(Ordering.Acquire) == 1u32;
+        WaitFlag.close(move g);
+
+        let h = WaitFlag.new();
+        let h_addr = atomic_addr_of(h.state);
+        let (h_woke, h_took) = scope {
+            let t = fork {
+                sog_assert_green();
+                wf_nap(10_000_000u64);
+                let _ = wait_flag_wake_seq(h);
+                std.rt.wake_all_u32(h_addr);
+                wf_nap(10_000_000u64);
+                h.notify_all();
+            };
+            let t0: u64 = wait_clock_ns();
+            let w = h.wait_timeout(2_000_000_000u64);
+            let dt = wait_clock_ns() - t0;
+            let _ = std.tasks.Task.join(move t);
+            (w, dt)
+        };
+        assert h_woke && h_took < 1_500_000_000u64;
+        WaitFlag.close(move h);
+    }
+}
+
+// ============================================================================
+// 5. wait_any (non-descriptor cases; pipe/poll cases deferred to step 4c)
+// ============================================================================
+
+test "on green: wait_any cancelled scope, claim wake (inbox/handoff/close), remove_chan, cancel, and stress" {
+    if !sog_supported() { return }
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. Already-cancelled scope fails Cancelled and takes no readiness.
+        let r_can = scope {
+            sog_assert_green();
+            std.tasks.scope_token().cancel();
+            let s = IoSlot.new();
+            let due = s.timer(0u64);
+            let r = wt_wait(mut s, [due], .None);
+            let ok = wt_close(move s);
+            if ok { r } else { WT_IOERR }
+        };
+        assert r_can == WT_CANCELLED;
+
+        // 2. Parked wait_any wakes on inbox signal, channel hand-off, and channel close.
+        let page = wt_page();
+        let s = IoSlot.new();
+        assert std.rt.io_slot_bind(mut s, page, 3u64);
+        let far = s.timer(wait_clock_ns() + 3600u64 * WT_SEC);
+        let ib = s.inbox();
+        let sig = wt_sig(s, ib);
+        let ch = Channel.unbounded<u64>();
+        let r = receiver_clone_at<u64>(ch.ptr);
+        let c = s.chan(r);
+        let cs = c.source();
+        let w1 = scope {
+            let t = fork { sog_assert_green(); if wt_until_parked(page, 3u64) { let _ = sig.signal(); } };
+            let w = wt_wait(mut s, [far, cs, ib], .Some(wait_clock_ns() + 10u64 * WT_SEC));
+            let _ = std.tasks.Task.join(move t);
+            w
+        };
+        assert w1 == 2u64;
+        let w2 = scope {
+            let t = fork { sog_assert_green(); if wt_until_parked(page, 3u64) { let _ = ch.send(99u64); } };
+            let w = wt_wait(mut s, [far, ib, cs], .Some(wait_clock_ns() + 10u64 * WT_SEC));
+            let _ = std.tasks.Task.join(move t);
+            w
+        };
+        assert w2 == 2u64 && ch.len() == 0u64 && wt_held(s, cs);
+        assert wt_recv(mut s, c) == 99u64 && !wt_held(s, cs);
+        let w3 = scope {
+            let t = fork { sog_assert_green(); if wt_until_parked(page, 3u64) { ch.close(); } };
+            let w = wt_wait(mut s, [cs, ib], .Some(wait_clock_ns() + 10u64 * WT_SEC));
+            let _ = std.tasks.Task.join(move t);
+            w
+        };
+        assert w3 == 0u64 && wt_recv(mut s, c) == WT_CANCELLED;
+        assert s.remove_chan(move c) is .None;
+        Receiver.release<u64>(move r);
+        Channel.release<u64>(move ch);
+        InboxSignal.release(move sig);
+        assert wt_close(move s);
+
+        // 3. remove_chan hands back an item taken through a hand-off.
+        let s2 = IoSlot.new();
+        assert std.rt.io_slot_bind(mut s2, page, 4u64);
+        let ch2 = Channel.unbounded<u64>();
+        let r2 = receiver_clone_at<u64>(ch2.ptr);
+        let c2 = s2.chan(r2);
+        let cs2 = c2.source();
+        let wh = scope {
+            let t = fork { sog_assert_green(); if wt_until_parked(page, 4u64) { let _ = ch2.send(7u64); } };
+            let w = wt_wait(mut s2, [cs2], .Some(wait_clock_ns() + 10u64 * WT_SEC));
+            let _ = std.tasks.Task.join(move t);
+            w
+        };
+        assert wh == 0u64;
+        assert s2.remove_chan(move c2) is .Some(7u64);
+        Receiver.release<u64>(move r2);
+        Channel.release<u64>(move ch2);
+        assert wt_close(move s2);
+
+        // 4. Scope cancel from sibling task ends parked wait_any with Cancelled.
+        let res_c: (u64, u64) = scope {
+            let tok = std.tasks.scope_token();
+            let waiter = fork {
+                sog_assert_green();
+                let sc = IoSlot.new();
+                let _ = std.rt.io_slot_bind(mut sc, page, 6u64);
+                let ibc = sc.inbox();
+                let farc = sc.timer(wait_clock_ns() + 3600u64 * WT_SEC);
+                let t0 = wait_clock_ns();
+                let w = wt_wait(mut sc, [farc, ibc], .Some(t0 + 10u64 * WT_SEC));
+                let dt = wait_clock_ns() - t0;
+                let pins = wt_firing(sc);
+                let ok = wt_close(move sc);
+                if ok && pins == 0u32 { (w, dt) } else { (WT_IOERR, dt) }
+            };
+            assert wt_until_parked(page, 6u64);
+            tok.cancel();
+            match std.tasks.Task.join(move waiter) { .Ok(v) => v, .Err(_) => (WT_IOERR, 0u64) }
+        };
+        assert res_c.0 == WT_CANCELLED && res_c.1 < 5u64 * WT_SEC;
+        std.rt.cell_free(page);
+
+        // 5. Stress: channel sends racing scope cancels and short deadlines lose no item.
+        let sch = Channel.unbounded<u64>();
+        let keep = receiver_clone_at<u64>(sch.ptr);
+        let chan_a = sch.ptr;
+        let rounds = 120u64;
+        let taken: u64 = 0u64;
+        for round in 0u64..rounds {
+            let got: u64 = scope {
+                let tok = std.tasks.scope_token();
+                let waiter = fork { sog_assert_green(); wt_stress_waiter(chan_a, round) };
+                let sender = fork { sog_assert_green(); wt_nap((round % 5u64) * 10_000u64); let _ = sch.send(round + 1u64); };
+                wt_nap((round % 3u64) * 15_000u64);
+                if round % 2u64 == 0u64 { tok.cancel() }
+                let _ = std.tasks.Task.join(move sender);
+                match std.tasks.Task.join(move waiter) { .Ok(v) => v, .Err(_) => 0u64 }
+            };
+            assert got != WT_IOERR;
+            taken = taken + got;
+        }
+        let rest: u64 = 0u64;
+        loop {
+            match keep.try_recv() {
+                Result.Ok(value) => { rest = rest + value; }
+                Result.Err { .. } => break,
+            }
+        }
+        assert taken + rest == rounds * (rounds + 1u64) / 2u64;
+        Receiver.release<u64>(move keep);
+        Channel.release<u64>(move sch);
+    }
+}
+
+// ============================================================================
+// 6. Mutex (fixed 8 forked green tasks with in-section yields for real contention)
+// ============================================================================
+
+/// Counts `iters` times under `m`. Returns how often the holder, at the start and the end of its
+/// section, did not see itself as the owner or saw the lock poisoned.
+priv fn sog_mutex_counter_task(m: Mutex<u64>, iters: u64) -> u64 {
+    sog_assert_green();
+    let bad: u64 = 0u64;
+    for i in 0u64..iters {
+        bad = bad + m.with(|mut v: u64| -> u64 {
+            let before: u64 = if !m.is_held_by_current_task() || m.is_poisoned() { 1u64 } else { 0u64 };
+            if (i & 7u64) == 0u64 { let _ = std.rt.green_yield(); }
+            v = v + 1u64;
+            let after: u64 = if !m.is_held_by_current_task() || m.is_poisoned() { 1u64 } else { 0u64 };
+            before + after
+        });
+    }
+    bad
+}
+
+priv fn sog_mutex_unit_task(m: Mutex<()>, ext: Atomic<u64>, iters: u64) {
+    sog_assert_green();
+    for i in 0u64..iters {
+        m.with(|mut _u: ()| {
+            let cur = ext.load(Ordering.Relaxed);
+            if (i & 7u64) == 0u64 { let _ = std.rt.green_yield(); }
+            ext.store(cur + 1u64, Ordering.Relaxed);
+        });
+    }
+}
+
+priv fn sog_mutex_big_task(raw: u64, iters: u64) -> u64 {
+    sog_assert_green();
+    let c = std.rt.shared_mutex_clone_at<BigBlock>(raw);
+    let torn: u64 = 0u64;
+    for i in 0u64..iters {
+        let bad = Shared.with_mutex<BigBlock, u64>(c, |mut blk: BigBlock| -> u64 {
+            let gen = blk.words[0];
+            let err: u64 = 0u64;
+            for k in 1u64..128u64 { if blk.words[k] != gen { err = err + 1u64 } }
+            if (i & 3u64) == 0u64 { let _ = std.rt.green_yield(); }
+            let next = gen + 1u64;
+            for k in 0u64..128u64 { blk.words[k] = next; }
+            err
+        });
+        torn = torn + bad;
+    }
+    Shared.release_mutex<BigBlock>(move c);
+    torn
+}
+
+priv fn sog_mutex_try_mix_task(m: Mutex<u64>, iters: u64) -> TryMixOut {
+    sog_assert_green();
+    let won: u64 = 0u64;
+    let missed: u64 = 0u64;
+    for i in 0u64..iters {
+        if (i & 1u64) == 0u64 {
+            match m.try_with(|mut v: u64| -> u64 {
+                if (i & 7u64) == 0u64 { let _ = std.rt.green_yield(); }
+                v = v + 1u64;
+                v
+            }) {
+                Option.Some { .. } => { won = won + 1u64 }
+                Option.None => { missed = missed + 1u64 }
+            }
+        } else {
+            let _ = m.with(|mut v: u64| -> u64 {
+                if (i & 7u64) == 1u64 { let _ = std.rt.green_yield(); }
+                v = v + 1u64;
+                v
+            });
+            won = won + 1u64;
+        }
+    }
+    TryMixOut { won, missed }
+}
+
+priv fn sog_mutex_bytes_task(raw: u64, id: u64, iters: u64) {
+    sog_assert_green();
+    let c = std.rt.shared_mutex_clone_at<std.bytes.Bytes>(raw);
+    for k in 0u64..iters {
+        let byte: u8 = ((id + k) & 255u64).to_u8();
+        Shared.with_mutex<std.bytes.Bytes, ()>(c, |mut b: std.bytes.Bytes| {
+            b.push_byte(byte);
+            if (k & 7u64) == 0u64 { let _ = std.rt.green_yield(); }
+            b.push_byte(byte ^ 0xFFu8);
+        });
+    }
+    Shared.release_mutex<std.bytes.Bytes>(move c);
+}
+
+test "on green: Mutex<u64>, Mutex<()>, Mutex<BigBlock>, try_with, and Mutex<Bytes> 8-task contention" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. Mutex<u64> 8-task counter.
+        let m = Mutex.new<u64>(0u64);
+        let iters: u64 = 200u64;
+        scope {
+            let t0 = fork { sog_mutex_counter_task(m, iters) };
+            let t1 = fork { sog_mutex_counter_task(m, iters) };
+            let t2 = fork { sog_mutex_counter_task(m, iters) };
+            let t3 = fork { sog_mutex_counter_task(m, iters) };
+            let t4 = fork { sog_mutex_counter_task(m, iters) };
+            let t5 = fork { sog_mutex_counter_task(m, iters) };
+            let t6 = fork { sog_mutex_counter_task(m, iters) };
+            let t7 = fork { sog_mutex_counter_task(m, iters) };
+            // A task that waited for the lock must record itself as its owner.
+            let bad = t0.join_ok() + t1.join_ok() + t2.join_ok() + t3.join_ok()
+                + t4.join_ok() + t5.join_ok() + t6.join_ok() + t7.join_ok();
+            assert bad == 0u64;
+        }
+        assert !m.is_locked() && !m.is_held_by_current_task();
+        assert Mutex.into_inner<u64>(move m) == 8u64 * iters;
+
+        // 2. Mutex<()> 8-task mutual exclusion.
+        let mu = Mutex.new<()>(());
+        let ext = Atomic.new<u64>(0u64);
+        scope {
+            let t0 = fork { sog_mutex_unit_task(mu, ext, iters) };
+            let t1 = fork { sog_mutex_unit_task(mu, ext, iters) };
+            let t2 = fork { sog_mutex_unit_task(mu, ext, iters) };
+            let t3 = fork { sog_mutex_unit_task(mu, ext, iters) };
+            let t4 = fork { sog_mutex_unit_task(mu, ext, iters) };
+            let t5 = fork { sog_mutex_unit_task(mu, ext, iters) };
+            let t6 = fork { sog_mutex_unit_task(mu, ext, iters) };
+            let t7 = fork { sog_mutex_unit_task(mu, ext, iters) };
+            let _ = std.tasks.Task.join(move t0); let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2); let _ = std.tasks.Task.join(move t3);
+            let _ = std.tasks.Task.join(move t4); let _ = std.tasks.Task.join(move t5);
+            let _ = std.tasks.Task.join(move t6); let _ = std.tasks.Task.join(move t7);
+        }
+        assert !mu.is_locked();
+        assert Atomic.into_inner<u64>(move ext) == 8u64 * iters;
+        let _ = Mutex.into_inner<()>(move mu);
+    }
+}
+
+test "on green: Mutex<BigBlock> and Mutex.try_with 8-task contention" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        let iters: u64 = 200u64;
+        // 3. Mutex<BigBlock> 1 KiB struct zero torn reads/writes.
+        let mb = Shared.new_mutex<BigBlock>(BigBlock { words: [0u64; 128] });
+        let mb_raw = std.rt.shared_mutex_raw_ptr<BigBlock>(mb);
+        let biters: u64 = 60u64;
+        let torn = scope {
+            let b0 = fork { sog_mutex_big_task(mb_raw, biters) };
+            let b1 = fork { sog_mutex_big_task(mb_raw, biters) };
+            let b2 = fork { sog_mutex_big_task(mb_raw, biters) };
+            let b3 = fork { sog_mutex_big_task(mb_raw, biters) };
+            let b4 = fork { sog_mutex_big_task(mb_raw, biters) };
+            let b5 = fork { sog_mutex_big_task(mb_raw, biters) };
+            let b6 = fork { sog_mutex_big_task(mb_raw, biters) };
+            let b7 = fork { sog_mutex_big_task(mb_raw, biters) };
+            b0.join_ok() + b1.join_ok() + b2.join_ok() + b3.join_ok()
+                + b4.join_ok() + b5.join_ok() + b6.join_ok() + b7.join_ok()
+        };
+        assert torn == 0u64;
+        let final_blk = match Shared.try_unwrap_mutex<BigBlock>(move mb) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { Shared.release_mutex<BigBlock>(move e); assert false; BigBlock { words: [0u64; 128] } }
+        };
+        for k in 0u64..128u64 { assert final_blk.words[k] == 8u64 * biters }
+
+        // 4. Mutex.try_with under 8-task contention (real misses observed, zero lost updates, never poisoned).
+        let mt = Mutex.new<u64>(0u64);
+        let (tw, tm) = scope {
+            let c0 = fork { sog_mutex_try_mix_task(mt, iters) };
+            let c1 = fork { sog_mutex_try_mix_task(mt, iters) };
+            let c2 = fork { sog_mutex_try_mix_task(mt, iters) };
+            let c3 = fork { sog_mutex_try_mix_task(mt, iters) };
+            let c4 = fork { sog_mutex_try_mix_task(mt, iters) };
+            let c5 = fork { sog_mutex_try_mix_task(mt, iters) };
+            let c6 = fork { sog_mutex_try_mix_task(mt, iters) };
+            let c7 = fork { sog_mutex_try_mix_task(mt, iters) };
+            let o0 = c0.join_ok(); let o1 = c1.join_ok(); let o2 = c2.join_ok(); let o3 = c3.join_ok();
+            let o4 = c4.join_ok(); let o5 = c5.join_ok(); let o6 = c6.join_ok(); let o7 = c7.join_ok();
+            (
+                o0.won + o1.won + o2.won + o3.won + o4.won + o5.won + o6.won + o7.won,
+                o0.missed + o1.missed + o2.missed + o3.missed + o4.missed + o5.missed + o6.missed + o7.missed,
+            )
+        };
+        assert tw + tm == 8u64 * iters && tm > 0u64 && !mt.is_poisoned();
+        assert Mutex.into_inner<u64>(move mt) == tw;
+    }
+}
+
+test "on green: Mutex<Bytes> 8-task reallocation contention preserves every byte pair" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        let mby = Shared.new_mutex<std.bytes.Bytes>(move std.bytes.Bytes.new());
+        let mby_raw = std.rt.shared_mutex_raw_ptr<std.bytes.Bytes>(mby);
+        let by_iters: u64 = 60u64;
+        scope {
+            let d0 = fork { sog_mutex_bytes_task(mby_raw, 0u64, by_iters) };
+            let d1 = fork { sog_mutex_bytes_task(mby_raw, 1u64, by_iters) };
+            let d2 = fork { sog_mutex_bytes_task(mby_raw, 2u64, by_iters) };
+            let d3 = fork { sog_mutex_bytes_task(mby_raw, 3u64, by_iters) };
+            let d4 = fork { sog_mutex_bytes_task(mby_raw, 4u64, by_iters) };
+            let d5 = fork { sog_mutex_bytes_task(mby_raw, 5u64, by_iters) };
+            let d6 = fork { sog_mutex_bytes_task(mby_raw, 6u64, by_iters) };
+            let d7 = fork { sog_mutex_bytes_task(mby_raw, 7u64, by_iters) };
+            let _ = std.tasks.Task.join(move d0); let _ = std.tasks.Task.join(move d1);
+            let _ = std.tasks.Task.join(move d2); let _ = std.tasks.Task.join(move d3);
+            let _ = std.tasks.Task.join(move d4); let _ = std.tasks.Task.join(move d5);
+            let _ = std.tasks.Task.join(move d6); let _ = std.tasks.Task.join(move d7);
+        }
+        let bout = match Shared.try_unwrap_mutex<std.bytes.Bytes>(move mby) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { Shared.release_mutex<std.bytes.Bytes>(move e); assert false; std.bytes.Bytes.new() }
+        };
+        assert bout.len() == 8u64 * by_iters * 2u64;
+        let idx: u64 = 0u64;
+        let bv: [u8] = bout.view_of();
+        while idx < bout.len() {
+            assert (bv[idx] ^ bv[idx + 1u64]) == 0xFFu8;
+            idx = idx + 2u64;
+        }
+    }
+}
+
+priv fn sog_mutex_hold_until(m: Mutex<u64>, held_flag: WaitFlag, release_flag: WaitFlag) -> u64 {
+    sog_assert_green();
+    m.with(|mut v: u64| -> u64 {
+        assert m.is_locked() && m.is_held_by_current_task() && !m.is_poisoned();
+        held_flag.notify_all();
+        assert release_flag.wait_timeout(2_000_000_000u64);
+        v = v + 1u64;
+        v
+    })
+}
+
+priv fn sog_mutex_observe_held(m: Mutex<u64>, held_flag: WaitFlag, release_flag: WaitFlag) -> bool {
+    sog_assert_green();
+    assert held_flag.wait_timeout(2_000_000_000u64);
+    let locked = m.is_locked();
+    let mine = m.is_held_by_current_task();
+    let pois = m.is_poisoned();
+    let tried = m.try_with(|mut v: u64| -> u64 { v }) is Option.None;
+    release_flag.notify_all();
+    locked && !mine && !pois && tried
+}
+
+test "on green: Mutex held by a sibling green task reports locked, not held by current task, try_with=None, and never poisoned" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        let m = Mutex.new<u64>(41u64);
+        let held_flag = WaitFlag.new();
+        let release_flag = WaitFlag.new();
+        let (holder_val, observer_ok) = scope {
+            let holder = fork { sog_mutex_hold_until(m, held_flag, release_flag) };
+            let observer = fork { sog_mutex_observe_held(m, held_flag, release_flag) };
+            (holder.join_ok(), observer.join_ok())
+        };
+        WaitFlag.close(move held_flag);
+        WaitFlag.close(move release_flag);
+        assert holder_val == 42u64 && observer_ok;
+        assert !m.is_locked() && !m.is_held_by_current_task() && !m.is_poisoned();
+        assert Mutex.into_inner<u64>(move m) == 42u64;
+    }
+}
+
+// ============================================================================
+// 7. Shared
+// ============================================================================
+
+priv fn sog_shared_u64_task(raw: u64, iters: u64) -> u64 {
+    sog_assert_green();
+    let acc: u64 = 0u64;
+    for i in 0u64..iters {
+        let c = std.rt.shared_clone_at<u64>(raw);
+        let v = Shared.with<u64, u64>(c, |x: u64| -> u64 { x });
+        if (i & 15u64) == 0u64 { let _ = std.rt.green_yield(); }
+        acc = acc + v;
+        Shared.release<u64>(move c);
+    }
+    acc
+}
+
+priv fn sog_shared_mutex_task(raw: u64, iters: u64) -> u64 {
+    sog_assert_green();
+    for i in 0u64..iters {
+        let c = std.rt.shared_mutex_clone_at<u64>(raw);
+        let _ = Shared.with_mutex<u64, u64>(c, |mut v: u64| -> u64 {
+            if (i & 7u64) == 0u64 { let _ = std.rt.green_yield(); }
+            v = v + 1u64;
+            v
+        });
+        Shared.release_mutex<u64>(move c);
+    }
+    iters
+}
+
+priv fn sog_shared_drop_race_task(id: u64, raw: u64, pat: u8, len: u64) -> u64 {
+    sog_assert_green();
+    let h = Shared<Vec<u8>> { ptr: raw };
+    let ok = h.with(|xs: Vec<u8>| -> bool { xs.len() == len && xs[0] == pat && xs[len - 1u64] == (pat ^ 0x5Au8) });
+    if !ok {
+        Shared.release<Vec<u8>>(move h);
+        return 99u64
+    }
+    let _ = std.rt.green_yield();
+    if (id & 1u64) == 0u64 {
+        match Shared.try_unwrap<Vec<u8>>(move h) {
+            Result.Ok(value) => if value.len() == len && value[0] == pat { 1u64 } else { 99u64 }
+            Result.Err(error) => { Shared.release<Vec<u8>>(move error); 0u64 }
+        }
+    } else {
+        Shared.release<Vec<u8>>(move h);
+        0u64
+    }
+}
+
+priv fn sog_shared_mutex_fail_task(raw: u64, iters: u64) -> u64 {
+    sog_assert_green();
+    let errs: u64 = 0u64;
+    for i in 0u64..iters {
+        let c = std.rt.shared_mutex_clone_at<u64>(raw);
+        let failed: bool = try {
+            let _ = Shared.with_mutex<u64, u64>(c, |mut v: u64| -> u64 {
+                if (i & 7u64) == 0u64 { let _ = std.rt.green_yield(); }
+                v = v + 1u64;
+                if (i & 1u64) == 0u64 { fail SharedFailA { code: v } }
+                v
+            });
+            false
+        } catch { SharedFailA { .. } => true };
+        if failed { errs = errs + 1u64 }
+        Shared.release_mutex<u64>(move c);
+    }
+    errs
+}
+
+priv fn sog_shared_mutex_drop_race_task(id: u64, raw: u64, pat: u8) -> u64 {
+    sog_assert_green();
+    let handle = Shared<Mutex<Vec<u8>>> { ptr: raw };
+    let extra = handle.share();
+    let seen_ok: bool = extra.with(|m: Mutex<Vec<u8>>| -> bool { mutex_check_and_push(m, pat) });
+    if !seen_ok {
+        Shared.release_mutex<Vec<u8>>(move extra);
+        Shared.release_mutex<Vec<u8>>(move handle);
+        return 99u64
+    }
+    let _ = std.rt.green_yield();
+    let _ = try {
+        let _ = extra.with_mutex(|mut xs: Vec<u8>| -> u64 {
+            xs.push(pat ^ 0x55u8);
+            fail SharedFailA { code: id }
+        });
+        0u64
+    } catch { SharedFailA { .. } => 1u64 };
+    let _ = try {
+        let _ = extra.try_with_mutex(|mut xs: Vec<u8>| -> u64 {
+            xs.push(pat ^ 0x77u8);
+            if (id & 1u64) == 0u64 { fail SharedFailA { code: id } }
+            xs.len()
+        });
+        0u64
+    } catch { SharedFailA { .. } => 1u64 };
+    Shared.release_mutex<Vec<u8>>(move extra);
+    if (id & 1u64) == 0u64 {
+        match Shared.try_unwrap_mutex<Vec<u8>>(move handle) {
+            Result.Ok(value) => if value.len() >= 16u64 && value[0] == pat { 1u64 } else { 99u64 }
+            Result.Err(error) => { Shared.release_mutex<Vec<u8>>(move error); 0u64 }
+        }
+    } else {
+        Shared.release_mutex<Vec<u8>>(move handle);
+        0u64
+    }
+}
+
+test "on green: Shared<u64>, Shared<Mutex<u64>>, Shared.new in forks, and 8-task drop/unwrap races" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. Shared<u64> 8-task clone/read/release.
+        let s1 = Shared.new<u64>(7u64);
+        let r1 = shared_ptr_of<u64>(s1);
+        let iters: u64 = 200u64;
+        let sum1 = scope {
+            let t0 = fork { sog_shared_u64_task(r1, iters) };
+            let t1 = fork { sog_shared_u64_task(r1, iters) };
+            let t2 = fork { sog_shared_u64_task(r1, iters) };
+            let t3 = fork { sog_shared_u64_task(r1, iters) };
+            let t4 = fork { sog_shared_u64_task(r1, iters) };
+            let t5 = fork { sog_shared_u64_task(r1, iters) };
+            let t6 = fork { sog_shared_u64_task(r1, iters) };
+            let t7 = fork { sog_shared_u64_task(r1, iters) };
+            t0.join_ok() + t1.join_ok() + t2.join_ok() + t3.join_ok()
+                + t4.join_ok() + t5.join_ok() + t6.join_ok() + t7.join_ok()
+        };
+        assert sum1 == 8u64 * iters * 7u64 && s1.strong_count() == 1u64;
+        Shared.release<u64>(move s1);
+
+        // 2. Shared<Mutex<u64>> 8-task clone/lock/inc/release + failing with_mutex callbacks.
+        let s2 = Shared.new_mutex<u64>(0u64);
+        let r2 = std.rt.shared_mutex_raw_ptr<u64>(s2);
+        scope {
+            let t0 = fork { sog_shared_mutex_task(r2, iters) };
+            let t1 = fork { sog_shared_mutex_task(r2, iters) };
+            let t2 = fork { sog_shared_mutex_task(r2, iters) };
+            let t3 = fork { sog_shared_mutex_task(r2, iters) };
+            let t4 = fork { sog_shared_mutex_task(r2, iters) };
+            let t5 = fork { sog_shared_mutex_task(r2, iters) };
+            let t6 = fork { sog_shared_mutex_task(r2, iters) };
+            let t7 = fork { sog_shared_mutex_task(r2, iters) };
+            let _ = std.tasks.Task.join(move t0); let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2); let _ = std.tasks.Task.join(move t3);
+            let _ = std.tasks.Task.join(move t4); let _ = std.tasks.Task.join(move t5);
+            let _ = std.tasks.Task.join(move t6); let _ = std.tasks.Task.join(move t7);
+        }
+        let f_errs = scope {
+            let t0 = fork { sog_shared_mutex_fail_task(r2, iters) };
+            let t1 = fork { sog_shared_mutex_fail_task(r2, iters) };
+            let t2 = fork { sog_shared_mutex_fail_task(r2, iters) };
+            let t3 = fork { sog_shared_mutex_fail_task(r2, iters) };
+            t0.join_ok() + t1.join_ok() + t2.join_ok() + t3.join_ok()
+        };
+        assert f_errs == 4u64 * (iters / 2u64) && s2.strong_count() == 1u64;
+        let fv = match Shared.try_unwrap_mutex<u64>(move s2) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { Shared.release_mutex<u64>(move e); assert false; 0u64 }
+        };
+        assert fv == 12u64 * iters;
+
+        // 3. Shared last release sees both workers' writes + Shared.new inside forks.
+        let s3 = Shared.new_mutex<u64>(0u64);
+        let r3 = std.rt.shared_mutex_raw_ptr<u64>(s3);
+        let _ = shared_inc(r3);
+        let _ = shared_unwrap_ptr<Mutex<u64>>(move s3);
+        let (x3, y3) = scope {
+            let ta = fork { sog_assert_green(); let a = Shared<Mutex<u64>> { ptr: r3 }; let v = Shared.with_mutex<u64, u64>(a, |mut n: u64| -> u64 { n = n + 10u64; n }); Shared.release_mutex<u64>(move a); v };
+            let tb = fork { sog_assert_green(); let b = Shared<Mutex<u64>> { ptr: r3 }; let v = Shared.with_mutex<u64, u64>(b, |mut n: u64| -> u64 { n = n + 20u64; n }); Shared.release_mutex<u64>(move b); v };
+            let tc = fork { sog_assert_green(); shared_alloc_in_worker(42u64) };
+            assert tc.join_ok() == 43u64;
+            (ta.join_ok(), tb.join_ok())
+        };
+        assert (x3 == 10u64 && y3 == 30u64) || (x3 == 30u64 && y3 == 20u64);
+    }
+}
+
+test "on green: Shared<Vec<u8>> and Shared<Mutex<Vec<u8>>> 8-task drop and try_unwrap races" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        for trial in 0u64..16u64 {
+            let len: u64 = 128u64 + (trial % 5u64) * 64u64;
+            let pat: u8 = ((trial * 13u64 + 7u64) & 255u64).to_u8();
+            let v: Vec<u8> = Vec.filled(len, pat);
+            v[len - 1u64] = pat ^ 0x5Au8;
+            let root = Shared.new<Vec<u8>>(move v);
+            let raw = shared_ptr_of<Vec<u8>>(root);
+            for _k in 1u64..8u64 { let _ = shared_inc(raw); }
+            let _ = shared_unwrap_ptr<Vec<u8>>(move root);
+            let unwraps = scope {
+                let d0 = fork { sog_shared_drop_race_task(0u64, raw, pat, len) };
+                let d1 = fork { sog_shared_drop_race_task(1u64, raw, pat, len) };
+                let d2 = fork { sog_shared_drop_race_task(2u64, raw, pat, len) };
+                let d3 = fork { sog_shared_drop_race_task(3u64, raw, pat, len) };
+                let d4 = fork { sog_shared_drop_race_task(4u64, raw, pat, len) };
+                let d5 = fork { sog_shared_drop_race_task(5u64, raw, pat, len) };
+                let d6 = fork { sog_shared_drop_race_task(6u64, raw, pat, len) };
+                let d7 = fork { sog_shared_drop_race_task(7u64, raw, pat, len) };
+                d0.join_ok() + d1.join_ok() + d2.join_ok() + d3.join_ok()
+                    + d4.join_ok() + d5.join_ok() + d6.join_ok() + d7.join_ok()
+            };
+            assert unwraps <= 1u64;
+
+            let mv: Vec<u8> = Vec.filled(16u64, pat);
+            let mroot = Shared.new_mutex<Vec<u8>>(move mv);
+            let mraw = std.rt.shared_mutex_raw_ptr<Vec<u8>>(mroot);
+            for _k in 1u64..8u64 { let _ = shared_inc(mraw); }
+            let _ = shared_unwrap_ptr<Mutex<Vec<u8>>>(move mroot);
+            let munwraps = scope {
+                let m0 = fork { sog_shared_mutex_drop_race_task(0u64, mraw, pat) };
+                let m1 = fork { sog_shared_mutex_drop_race_task(1u64, mraw, pat) };
+                let m2 = fork { sog_shared_mutex_drop_race_task(2u64, mraw, pat) };
+                let m3 = fork { sog_shared_mutex_drop_race_task(3u64, mraw, pat) };
+                let m4 = fork { sog_shared_mutex_drop_race_task(4u64, mraw, pat) };
+                let m5 = fork { sog_shared_mutex_drop_race_task(5u64, mraw, pat) };
+                let m6 = fork { sog_shared_mutex_drop_race_task(6u64, mraw, pat) };
+                let m7 = fork { sog_shared_mutex_drop_race_task(7u64, mraw, pat) };
+                m0.join_ok() + m1.join_ok() + m2.join_ok() + m3.join_ok()
+                    + m4.join_ok() + m5.join_ok() + m6.join_ok() + m7.join_ok()
+            };
+            assert munwraps <= 1u64;
+        }
+    }
+}
+
+// ============================================================================
+// 8. Atomic
+// ============================================================================
+
+priv fn sog_atomic_bit_cas_task(id: u64, bits_a: u64, xor_a: u64, signed_a: u64, down_a: u64, flag_a: u64, iters: u64) -> u64 {
+    sog_assert_green();
+    let bit: u64 = 1u64 << id;
+    let _ = atomic_fetch_or_cas_u64(bits_a, bit);
+    let bool_wins: u64 = 0u64;
+    let delta: i64 = if (id & 1u64) == 0u64 { 3i64 } else { -3i64 };
+    for i in 0u64..iters {
+        let _ = atomic_fetch_xor_cas_u64(xor_a, bit);
+        let _ = std.rt.atomic_fetch_add_at<i64>(signed_a, delta, Ordering.AcqRel);
+        let _ = std.rt.atomic_fetch_add_at<u64>(down_a, 18446744073709551615u64, Ordering.AcqRel);
+        let (_, won) = std.rt.atomic_cas_at<bool>(flag_a, false, true, Ordering.AcqRel, Ordering.Relaxed);
+        if won {
+            bool_wins = bool_wins + 1u64;
+            if (i & 7u64) == 0u64 { let _ = std.rt.green_yield(); }
+            std.rt.atomic_store_at<bool>(flag_a, false, Ordering.Release);
+        }
+    }
+    bool_wins
+}
+
+test "on green: Atomic RMW, 8-task CAS/XOR/signed/bool contention, Vec<Atomic>, and Release/Acquire litmus" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. 8-task RMW stress + Vec<Atomic<u64>> shared across forks.
+        let c64 = Atomic.new<u64>(0u64);
+        let c32 = Atomic.new<u32>(0u32);
+        let c8 = Atomic.new<u8>(0u8);
+        let cb = Atomic.new<bool>(false);
+        let job = RmwJob { a64: atomic_addr_of(c64), a32: atomic_addr_of(c32), a8: atomic_addr_of(c8), ab: atomic_addr_of(cb), iters: 512u64 };
+        let slots: Vec<Atomic<u64>> = Vec.zeroed_atomic_u64(4u64);
+        scope {
+            let t0 = fork { sog_assert_green(); let _ = rmw_stress_worker(job); let sv: [Atomic<u64>] = slots.view_of(); let _ = sv[0].fetch_add(1u64, Ordering.AcqRel); };
+            let t1 = fork { sog_assert_green(); let _ = rmw_stress_worker(job); let sv: [Atomic<u64>] = slots.view_of(); let _ = sv[1].fetch_add(2u64, Ordering.AcqRel); };
+            let t2 = fork { sog_assert_green(); let _ = rmw_stress_worker(job); let sv: [Atomic<u64>] = slots.view_of(); let _ = sv[2].fetch_add(3u64, Ordering.AcqRel); };
+            let t3 = fork { sog_assert_green(); let _ = rmw_stress_worker(job); let sv: [Atomic<u64>] = slots.view_of(); let _ = sv[3].fetch_add(4u64, Ordering.AcqRel); };
+            let t4 = fork { sog_assert_green(); let _ = rmw_stress_worker(job); };
+            let t5 = fork { sog_assert_green(); let _ = rmw_stress_worker(job); };
+            let t6 = fork { sog_assert_green(); let _ = rmw_stress_worker(job); };
+            let t7 = fork { sog_assert_green(); let _ = rmw_stress_worker(job); };
+            let _ = std.tasks.Task.join(move t0); let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2); let _ = std.tasks.Task.join(move t3);
+            let _ = std.tasks.Task.join(move t4); let _ = std.tasks.Task.join(move t5);
+            let _ = std.tasks.Task.join(move t6); let _ = std.tasks.Task.join(move t7);
+        }
+        assert Atomic.into_inner<u64>(move c64) == 4096u64;
+        assert Atomic.into_inner<u32>(move c32) == 4096u32;
+        assert Atomic.into_inner<u8>(move c8) == 0u8;
+        assert Atomic.into_inner<bool>(move cb);
+        let sv_end: [Atomic<u64>] = slots.view_of();
+        assert sv_end[0].load(Ordering.Acquire) == 1u64 && sv_end[3].load(Ordering.Acquire) == 4u64;
+
+        // 2. 8-task CAS loop, XOR toggle, signed net-zero, and bool CAS contention.
+        let iters: u64 = 301u64;
+        let bits = Atomic.new<u64>(0u64);
+        let xcell = Atomic.new<u64>(0u64);
+        let signed = Atomic.new<i64>(0i64);
+        let down = Atomic.new<u64>(8u64 * iters);
+        let flag = Atomic.new<bool>(false);
+        let ba = atomic_addr_of(bits); let xa = atomic_addr_of(xcell);
+        let sa = atomic_addr_of(signed); let da = atomic_addr_of(down); let fa = atomic_addr_of(flag);
+        let total_wins = scope {
+            let t0 = fork { sog_atomic_bit_cas_task(0u64, ba, xa, sa, da, fa, iters) };
+            let t1 = fork { sog_atomic_bit_cas_task(1u64, ba, xa, sa, da, fa, iters) };
+            let t2 = fork { sog_atomic_bit_cas_task(2u64, ba, xa, sa, da, fa, iters) };
+            let t3 = fork { sog_atomic_bit_cas_task(3u64, ba, xa, sa, da, fa, iters) };
+            let t4 = fork { sog_atomic_bit_cas_task(4u64, ba, xa, sa, da, fa, iters) };
+            let t5 = fork { sog_atomic_bit_cas_task(5u64, ba, xa, sa, da, fa, iters) };
+            let t6 = fork { sog_atomic_bit_cas_task(6u64, ba, xa, sa, da, fa, iters) };
+            let t7 = fork { sog_atomic_bit_cas_task(7u64, ba, xa, sa, da, fa, iters) };
+            t0.join_ok() + t1.join_ok() + t2.join_ok() + t3.join_ok()
+                + t4.join_ok() + t5.join_ok() + t6.join_ok() + t7.join_ok()
+        };
+        assert total_wins >= 1u64 && Atomic.into_inner<u64>(move bits) == 0xFFu64 && Atomic.into_inner<u64>(move xcell) == 0xFFu64;
+        assert Atomic.into_inner<i64>(move signed) == 0i64 && Atomic.into_inner<u64>(move down) == 0u64 && !Atomic.into_inner<bool>(move flag);
+
+        // 3. Release/Acquire message-passing litmus with green_yield handoff.
+        let data = Atomic.new<u64>(0u64);
+        let seq = Atomic.new<u32>(0u32);
+        let ack = Atomic.new<u32>(0u32);
+        let data_a = atomic_addr_of(data);
+        let seq_a = atomic_addr_of(seq);
+        let ack_a = atomic_addr_of(ack);
+        let rounds: u64 = 1000u64;
+        let mismatches = scope {
+            let sender = fork {
+                sog_assert_green();
+                for r in 1u64..(rounds + 1u64) {
+                    let want: u64 = std.u64.wrapping_mul(r, 0x9E37_79B9_7F4A_7C15u64) ^ 0xA5A5_5A5A_1234_5678u64;
+                    std.rt.atomic_store_at<u64>(data_a, want, Ordering.Relaxed);
+                    std.rt.atomic_store_at<u32>(seq_a, r.to_u32(), Ordering.Release);
+                    sog_wait_u32_ge(ack_a, r.to_u32());
+                }
+            };
+            let reader = fork {
+                sog_assert_green();
+                let bad: u64 = 0u64;
+                for r in 1u64..(rounds + 1u64) {
+                    let want: u64 = std.u64.wrapping_mul(r, 0x9E37_79B9_7F4A_7C15u64) ^ 0xA5A5_5A5A_1234_5678u64;
+                    sog_wait_u32_ge(seq_a, r.to_u32());
+                    if std.rt.atomic_load_at<u64>(data_a, Ordering.Relaxed) != want { bad = bad + 1u64 }
+                    std.rt.atomic_store_at<u32>(ack_a, r.to_u32(), Ordering.Release);
+                }
+                bad
+            };
+            let _ = std.tasks.Task.join(move sender);
+            reader.join_ok()
+        };
+        assert mismatches == 0u64 && Atomic.into_inner<u32>(move seq) == rounds.to_u32() && Atomic.into_inner<u32>(move ack) == rounds.to_u32();
+        let _ = Atomic.into_inner<u64>(move data);
+    }
+}
+
+// ============================================================================
+// 9. Channel (all applicable native tests with fixed forked green tasks)
+// ============================================================================
+
+priv fn sog_run_mpsc(cap: u64, per: u64, use_drain: bool) needs { std.test.Asserts } {
+    let producers: u64 = 4u64;
+    let total: u64 = producers * per;
+    let ch = if cap == 0u64 { Channel.unbounded<u64>() } else { Channel.new<u64>(cap) };
+    let done = Atomic.new<u32>(0u32);
+    let done_a = atomic_addr_of(done);
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        let (cnt, sum, send_errs) = scope {
+            let p0 = fork { sog_assert_green(); let e = sim_produce_u64(ch, 0u64, per, done_a, producers.to_u32()); e };
+            let p1 = fork { sog_assert_green(); let e = sim_produce_u64(ch, 1u64, per, done_a, producers.to_u32()); e };
+            let p2 = fork { sog_assert_green(); let e = sim_produce_u64(ch, 2u64, per, done_a, producers.to_u32()); e };
+            let p3 = fork { sog_assert_green(); let e = sim_produce_u64(ch, 3u64, per, done_a, producers.to_u32()); e };
+            let c: u64 = 0u64;
+            let s: u64 = 0u64;
+            let batch: Vec<u64> = Vec.new<u64>();
+            loop {
+                if use_drain {
+                    let n = ch.drain(mut batch);
+                    if n > 0u64 {
+                        for x in batch { s = s + x }
+                        c = c + n;
+                        batch = Vec.new<u64>();
+                        continue
+                    }
+                }
+                let next = try { Option<u64>.Some(ch.recv()?) } catch { ChannelClosed {} => Option<u64>.None };
+                match next {
+                    Option.Some(v) => { c = c + 1u64; s = s + v; }
+                    Option.None => break,
+                }
+            }
+            let errs = p0.join_ok() + p1.join_ok() + p2.join_ok() + p3.join_ok();
+            (c, s, errs)
+        };
+        assert send_errs == 0u64 && cnt == total && sum == total * (total + 1u64) / 2u64;
+        if use_drain { assert ch.wake_count() > 0u32 && ch.wake_count().to_u64() <= total }
+    }
+    assert ch.is_closed() && ch.len() == 0u64 && Atomic.into_inner<u32>(move done) == producers.to_u32();
+    assert Channel.into_vec<u64>(move ch).len() == 0u64;
+}
+
+priv fn sog_run_mpmc(cap: u64, per: u64) needs { std.test.Asserts } {
+    let producers: u64 = 4u64;
+    let total: u64 = producers * per;
+    let ch = if cap == 0u64 { Channel.unbounded<u64>() } else { Channel.new<u64>(cap) };
+    let seen_m = Mutex.new<Vec<u64>>(Vec.filled(total, 0u64));
+    let done = Atomic.new<u32>(0u32);
+    let done_a = atomic_addr_of(done);
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        let (sum, errs) = scope {
+            let p0 = fork { sog_assert_green(); sim_produce_u64(ch, 0u64, per, done_a, producers.to_u32()) };
+            let p1 = fork { sog_assert_green(); sim_produce_u64(ch, 1u64, per, done_a, producers.to_u32()) };
+            let p2 = fork { sog_assert_green(); sim_produce_u64(ch, 2u64, per, done_a, producers.to_u32()) };
+            let p3 = fork { sog_assert_green(); sim_produce_u64(ch, 3u64, per, done_a, producers.to_u32()) };
+            let c0 = fork { sog_assert_green(); sim_consume_u64(ch, seen_m) };
+            let c1 = fork { sog_assert_green(); sim_consume_u64(ch, seen_m) };
+            let c2 = fork { sog_assert_green(); sim_consume_u64(ch, seen_m) };
+            let c3 = fork { sog_assert_green(); sim_consume_u64(ch, seen_m) };
+            let pe = p0.join_ok() + p1.join_ok() + p2.join_ok() + p3.join_ok();
+            let cs = c0.join_ok() + c1.join_ok() + c2.join_ok() + c3.join_ok();
+            (cs, pe)
+        };
+        assert errs == 0u64 && sum == total * (total + 1u64) / 2u64;
+    }
+    let seen = Mutex.into_inner<Vec<u64>>(move seen_m);
+    for c in seen { assert c == 1u64 }
+    assert ch.is_closed() && Atomic.into_inner<u32>(move done) == producers.to_u32();
+    assert Channel.into_vec<u64>(move ch).len() == 0u64;
+}
+
+test "on green: Channel<u64> MPSC, bounded cap=8 backpressure, MPMC (cap=1/4/unbounded), and Channel<str> FIFO" {
+    if !sog_supported() { return }
+    sog_run_mpsc(0u64, 300u64, true);
+    sog_run_mpsc(8u64, 200u64, false);
+    sog_run_mpmc(1u64, 150u64);
+    sog_run_mpmc(4u64, 200u64);
+    sog_run_mpmc(0u64, 250u64);
+
+    // Channel<str> FIFO across forked producer.
+    let ch = Channel.unbounded<str>();
+    let per: u64 = 200u64;
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        scope {
+            let tx = fork {
+                sog_assert_green();
+                for k in 0u64..per { assert ch.send(str_fifo_item(k)).is_ok() }
+            };
+            for k in 0u64..per {
+                let got = try { ch.recv()? } catch { ChannelClosed {} => "closed" };
+                assert got == str_fifo_item(k);
+            }
+            let _ = std.tasks.Task.join(move tx);
+        }
+    }
+    assert Channel.into_vec<str>(move ch).len() == 0u64;
+}
+
+test "on green: Sink.release wake, Sink clone/release_edge race, coalesced burst, and close waking all receivers" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. Sink.release wakes a parked green receiver without explicit close.
+        let ch = Channel.unbounded<u64>();
+        let sk = ch.sink();
+        let got = scope {
+            let rx = fork {
+                sog_assert_green();
+                let first = try { ch.recv()? } catch { ChannelClosed {} => 0u64 };
+                let closed = try { let _ = ch.recv()?; false } catch { ChannelClosed {} => true };
+                if closed { first } else { 0u64 }
+            };
+            let _ = std.rt.green_yield();
+            assert sk.send(77u64).is_ok();
+            let _ = std.rt.green_yield();
+            Sink.release<u64>(move sk);
+            rx.join_ok()
+        };
+        assert got == 77u64 && ch.is_closed();
+        assert Channel.into_vec<u64>(move ch).len() == 0u64;
+
+        // 2. Sink clone/release_edge race across 4 forked green tasks fires close edge exactly once.
+        for _trial in 0u64..16u64 {
+            let rc = Channel.unbounded<u64>();
+            let ca = rc.ptr;
+            let edges = scope {
+                let f0 = fork { sog_assert_green(); let e: u64 = 0u64; for _ in 0u64..16u64 { let s = std.rt.sink_clone_at<u64>(ca); let _ = std.rt.green_yield(); if sink_release_edge<u64>(move s) { e = e + 1u64 } }; e };
+                let f1 = fork { sog_assert_green(); let e: u64 = 0u64; for _ in 0u64..16u64 { let s = std.rt.sink_clone_at<u64>(ca); let _ = std.rt.green_yield(); if sink_release_edge<u64>(move s) { e = e + 1u64 } }; e };
+                let f2 = fork { sog_assert_green(); let e: u64 = 0u64; for _ in 0u64..16u64 { let s = std.rt.sink_clone_at<u64>(ca); let _ = std.rt.green_yield(); if sink_release_edge<u64>(move s) { e = e + 1u64 } }; e };
+                let f3 = fork { sog_assert_green(); let e: u64 = 0u64; for _ in 0u64..16u64 { let s = std.rt.sink_clone_at<u64>(ca); let _ = std.rt.green_yield(); if sink_release_edge<u64>(move s) { e = e + 1u64 } }; e };
+                f0.join_ok() + f1.join_ok() + f2.join_ok() + f3.join_ok()
+            };
+            assert edges == 1u64 && rc.is_closed() && chan_sender_count<u64>(rc) == 0u64;
+            let _ = Channel.into_vec<u64>(move rc);
+        }
+
+        // 3. Coalesced burst wakes all 3 parked consumers without closing.
+        for _trial in 0u64..12u64 {
+            let bc = Channel.unbounded<u64>();
+            let sum = scope {
+                let c0 = fork { sog_assert_green(); try { bc.recv()? } catch { ChannelClosed {} => 0u64 } };
+                let c1 = fork { sog_assert_green(); try { bc.recv()? } catch { ChannelClosed {} => 0u64 } };
+                let c2 = fork { sog_assert_green(); try { bc.recv()? } catch { ChannelClosed {} => 0u64 } };
+                let _ = std.rt.green_yield();
+                let _ = std.rt.green_yield();
+                assert bc.send(1u64).is_ok() && bc.send(2u64).is_ok() && bc.send(3u64).is_ok();
+                c0.join_ok() + c1.join_ok() + c2.join_ok()
+            };
+            assert sum == 6u64 && !bc.is_closed();
+            assert Channel.into_vec<u64>(move bc).len() == 0u64;
+        }
+
+        // 4. Close and last Sink.release wake ALL 4 parked receivers.
+        for trial in 0u64..12u64 {
+            let cc = Channel.unbounded<u64>();
+            let via_release = (trial & 1u64) == 1u64;
+            let sk2 = cc.sink();
+            let woke = scope {
+                let r0 = fork { sog_assert_green(); try { let _ = cc.recv()?; 0u64 } catch { ChannelClosed {} => 1u64 } };
+                let r1 = fork { sog_assert_green(); try { let _ = cc.recv()?; 0u64 } catch { ChannelClosed {} => 1u64 } };
+                let r2 = fork { sog_assert_green(); try { let _ = cc.recv()?; 0u64 } catch { ChannelClosed {} => 1u64 } };
+                let r3 = fork { sog_assert_green(); try { let _ = cc.recv()?; 0u64 } catch { ChannelClosed {} => 1u64 } };
+                let _ = std.rt.green_yield();
+                let _ = std.rt.green_yield();
+                if via_release { Sink.release<u64>(move sk2); } else { cc.close(); Sink.release<u64>(move sk2); }
+                r0.join_ok() + r1.join_ok() + r2.join_ok() + r3.join_ok()
+            };
+            assert woke == 4u64 && cc.is_closed();
+            assert Channel.into_vec<u64>(move cc).len() == 0u64;
+        }
+    }
+}
+
+test "on green: Channel<HeapPayload> close/backpressure, Channel<()>, Channel<Vec<u8>> into_vec, and linear Fd transfer" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. Close wakes all 4 parked bounded HeapPayload senders with intact payloads.
+        for trial in 0u64..8u64 {
+            let ch = Channel.new<HeapPayload>(1u64);
+            assert ch.try_send(move make_heap_payload(trial + 1u64)).is_ok();
+            let ok_n = scope {
+                let s0 = fork { sog_assert_green(); match ch.send(move make_heap_payload(1001u64)) { Result.Err(SendError.Closed { item }) => if item.tag == 1001u64 && valid_heap_payload(item) { 1u64 } else { 0u64 }, _ => 0u64 } };
+                let s1 = fork { sog_assert_green(); match ch.send(move make_heap_payload(1002u64)) { Result.Err(SendError.Closed { item }) => if item.tag == 1002u64 && valid_heap_payload(item) { 1u64 } else { 0u64 }, _ => 0u64 } };
+                let s2 = fork { sog_assert_green(); match ch.send(move make_heap_payload(1003u64)) { Result.Err(SendError.Closed { item }) => if item.tag == 1003u64 && valid_heap_payload(item) { 1u64 } else { 0u64 }, _ => 0u64 } };
+                let s3 = fork { sog_assert_green(); match ch.send(move make_heap_payload(1004u64)) { Result.Err(SendError.Closed { item }) => if item.tag == 1004u64 && valid_heap_payload(item) { 1u64 } else { 0u64 }, _ => 0u64 } };
+                let _ = std.rt.green_yield();
+                let _ = std.rt.green_yield();
+                ch.close();
+                s0.join_ok() + s1.join_ok() + s2.join_ok() + s3.join_ok()
+            };
+            assert ok_n == 4u64;
+            let rem = Channel.into_vec<HeapPayload>(move ch);
+            assert rem.len() == 1u64 && rem[0].tag == trial + 1u64 && valid_heap_payload(rem[0]);
+        }
+
+        // 2. Channel<HeapPayload> cap=1 MPMC backpressure (2 producers, 2 consumers).
+        let hp_ch = Channel.new<HeapPayload>(1u64);
+        let hp_done = Atomic.new<u32>(0u32);
+        let hp_per: u64 = 60u64;
+        let hp_total: u64 = 2u64 * hp_per;
+        let (hp_cnt, hp_sum, hp_bad) = scope {
+            let p0 = fork { sog_assert_green(); for k in 0u64..hp_per { assert hp_ch.send(move make_heap_payload(k + 1u64)).is_ok() }; if hp_done.fetch_add(1u32, Ordering.AcqRel) + 1u32 == 2u32 { hp_ch.close(); } };
+            let p1 = fork { sog_assert_green(); for k in 0u64..hp_per { assert hp_ch.send(move make_heap_payload(hp_per + k + 1u64)).is_ok() }; if hp_done.fetch_add(1u32, Ordering.AcqRel) + 1u32 == 2u32 { hp_ch.close(); } };
+            let c0 = fork {
+                sog_assert_green();
+                let c: u64 = 0u64; let s: u64 = 0u64; let b: u64 = 0u64;
+                loop {
+                    let next = try { Option<HeapPayload>.Some(hp_ch.recv()?) } catch { ChannelClosed {} => Option<HeapPayload>.None };
+                    match next { Option.Some(v) => { if !valid_heap_payload(v) { b = b + 1u64 }; c = c + 1u64; s = s + v.tag; }, Option.None => break }
+                }
+                (c, s, b)
+            };
+            let c1 = fork {
+                sog_assert_green();
+                let c: u64 = 0u64; let s: u64 = 0u64; let b: u64 = 0u64;
+                loop {
+                    let next = try { Option<HeapPayload>.Some(hp_ch.recv()?) } catch { ChannelClosed {} => Option<HeapPayload>.None };
+                    match next { Option.Some(v) => { if !valid_heap_payload(v) { b = b + 1u64 }; c = c + 1u64; s = s + v.tag; }, Option.None => break }
+                }
+                (c, s, b)
+            };
+            let _ = std.tasks.Task.join(move p0); let _ = std.tasks.Task.join(move p1);
+            let r0 = c0.join_ok(); let r1 = c1.join_ok();
+            (r0.0 + r1.0, r0.1 + r1.1, r0.2 + r1.2)
+        };
+        assert hp_bad == 0u64 && hp_cnt == hp_total && hp_sum == hp_total * (hp_total + 1u64) / 2u64;
+        assert Channel.into_vec<HeapPayload>(move hp_ch).len() == 0u64;
+
+        // 3. Channel<()> cap=1 MPMC (2 producers, 2 consumers).
+        let u_ch = Channel.new<()>(1u64);
+        let u_done = Atomic.new<u32>(0u32);
+        let u_got = scope {
+            let p0 = fork { sog_assert_green(); for _ in 0u64..100u64 { assert u_ch.send(()).is_ok() }; if u_done.fetch_add(1u32, Ordering.AcqRel) + 1u32 == 2u32 { u_ch.close(); } };
+            let p1 = fork { sog_assert_green(); for _ in 0u64..100u64 { assert u_ch.send(()).is_ok() }; if u_done.fetch_add(1u32, Ordering.AcqRel) + 1u32 == 2u32 { u_ch.close(); } };
+            let c0 = fork { sog_assert_green(); let g: u64 = 0u64; loop { let ok = try { let _ = u_ch.recv()?; true } catch { ChannelClosed {} => false }; if !ok { break g }; g = g + 1u64; } };
+            let c1 = fork { sog_assert_green(); let g: u64 = 0u64; loop { let ok = try { let _ = u_ch.recv()?; true } catch { ChannelClosed {} => false }; if !ok { break g }; g = g + 1u64; } };
+            let _ = std.tasks.Task.join(move p0); let _ = std.tasks.Task.join(move p1);
+            c0.join_ok() + c1.join_ok()
+        };
+        assert u_got == 200u64;
+        assert Channel.into_vec<()>(move u_ch).len() == 0u64;
+
+        // 4. Channel<Vec<u8>> into_vec racing 3 parked bounded senders.
+        for _r in 0u64..8u64 {
+            let vch = Channel.new<Vec<u8>>(1u64);
+            let sk0 = vch.sink();
+            assert sk0.try_send(Vec.filled(32u64, 0x11u8)).is_ok();
+            let sk1 = sk0.share(); let sk2 = sk0.share();
+            let s0_a = std.rt.sink_into_raw<Vec<u8>>(move sk0).chan_a;
+            let s1_a = std.rt.sink_into_raw<Vec<u8>>(move sk1).chan_a;
+            let s2_a = std.rt.sink_into_raw<Vec<u8>>(move sk2).chan_a;
+            let closed_back = scope {
+                let p0 = fork { sog_assert_green(); let s = std.rt.sink_from_raw<Vec<u8>>(sink_raw_make(s0_a)); let res = s.send(Vec.filled(40u64, 0x22u8)); Sink.release<Vec<u8>>(move s); match res { Result.Err(SendError.Closed { item }) => if item.len() == 40u64 && item[0] == 0x22u8 { 1u64 } else { 99u64 }, _ => 99u64 } };
+                let p1 = fork { sog_assert_green(); let s = std.rt.sink_from_raw<Vec<u8>>(sink_raw_make(s1_a)); let res = s.send(Vec.filled(48u64, 0x33u8)); Sink.release<Vec<u8>>(move s); match res { Result.Err(SendError.Closed { item }) => if item.len() == 48u64 && item[0] == 0x33u8 { 1u64 } else { 99u64 }, _ => 99u64 } };
+                let p2 = fork { sog_assert_green(); let s = std.rt.sink_from_raw<Vec<u8>>(sink_raw_make(s2_a)); let res = s.send(Vec.filled(56u64, 0x44u8)); Sink.release<Vec<u8>>(move s); match res { Result.Err(SendError.Closed { item }) => if item.len() == 56u64 && item[0] == 0x44u8 { 1u64 } else { 99u64 }, _ => 99u64 } };
+                let _ = std.rt.green_yield();
+                let drained = Channel.into_vec<Vec<u8>>(move vch);
+                assert drained.len() == 1u64 && drained[0].len() == 32u64 && drained[0][0] == 0x11u8;
+                p0.join_ok() + p1.join_ok() + p2.join_ok()
+            };
+            assert closed_back == 3u64;
+        }
+
+        // 5. Linear LinTicket + std.os.Fd transfer across green tasks.
+        let consumed = Atomic.new<u64>(0u64);
+        let ca = atomic_addr_of(consumed);
+        let lch = Channel.new<LinTicket>(2u64);
+        let ls1 = lch.sink(); let ls2 = ls1.share();
+        let lsk_ch = Channel.new<Sink<LinTicket>>(2u64);
+        match lsk_ch.try_send(move ls1) { Result.Ok { .. } => (), Result.Err(err) => sink_unwrap_send_err<LinTicket>(move err) }
+        match lsk_ch.try_send(move ls2) { Result.Ok { .. } => (), Result.Err(err) => sink_unwrap_send_err<LinTicket>(move err) }
+        let lsum = scope {
+            let p1 = fork {
+                sog_assert_green();
+                match move lsk_ch.try_recv() {
+                    Result.Ok(sk) => {
+                        for k in 1u64..17u64 { match sk.send(move lin_ticket_make(k, ca)) { Result.Ok { .. } => (), Result.Err(err) => lin_ticket_unwrap_send_err(move err) } }
+                        Sink.release<LinTicket>(move sk);
+                    }
+                    Result.Err { .. } => (),
+                }
+            };
+            let p2 = fork {
+                sog_assert_green();
+                match move lsk_ch.try_recv() {
+                    Result.Ok(sk) => {
+                        for k in 17u64..33u64 { match sk.send(move lin_ticket_make(k, ca)) { Result.Ok { .. } => (), Result.Err(err) => lin_ticket_unwrap_send_err(move err) } }
+                        Sink.release<LinTicket>(move sk);
+                    }
+                    Result.Err { .. } => (),
+                }
+            };
+            let acc: u64 = 0u64;
+            loop {
+                let next: Option<LinTicket> = try { Option<LinTicket>.Some(lch.recv()?) } catch { ChannelClosed {} => Option<LinTicket>.None };
+                match move next { Option.Some(tk) => { acc = acc + lin_ticket_consume(move tk); }, Option.None => break }
+            }
+            let _ = std.tasks.Task.join(move p1); let _ = std.tasks.Task.join(move p2);
+            acc
+        };
+        lsk_ch.close_drain(|move sk: Sink<LinTicket>| { Sink.release<LinTicket>(move sk); });
+        lch.close_drain(|move left: LinTicket| { let _ = lin_ticket_consume(move left); });
+        assert lsum == 32u64 * 33u64 / 2u64 && Atomic.into_inner<u64>(move consumed) == 32u64;
+
+        provide { std.os.Libc } {
+            let fd_ch = Channel.new<std.os.Fd>(1u64);
+            let fd_sk = fd_ch.sink();
+            let fd_sk_ch = Channel.new<Sink<std.os.Fd>>(1u64);
+            match fd_sk_ch.try_send(move fd_sk) { Result.Ok { .. } => (), Result.Err(err) => sink_unwrap_send_err<std.os.Fd>(move err) }
+            let got_raw: i32 = scope {
+                let sender = fork {
+                    sog_assert_green();
+                    match move fd_sk_ch.try_recv() {
+                        Result.Ok(sk) => {
+                            let f: std.os.Fd = try { std.os.open(std.os.NULL_DEVICE, std.os.O_RDONLY, 0u32)? } catch { std.os.Errno { .. } => std.os.from_raw(-1) };
+                            match sk.send(move f) {
+                                Result.Ok { .. } => (),
+                                Result.Err(err) => match move err { SendError.Full { item } | SendError.Closed { item } => std.os.close_quiet(move item) },
+                            }
+                            Sink.release<std.os.Fd>(move sk);
+                        }
+                        Result.Err { .. } => (),
+                    }
+                };
+                let r: i32 = try {
+                    let recv_fd: std.os.Fd = fd_ch.recv()?;
+                    let raw = recv_fd.borrow().raw_fd();
+                    std.os.close_quiet(move recv_fd);
+                    raw
+                } catch { ChannelClosed {} => -1i32 };
+                let _ = std.tasks.Task.join(move sender);
+                r
+            };
+            fd_sk_ch.close_drain(|move sk: Sink<std.os.Fd>| { Sink.release<std.os.Fd>(move sk); });
+            fd_ch.close_drain(|move f: std.os.Fd| { std.os.close_quiet(move f); });
+            assert got_raw >= 0i32;
+        }
+    }
+}
+
+priv fn sog_run_close_storm(cap: u64, per: u64) needs { std.test.Asserts } {
+    let ch = Channel.new<u64>(cap);
+    let got = Atomic.new<u64>(0u64);
+    let got_a = atomic_addr_of(got);
+    let close_at: u64 = per;
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        let (sent, sent_sum, recvd, recvd_sum) = scope {
+            let closer = fork { sog_assert_green(); sog_wait_u64_ge(got_a, close_at); ch.close(); };
+            let p0 = fork {
+                sog_assert_green();
+                let s: u64 = 0u64; let ss: u64 = 0u64;
+                for k in 0u64..per {
+                    let v = k + 1u64;
+                    match ch.send(v) { Result.Ok { .. } => { s = s + 1u64; ss = ss + v; }, Result.Err { .. } => break }
+                }
+                (s, ss)
+            };
+            let p1 = fork {
+                sog_assert_green();
+                let s: u64 = 0u64; let ss: u64 = 0u64;
+                for k in 0u64..per {
+                    let v = per + k + 1u64;
+                    match ch.send(v) { Result.Ok { .. } => { s = s + 1u64; ss = ss + v; }, Result.Err { .. } => break }
+                }
+                (s, ss)
+            };
+            let c0 = fork {
+                sog_assert_green();
+                let g: u64 = 0u64; let gs: u64 = 0u64;
+                loop {
+                    let next = try { Option<u64>.Some(ch.recv()?) } catch { ChannelClosed {} => Option<u64>.None };
+                    match next { Option.Some(v) => { g = g + 1u64; gs = gs + v; let _ = got.fetch_add(1u64, Ordering.AcqRel); }, Option.None => break }
+                }
+                (g, gs)
+            };
+            let c1 = fork {
+                sog_assert_green();
+                let g: u64 = 0u64; let gs: u64 = 0u64;
+                let batch: Vec<u64> = Vec.new<u64>();
+                loop {
+                    let n = ch.drain(mut batch);
+                    if n > 0u64 {
+                        for x in batch { gs = gs + x }
+                        g = g + n;
+                        let _ = got.fetch_add(n, Ordering.AcqRel);
+                        batch = Vec.new<u64>();
+                        continue
+                    }
+                    let next = try { Option<u64>.Some(ch.recv()?) } catch { ChannelClosed {} => Option<u64>.None };
+                    match next { Option.Some(v) => { g = g + 1u64; gs = gs + v; let _ = got.fetch_add(1u64, Ordering.AcqRel); }, Option.None => break }
+                }
+                (g, gs)
+            };
+            let _ = std.tasks.Task.join(move closer);
+            let sp0 = p0.join_ok(); let sp1 = p1.join_ok();
+            let rc0 = c0.join_ok(); let rc1 = c1.join_ok();
+            (sp0.0 + sp1.0, sp0.1 + sp1.1, rc0.0 + rc1.0, rc0.1 + rc1.1)
+        };
+        assert ch.is_closed() && recvd >= close_at && recvd == Atomic.into_inner<u64>(move got);
+        let rem = Channel.into_vec<u64>(move ch);
+        let rem_sum: u64 = 0u64;
+        for x in rem { rem_sum = rem_sum + x }
+        assert sent == recvd + rem.len() && sent_sum == recvd_sum + rem_sum;
+    }
+}
+
+/// Starts once every consumer has its own `Receiver`, then receives as [[rx_consume]] does until the
+/// channel is closed or `quota` items are taken, letting the other consumers run between items.
+priv fn sog_rx_consume(seen_m: Mutex<Vec<u64>>, job: RxJob) -> MpmcOut {
+    let local: Vec<u64> = Vec.new<u64>();
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+    if job.linear {
+        let r = receiver_clone_at<LinTicket>(job.chan_a);
+        sog_wait_u32_ge(job.ready_a, job.need);
+        while job.quota == 0u64 || local.len() < job.quota {
+            match rx_recv_lin(r, local.len()) { Option.Some(id) => local.push(id), Option.None => break }
+            let _ = std.rt.green_yield();
+        }
+        Receiver.release<LinTicket>(move r);
+    } else {
+        let r = receiver_clone_at<u64>(job.chan_a);
+        sog_wait_u32_ge(job.ready_a, job.need);
+        while job.quota == 0u64 || local.len() < job.quota {
+            match rx_recv_u64(r, local.len()) { Option.Some(id) => local.push(id), Option.None => break }
+            let _ = std.rt.green_yield();
+        }
+        Receiver.release<u64>(move r);
+    }
+    let count = local.len();
+    record_seen(seen_m, local);
+    MpmcOut { count, sum: 0u64, xsum: 0u64, errs: 0u64 }
+}
+
+/// 3 producers and 4 competing consumers over one channel. Consumer 0 leaves after 10 items; every
+/// item arrives exactly once, and every linear ticket is consumed once.
+priv fn sog_run_rx_mpmc(cap: u64, per: u64, linear: bool) needs { std.tasks.Tasks, std.test.Asserts } {
+    let producers: u64 = 3u64;
+    let consumers: u64 = 4u64;
+    let total = producers * per;
+    let ch_u = Channel.new<u64>(cap);
+    let ch_l = Channel.new<LinTicket>(cap);
+    let chan_a = if linear { ch_l.ptr } else { ch_u.ptr };
+    let seen_m = Mutex.new<Vec<u64>>(Vec.filled(total, 0u64));
+    let ready = Atomic.new<u32>(0u32);
+    let sending = Atomic.new<u32>(0u32);
+    let done = Atomic.new<u32>(0u32);
+    let tickets = Atomic.new<u64>(0u64);
+    let outs: Vec<MpmcOut> = [];
+    // The last `Sink` to go closes the channel, and a producer may finish before the next one starts.
+    let keep_u = ch_u.sink();
+    let keep_l = ch_l.sink();
+    let job = RxJob {
+        id: 0u64, producers, per, chan_a,
+        ready_a: atomic_addr_of(ready), done_a: atomic_addr_of(done), ticket_a: atomic_addr_of(tickets),
+        need: consumers.to_u32(), quota: 0u64, linear,
+    };
+    scope {
+        let rx = [fork {
+            sog_assert_green();
+            let mine = job;
+            mine.quota = if i == 0u64 { 10u64 } else { 0u64 };
+            sog_rx_consume(seen_m, mine)
+        } for i in 0u64..consumers];
+        // `need: 0` turns off `rx_produce`'s start barrier, which spins and would hold the carrier.
+        let tx = [fork {
+            sog_assert_green();
+            let mine = job;
+            mine.id = i;
+            mine.ready_a = atomic_addr_of(sending);
+            mine.need = 0u32;
+            rx_produce(mine)
+        } for i in 0u64..producers];
+        for t in move tx { assert t.join_ok() == 0u64 }
+        for t in move rx { outs.push(t.join_ok()) }
+    }
+    Sink.release<u64>(move keep_u);
+    Sink.release<LinTicket>(move keep_l);
+    let got: u64 = 0u64;
+    for o in outs { got = got + o.count }
+    assert outs[0].count == 10u64 && got == total;
+    for c in Mutex.into_inner<Vec<u64>>(move seen_m) { assert c == 1u64 }
+    assert Atomic.into_inner(move tickets) == (if linear { total } else { 0u64 });
+    assert Channel.into_vec<u64>(move ch_u).len() == 0u64;
+    let left = Atomic.new<u64>(0u64);
+    ch_l.close_drain(|move t: LinTicket| { let _ = lin_ticket_consume(move t); let _ = left.fetch_add(1u64, Ordering.AcqRel); });
+    assert Atomic.into_inner(move left) == 0u64;
+}
+
+test "on green: competing Receiver<u64> and Receiver<LinTicket> (cap=1, cap=4, unbounded) receive every item exactly once" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        for cap in [1u64, 4u64, 0u64] {
+            sog_run_rx_mpmc(cap, 100u64, false);
+            sog_run_rx_mpmc(cap, 100u64, true);
+        }
+    }
+}
+
+test "on green: Channel full_wake_pending, mid-flight close storm, recv_timeout, Receiver MPMC/early release, and ChanWait" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. Sender parked on full cap=1 clears full_wake_pending on recv and close.
+        let ch = Channel.new<u64>(1u64);
+        assert ch.try_send(1u64).is_ok();
+        let (first, sent) = scope {
+            let sender = fork { sog_assert_green(); match ch.send(2u64) { Result.Ok { .. } => 1u64, Result.Err { .. } => 0u64 } };
+            sog_wait_sender_armed(ch);
+            let f = try { ch.recv()? } catch { ChannelClosed {} => 0u64 };
+            (f, sender.join_ok())
+        };
+        assert first == 1u64 && sent == 1u64 && chan_not_full_seq<u64>(ch) == 1u32;
+        assert (try { ch.recv()? } catch { ChannelClosed {} => 0u64 }) == 2u64;
+        assert Channel.into_vec<u64>(move ch).len() == 0u64;
+
+        let ch2 = Channel.new<u64>(1u64);
+        assert ch2.try_send(5u64).is_ok();
+        let back = scope {
+            let sender = fork { sog_assert_green(); match ch2.send(6u64) { Result.Err(SendError.Closed { item }) => item, _ => 0u64 } };
+            sog_wait_sender_armed(ch2);
+            ch2.close();
+            sender.join_ok()
+        };
+        assert back == 6u64 && chan_not_full_seq<u64>(ch2) == 1u32;
+        let rem2 = Channel.into_vec<u64>(move ch2);
+        assert rem2.len() == 1u64 && rem2[0] == 5u64;
+
+        // 2. Bounded mid-flight close storm (cap=1, cap=2, cap=16).
+        sog_run_close_storm(1u64, 200u64);
+        sog_run_close_storm(2u64, 200u64);
+        sog_run_close_storm(16u64, 200u64);
+
+        // 3. Channel.recv_timeout: empty timeout, wake on send, u64.MAX, and close.
+        let ch_empty = Channel.unbounded<u64>();
+        scope {
+            sog_assert_green();
+            let t0: u64 = std.rt.monotonic_ns();
+            assert ch_empty.recv_timeout(20_000_000u64) is Result.Err(RecvTimeoutError.Timeout);
+            let dt = std.rt.monotonic_ns() - t0;
+            assert dt >= 15_000_000u64 && dt < 1_000_000_000u64;
+        }
+        Channel.release<u64>(move ch_empty);
+
+        let ch_rt = Channel.unbounded<u64>();
+        let got_rt = scope {
+            let sender = fork { sog_assert_green(); chan_settle(chan_addrs<u64>(ch_rt.ptr), 10_000_000u64); assert ch_rt.send(42u64).is_ok() };
+            let v = match ch_rt.recv_timeout(2_000_000_000u64) { Result.Ok(x) => x, _ => 0u64 };
+            let _ = std.tasks.Task.join(move sender);
+            v
+        };
+        assert got_rt == 42u64;
+        let got_max = scope {
+            let sender = fork { sog_assert_green(); chan_settle(chan_addrs<u64>(ch_rt.ptr), 10_000_000u64); assert ch_rt.send(99u64).is_ok() };
+            let v = match ch_rt.recv_timeout(std.u64.MAX) { Result.Ok(x) => x, _ => 0u64 };
+            let _ = std.tasks.Task.join(move sender);
+            v
+        };
+        assert got_max == 99u64;
+        let saw_cl = scope {
+            let closer = fork { sog_assert_green(); chan_settle(chan_addrs<u64>(ch_rt.ptr), 10_000_000u64); ch_rt.close(); };
+            let ok = ch_rt.recv_timeout(2_000_000_000u64) is Result.Err(RecvTimeoutError.Closed);
+            let _ = std.tasks.Task.join(move closer);
+            ok
+        };
+        assert saw_cl;
+        Channel.release<u64>(move ch_rt);
+
+        // 4. Receiver<LinTicket> early consumer release wakes parked senders without leaking.
+        let consumed = Atomic.new<u64>(0u64);
+        let ca = atomic_addr_of(consumed);
+        let ech = Channel.new<LinTicket>(1u64);
+        let er = receiver_clone_at<LinTicket>(ech.ptr);
+        let e_back = scope {
+            let s0 = fork {
+                sog_assert_green();
+                let returned: u64 = 0u64;
+                for k in 1u64..17u64 {
+                    match ech.send(move lin_ticket_make(k, ca)) {
+                        Result.Ok { .. } => ()
+                        Result.Err(err) => { lin_ticket_unwrap_send_err(move err); returned = returned + 1u64; }
+                    }
+                }
+                returned
+            };
+            let s1 = fork {
+                sog_assert_green();
+                let returned: u64 = 0u64;
+                for k in 17u64..33u64 {
+                    match ech.send(move lin_ticket_make(k, ca)) {
+                        Result.Ok { .. } => ()
+                        Result.Err(err) => { lin_ticket_unwrap_send_err(move err); returned = returned + 1u64; }
+                    }
+                }
+                returned
+            };
+            let taken: u64 = 0u64;
+            for _ in 0u64..3u64 {
+                match move (try { Option<LinTicket>.Some(er.recv()?) } catch { ChannelClosed {} => Option<LinTicket>.None }) {
+                    Option.Some(tk) => { let _ = lin_ticket_consume(move tk); taken = taken + 1u64; }
+                    Option.None => break,
+                }
+            }
+            Receiver.release<LinTicket>(move er);
+            taken + s0.join_ok() + s1.join_ok()
+        };
+        assert ech.is_closed();
+        ech.close_drain(|move left: LinTicket| { let _ = lin_ticket_consume(move left); });
+        assert e_back <= 32u64 && Atomic.into_inner<u64>(move consumed) == 32u64;
+
+        // 5. ChanWait unregister drains pinned firer + waiters racing cancel against sends & close.
+        let cw_ch = Channel.unbounded<u64>();
+        let cw_p = cw_ch.ptr;
+        let cw_a = chan_addrs<u64>(cw_p);
+        let w = tw_alloc(1u32);
+        assert chan_wait_register<u64>(cw_p, w) == CHAN_WAIT_LINKED;
+        let hand = chan_with_lock<u64, u64>(cw_a, |move q: ChanQueue<u64>| -> (ChanQueue<u64>, u64) {
+            let h = chan_wait_claim_locked<u64>(mut q, CHAN_WAIT_ITEM);
+            if h != 0u64 { std.rt.cell_store_at<u64>(chan_wait_load(h).slot_a, 41u64) }
+            (q, h)
+        });
+        let fired = Atomic.new<u32>(0u32);
+        let (cw_st, fired_first) = scope {
+            let firer = fork { sog_assert_green(); chan_settle(cw_a, 15_000_000u64); fired.store(1u32, Ordering.Release); chan_wait_fire(hand); };
+            let st = chan_wait_unregister<u64>(cw_p, w);
+            let seen = fired.load(Ordering.Acquire);
+            let _ = std.tasks.Task.join(move firer);
+            (st, seen)
+        };
+        assert cw_st == CHAN_WAIT_ITEM && fired_first == 1u32 && tw_firing(w) == 0u32 && chan_wait_take<u64>(w) == 41u64;
+        let _ = Atomic.into_inner<u32>(move fired);
+        Channel.release<u64>(move cw_ch);
+        std.rt.cell_free(w);
+
+        // ChanWait race: 2 producers, 1 plain receiver, 2 ChanWait waiters racing cancel/sends/close.
+        for cap in [0u64, 4u64, 1u64] {
+            let rch = if cap == 0u64 { Channel.unbounded<u64>() } else { Channel.new<u64>(cap) };
+            let r_done = Atomic.new<u32>(0u32);
+            let r_per: u64 = 120u64;
+            let r_total: u64 = 2u64 * r_per;
+            let (got_cnt, got_sum, closes) = scope {
+                let p0 = fork { sog_assert_green(); for k in 0u64..r_per { assert rch.send(k + 1u64).is_ok() }; if r_done.fetch_add(1u32, Ordering.AcqRel) + 1u32 == 2u32 { rch.close(); } };
+                let p1 = fork { sog_assert_green(); for k in 0u64..r_per { assert rch.send(r_per + k + 1u64).is_ok() }; if r_done.fetch_add(1u32, Ordering.AcqRel) + 1u32 == 2u32 { rch.close(); } };
+                let plain = fork {
+                    sog_assert_green();
+                    let g: u64 = 0u64; let s: u64 = 0u64;
+                    loop {
+                        let next = try { Option<u64>.Some(rch.recv()?) } catch { ChannelClosed {} => Option<u64>.None };
+                        match next { Option.Some(v) => { g = g + 1u64; s = s + v; }, Option.None => break }
+                    }
+                    (g, s)
+                };
+                let w0 = fork {
+                    sog_assert_green();
+                    let wn = tw_alloc(1u32);
+                    let g: u64 = 0u64; let s: u64 = 0u64; let cl: u64 = 0u64; let round: u64 = 0u64;
+                    loop {
+                        tw_rearm(wn, 1u32);
+                        if chan_wait_register<u64>(rch.ptr, wn) == CHAN_WAIT_LINKED {
+                            std.rt.park_point(wn + TW_CLAIM, 0u32, .Some(50_000u64 + (round & 7u64) * 20_000u64));
+                        }
+                        let _ = tw_cancel(wn);
+                        let st = chan_wait_unregister<u64>(rch.ptr, wn);
+                        if st == CHAN_WAIT_ITEM { g = g + 1u64; s = s + chan_wait_take<u64>(wn); }
+                        else if st == CHAN_WAIT_CLOSED { cl = 1u64; break }
+                        round = round + 1u64;
+                    }
+                    assert tw_firing(wn) == 0u32;
+                    std.rt.cell_free(wn);
+                    (g, s, cl)
+                };
+                let w1 = fork {
+                    sog_assert_green();
+                    let wn = tw_alloc(1u32);
+                    let g: u64 = 0u64; let s: u64 = 0u64; let cl: u64 = 0u64; let round: u64 = 0u64;
+                    loop {
+                        tw_rearm(wn, 1u32);
+                        if chan_wait_register<u64>(rch.ptr, wn) == CHAN_WAIT_LINKED {
+                            std.rt.park_point(wn + TW_CLAIM, 0u32, .Some(50_000u64 + (round & 7u64) * 20_000u64));
+                        }
+                        let _ = tw_cancel(wn);
+                        let st = chan_wait_unregister<u64>(rch.ptr, wn);
+                        if st == CHAN_WAIT_ITEM { g = g + 1u64; s = s + chan_wait_take<u64>(wn); }
+                        else if st == CHAN_WAIT_CLOSED { cl = 1u64; break }
+                        round = round + 1u64;
+                    }
+                    assert tw_firing(wn) == 0u32;
+                    std.rt.cell_free(wn);
+                    (g, s, cl)
+                };
+                let _ = std.tasks.Task.join(move p0); let _ = std.tasks.Task.join(move p1);
+                let pl = plain.join_ok(); let r0 = w0.join_ok(); let r1 = w1.join_ok();
+                (pl.0 + r0.0 + r1.0, pl.1 + r0.1 + r1.1, r0.2 + r1.2)
+            };
+            assert rch.is_closed();
+            assert Channel.into_vec<u64>(move rch).len() == 0u64;
+            assert got_cnt == r_total && got_sum == r_total * (r_total + 1u64) / 2u64 && closes == 2u64;
+        }
+    }
+}
+
+test "on green: Vyukov ring FIFO/close/sealed/drain and Channel len/is_closed hammering & non-blocking" {
+    if !sog_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        // 1. Vyukov ring strict per-producer FIFO across concurrent mid-stream close.
+        for cap in [4u64, 64u64] {
+            let ch = Channel.new<u64>(cap);
+            let done_p = Atomic.new<u64>(0u64);
+            let ok = true;
+            scope {
+                let p0 = fork { sog_assert_green(); for i in 0u64..800u64 { if ch.send(i).is_err() { break } }; if done_p.fetch_add(1u64, Ordering.AcqRel) == 0u64 { ch.close(); } };
+                let p1 = fork { sog_assert_green(); for i in 0u64..800u64 { if ch.send((1u64 << 32u64) | i).is_err() { break } }; if done_p.fetch_add(1u64, Ordering.AcqRel) == 0u64 { ch.close(); } };
+                let p2 = fork { sog_assert_green(); for i in 0u64..800u64 { if ch.send((2u64 << 32u64) | i).is_err() { break } }; if done_p.fetch_add(1u64, Ordering.AcqRel) == 0u64 { ch.close(); } };
+                let expect: [u64; 3] = [0u64, 0u64, 0u64];
+                loop {
+                    let v: u64 = ch.recv() ?? break;
+                    let pid: u64 = v >> 32u64;
+                    let seq: u64 = v & 0xFFFF_FFFFu64;
+                    if pid >= 3u64 || seq != expect[pid] { ok = false }
+                    if pid < 3u64 { expect[pid] = seq + 1u64 }
+                }
+                let _ = std.tasks.Task.join(move p0); let _ = std.tasks.Task.join(move p1); let _ = std.tasks.Task.join(move p2);
+                assert ok && (expect[0] == 800u64 || expect[1] == 800u64 || expect[2] == 800u64);
+            }
+            let _ = Atomic.into_inner<u64>(move done_p);
+            assert Channel.into_vec<u64>(move ch).len() == 0u64;
+        }
+
+        // 2. Vyukov ring close while producer paused + sealed recv_timeout(0) + drain fast path.
+        let ch_p = Channel.new<u64>(2u64);
+        let rp = chan_ring_ptr<u64>(ch_p.ptr);
+        if rp != 0u64 {
+            let vo = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed);
+            let s0 = rp + RING_SLOTS_OFF;
+            std.rt.atomic_store_at<u64>(rp + RING_TAIL_OFF, 1u64, Ordering.SeqCst);
+            assert ch_p.try_send(22u64).is_ok();
+            scope {
+                let closer = fork { sog_assert_green(); ch_p.close(); };
+                let pw = Atomic.new<u32>(0u32);
+                let sealed = false;
+                for _ in 0u64..500u64 {
+                    if (std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire) & RING_SLOW_BIT) != 0u64 { sealed = true; break }
+                    std.rt.park_point(atomic_addr_of(pw), 0u32, .Some(1_000_000u64));
+                }
+                let _ = Atomic.into_inner<u32>(move pw);
+                assert sealed && ch_p.len() == 2u64;
+                assert ch_p.recv_timeout(0u64) is Result.Err(RecvTimeoutError.Timeout);
+                assert ch_p.recv_timeout(2_000_000u64) is Result.Err(RecvTimeoutError.Timeout);
+                std.rt.cell_store_at<u64>(s0 + vo, 11u64);
+                std.rt.atomic_store_at<u64>(s0, 1u64, Ordering.Release);
+                let _ = std.tasks.Task.join(move closer);
+            }
+            assert ch_p.is_closed() && ch_p.recv_timeout(0u64) is Result.Ok(11u64) && ch_p.recv_timeout(0u64) is Result.Ok(22u64);
+        }
+        let _ = Channel.into_vec<u64>(move ch_p);
+
+        let ch_d = Channel.new<u64>(2u64);
+        assert ch_d.try_send(10u64).is_ok() && ch_d.try_send(20u64).is_ok();
+        let sent_third = Atomic.new<u64>(0u64);
+        scope {
+            let tx = fork { sog_assert_green(); sent_third.store(if ch_d.send(30u64).is_ok() { 1u64 } else { 2u64 }, Ordering.Release); };
+            let pw = Atomic.new<u32>(0u32);
+            std.rt.park_point(atomic_addr_of(pw), 0u32, .Some(1_000_000u64));
+            let _ = Atomic.into_inner<u32>(move pw);
+            let out: Vec<u64> = Vec.new<u64>();
+            let n = ch_d.drain(mut out);
+            let _ = std.tasks.Task.join(move tx);
+            assert n >= 2u64 && out[0] == 10u64 && out[1] == 20u64;
+            if n == 2u64 { assert ch_d.try_recv() is Result.Ok(30u64) } else { assert n == 3u64 && out[2] == 30u64 }
+        }
+        assert Atomic.into_inner<u64>(move sent_third) == 1u64;
+        let _ = Channel.into_vec<u64>(move ch_d);
+
+        // 3. Concurrent len/is_closed hammering on cap=1 and cap=4 (with observer green_yield).
+        let total: u64 = 1500u64;
+        for cap in [1u64, 4u64] {
+            let hch = Channel.new<u64>(cap);
+            let ready = WaitFlag.new();
+            let stop = Atomic.new<u32>(0u32);
+            let bad_len = Atomic.new<u32>(0u32);
+            let regressed = Atomic.new<u32>(0u32);
+            let saw_closed = Atomic.new<u32>(0u32);
+            let rx_ok = Atomic.new<u32>(0u32);
+            scope {
+                let rx = fork {
+                    sog_assert_green();
+                    let expect: u64 = 0u64; let ok = true;
+                    loop {
+                        let v: u64 = hch.recv() ?? break;
+                        if v != expect { ok = false }
+                        expect = expect + 1u64;
+                    }
+                    if ok && expect == total { rx_ok.store(1u32, Ordering.Release); }
+                };
+                let obs = fork {
+                    sog_assert_green();
+                    let prev_closed = false; let closed_checks: u64 = 0u64;
+                    loop {
+                        if hch.len() > cap { bad_len.store(1u32, Ordering.Release); }
+                        let c = hch.is_closed();
+                        ready.notify_all();
+                        if prev_closed && !c { regressed.store(1u32, Ordering.Release); }
+                        if c { prev_closed = true; closed_checks = closed_checks + 1u64; }
+                        let _ = std.rt.green_yield();
+                        if closed_checks >= 32u64 && stop.load(Ordering.Acquire) != 0u32 { break }
+                    }
+                    if prev_closed { saw_closed.store(1u32, Ordering.Release); }
+                };
+                assert ready.wait_timeout(5_000_000_000u64);
+                for i in 0u64..total { assert hch.send(i).is_ok() }
+                hch.close();
+                stop.store(1u32, Ordering.Release);
+                let _ = std.tasks.Task.join(move rx);
+                let _ = std.tasks.Task.join(move obs);
+            }
+            WaitFlag.close(move ready);
+            assert Atomic.into_inner<u32>(move bad_len) == 0u32 && Atomic.into_inner<u32>(move regressed) == 0u32;
+            assert Atomic.into_inner<u32>(move saw_closed) == 1u32 && Atomic.into_inner<u32>(move rx_ok) == 1u32;
+            let _ = Channel.into_vec<u64>(move hch);
+        }
+
+        // 4. len and is_closed do not block while queue mutex is held (ring cap=4 and non-ring cap=3).
+        let rch = Channel.new<u64>(4u64);
+        assert rch.try_send(11u64).is_ok() && rch.try_send(22u64).is_ok();
+        if chan_ring_ptr<u64>(rch.ptr) != 0u64 {
+            let locked = Atomic.new<u32>(0u32);
+            let release = Atomic.new<u32>(0u32);
+            let la = atomic_addr_of(locked); let ra = atomic_addr_of(release);
+            scope {
+                let holder = fork { sog_hold_chan_lock_until(chan_addrs<u64>(rch.ptr), la, ra) };
+                sog_wait_u32_ge(la, 1u32);
+                assert rch.len() == 2u64 && !rch.is_closed();
+                release.store(1u32, Ordering.Release);
+                std.rt.wake_all_u32(ra);
+                let _ = std.tasks.Task.join(move holder);
+            }
+            let _ = Atomic.into_inner<u32>(move locked);
+            let _ = Atomic.into_inner<u32>(move release);
+        }
+        assert Channel.into_vec<u64>(move rch).len() == 2u64;
+
+        let qch = Channel.new<u64>(3u64);
+        assert qch.try_send(33u64).is_ok();
+        let qlocked = Atomic.new<u32>(0u32);
+        let qrelease = Atomic.new<u32>(0u32);
+        let qla = atomic_addr_of(qlocked); let qra = atomic_addr_of(qrelease);
+        scope {
+            let holder = fork { sog_hold_chan_lock_until(chan_addrs<u64>(qch.ptr), qla, qra) };
+            sog_wait_u32_ge(qla, 1u32);
+            assert !qch.is_closed();
+            qrelease.store(1u32, Ordering.Release);
+            std.rt.wake_all_u32(qra);
+            let _ = std.tasks.Task.join(move holder);
+        }
+        let _ = Atomic.into_inner<u32>(move qlocked);
+        let _ = Atomic.into_inner<u32>(move qrelease);
+        assert Channel.into_vec<u64>(move qch).len() == 1u64;
+    }
+}
