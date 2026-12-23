@@ -46,12 +46,29 @@ The three planned runs differed so much that more followed. p99 above 100 ms, in
 | The same, p99.9 | 1.04 [0.36–1.55] | 1.05 [1.02–1.08] |
 | One run with a 6 s window on a calm machine | 0.08 | |
 
-**The cause of the late runs is unknown, and a fault in `GreenTasks` is not ruled out.** In the run with
-126 ms the server waited for a CPU for only 11 ms of 10 s, and the client never paused for more than
-0.12 ms. The core's second thread was 14 % busy. 73,957 requests were more than 2 ms late, due between
-2.5 s and the end of the window. In the run with 38 ms the second thread was 1 % busy.
+In the run with 126 ms the server waited for a CPU for only 11 ms of 10 s, and the client sent requests that
+were free to go at most 0.23 ms late. The core's second thread was 14 % busy. In the run with 38 ms it was 1 % busy.
 
-Pausing the server on purpose did not reproduce it. After 30 ms (two runs each) the last late request was
+**The cause is a small reserve, not work that the scheduler left lying.** Later runs kept a record in the
+server every 5 ms (local, not in this repository). It shows:
+
+- In a late stretch the server never slept, and no timer or event was passed over. Every request simply cost
+  more: about 20 µs of the core instead of the 13.3 µs at full load on a calm machine. At 50,000/s there are
+  20 µs for each request, so the queue grew for as long as that lasted.
+- It can be produced on purpose. With `wait-50k-sib`, 1.5 s of memory-heavy work on the second thread of the
+  server's core, both runs were late for requests due from 1.9 to 3.6 s, by up to 86 and 94 ms.
+- That work takes a quarter of the capacity: 56,000 to 57,000 instead of 73,000 to 75,000 requests per second
+  (`wait-open-sib`, three runs). With `wait-40k-sib` 3 requests of 400,000 were late (one run, p99 0.14 ms).
+- Most late stretches that nobody caused lie where other programs used that second thread or the CPUs that
+  share its cache. How each of these contributes was not measured apart.
+- Go needs 10.6 µs of CPU per request in these runs and `GreenTasks` 13.0 to 13.2, so Go has more reserve. It is not immune: one
+  of two runs at 60,000/s had a p99 of 10 ms, and one of two at 50,000/s 92 ms, when the second thread was busy
+  for longer.
+
+The planned run with 38 ms stays unexplained: the second thread was only 1 % busy, and there is no record of
+that run. Work in the shared cache could have caused it, but that was not tested on its own.
+
+Pausing the server on purpose gave shorter stretches. After 30 ms (two runs each) the last late request was
 due 0.33 to 0.34 s after the first with `GreenTasks` and 0.6 to 0.7 s with Go, after 100 ms (one run
 each) 0.8 s and 1.3 s.
 
@@ -106,8 +123,8 @@ calculated from the 4,683 MiB/s of `down`. The single sends were not measured.
 **Continue, with fixes:**
 
 1. Fewer system calls per socket wait ([#23](https://github.com/pkieltyka/blood/issues/23)). 80 % of Go needs about 7 % less CPU per small request.
-2. Find the cause of the late `wait-50k` runs ([#36](https://github.com/pkieltyka/blood/issues/36)): repeat the load until it happens, with a trace of the
-   server's waits and timers. Nothing here shows that the first fix would help.
+2. Make a request cheaper, which gives the reserve that the late `wait-50k` runs lack
+   ([#36](https://github.com/pkieltyka/blood/issues/36)), and repeat `wait-50k-sib` after each step.
 3. Find the cause of the extra CPU in the fork and mutex programs ([#35](https://github.com/pkieltyka/blood/issues/35)).
 
 Then measure the missed limits again. New clients under load have no limit in the plan, but Go answers
