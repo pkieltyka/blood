@@ -4,9 +4,11 @@
 [issue #5](https://github.com/pkieltyka/blood/issues/5). What each load does is in [README.md](README.md).
 
 AMD Ryzen 9 7950X, Linux 7.3.9, `blood` 0.0.19 (#80086cc5) with `--release` and `BLOOD_STD_STORE=0`,
-`go build` without flags. Warm-up 3 s, window 10 s, a fresh server for each point, points in random
-order. Medians, with the smallest and the largest run in brackets: five runs for the one-core echo and
-`new` points, three for the others. Every reply was checked; none was wrong or missing.
+`go build` without flags. The runner of the planned runs is 34ee49660ca81fd7a9a0793ed49a35f9e27458a5;
+the extra `wait-50k` runs used the one in this commit. Warm-up 3 s, window 10 s, a fresh server for
+each point, points in random order. Medians, with the smallest and the largest run in brackets: five
+runs for the one-core echo and `new` points, three for the others. Every reply was checked; none was
+wrong or missing.
 
 | Load | | GreenTasks, one core | Go, `GOMAXPROCS=1` | Go, eight cores |
 |---|---|---|---|---|
@@ -18,7 +20,6 @@ order. Medians, with the smallest and the largest run in brackets: five runs for
 | `wait-50k` | p99 above 100 ms, ms | 7.96 [1.27–38.3] | 0.34 [0.10–4.51] | 0.31 [0.24–0.37] |
 | | p99.9 above 100 ms, ms | 11.8 [3.65–40.4] | 1.08 [1.07–13.6] | 1.05 [1.01–1.58] |
 | | server CPU time per request, µs | 12.6 | 10.3 | 15.7 |
-| `wait-50k`, calm machine | p99, p99.9 above 100 ms, ms | 0.08, 1.04 | 0.09, 1.05 | |
 | `short` | server CPU time per connection, µs | 26.4 [26.4–27.6] | 28.0 [27.2–28.8] | 36.0 [35.6–37.6] |
 | | p99, p99.9, ms | 0.05, 0.21 | 0.05, 0.36 | 0.06, 0.07 |
 | `new` | last first reply, ms | 139 [129–145] | 34.7 [31.7–35.8] | 28.4 [24.5–34.6] |
@@ -32,9 +33,27 @@ order. Medians, with the smallest and the largest run in brackets: five runs for
 `PoolTasks` on eight cores: `echo-104` 1,139 [1,088–1,157] thousand replies/s, a lower bound too;
 `short` 28.8 µs per connection, p99 0.05 ms.
 
-The calm row is six more pairs of runs, made later because the first three differed so much. In three
-pairs between the two sets, on a busy machine, `GreenTasks` had a p99 of 0.10, 0.77 and 126 ms and Go
-of 0.40, 0.47 and 0.64 ms.
+## All runs of `wait-50k` on one core
+
+The three planned runs differed so much that more followed. p99 above 100 ms, in ms:
+
+| Runs | GreenTasks | Go, `GOMAXPROCS=1` |
+|---|---|---|
+| Planned, three | 1.27, 7.96, 38.3 | 0.10, 0.34, 4.51 |
+| Three pairs on a busy machine | 0.10, 0.77, 126 | 0.40, 0.47, 0.64 |
+| Two pairs, a busy loop on the core's second thread for 1 s | 0.08, 3.97 | 0.58, 0.59 |
+| Six pairs on a calm machine, median [range] | 0.08 [0.08–0.49] | 0.09 [0.07–0.17] |
+| The same, p99.9 | 1.04 [0.36–1.55] | 1.05 [1.02–1.08] |
+| One run with a 6 s window on a calm machine | 0.08 | |
+
+**The cause of the late runs is unknown, and a fault in `GreenTasks` is not ruled out.** In the run with
+126 ms the server waited for a CPU for only 11 ms of 10 s, and the client never paused for more than
+0.12 ms. The core's second thread was 14 % busy. 73,957 requests were more than 2 ms late, due between
+2.5 s and the end of the window. In the run with 38 ms the second thread was 1 % busy.
+
+Pausing the server on purpose did not reproduce it. After 30 ms (two runs each) the last late request was
+due 0.33 to 0.34 s after the first with `GreenTasks` and 0.6 to 0.7 s with Go, after 100 ms (one run
+each) 0.8 s and 1.3 s.
 
 ## The standard library before and after, under PoolTasks
 
@@ -42,13 +61,21 @@ Before is upstream's 60c24dd17b52511a87640942ba29cc56fb86b732. The two `std` are
 
 | Program | CPU time | 95 % interval |
 |---|---|---|
-| Echo server, 64 connections, one core, five runs each | 9.3 µs per reply before and after | |
+| Echo server, 64 connections, one core, five runs each | 6.6 µs per reply before and after | |
+| The same, everything on that core | 9.3 µs per reply before and after | |
 | `scheduler-eval` w2, fork and join | +4.6 % | +2.8 to +7.1 % |
 | `scheduler-eval` w6, mutex | +6.8 % | +2.6 to +10.2 % |
 | `scheduler-eval` w8, many forks | +0.9 % | −2.1 to +2.9 % |
 | `scheduler-eval` w4, channel | −13 % | −28 to +16 % |
 
-The four workloads ran 200 times each on four cores. The intervals come from resampling those runs.
+The four workloads ran 200 times each on four cores, in the order before, now, now, before. The
+intervals come from resampling those runs. The cause of the two increases is unknown. The program is
+`bench.sched.main` from `bench/scheduler-eval/blood`, built with each `std` as README.md describes for
+`pool-before` and `pool-now`:
+
+```sh
+BLOOD_THREADS=4 taskset -c 2-5 sched-before w2 pool 4    # and sched-now; w4, w6, w8
+```
 
 ## Limits
 
@@ -57,6 +84,31 @@ The four workloads ran 200 times each on four cores. The intervals come from res
   show queueing at full load and not what a client with a fixed rate would see.
 - In `wait-open` Go kept a wave of requests together and left 40 % of its core idle. The replies per
   second there are not Go's capacity.
+- `short` costs the same in both one-core servers: the ranges overlap, and the difference is a few clock ticks.
 - `short` runs at 2,500 connections/s, far below what either server can take. Its maximum is not measured.
 - `quiet` and `mixed` use 1,000 connections, not the 9,999 of the plan.
 - The network had no connection tracking. Memory is the server process's own, without the kernel's socket buffers.
+
+## The plan's limits, and a recommendation
+
+| Limit, one core against Go with `GOMAXPROCS=1` | Result | |
+|---|---|---|
+| 10,000 connections, at most 256 MiB added | 47 MiB added, no errors | passed |
+| `wait-50k`: p99 and p99.9 at most 2 ms late | 7.96 and 11.8 ms in the planned runs, 0.08 and 1.04 ms on a calm machine | missed; passed only when calm |
+| Small requests: at least 80 % of Go | 74 % with 104 and with 1,000 connections | missed |
+| Short connections at full load: at least 80 % of Go | not measured | untested |
+| Quiet clients beside a download: p99 at most 1.8 ms and below Go's | 0.63 ms, Go 24.2 ms | passed |
+| Programs without `GreenTasks`: at most 2 % more CPU | none in the echo server, +4.6 % and +6.8 % in two small programs | missed in part |
+
+The 1.8 ms are the p99 of `quiet`, 0.05 ms, and the time of 128 sends of 64 KiB, 1.7 ms. That time is
+calculated from the 4,683 MiB/s of `down`. The single sends were not measured.
+
+**Continue, with fixes:**
+
+1. Fewer system calls per socket wait ([#23](https://github.com/pkieltyka/blood/issues/23)). 80 % of Go needs about 7 % less CPU per small request.
+2. Find the cause of the late `wait-50k` runs ([#36](https://github.com/pkieltyka/blood/issues/36)): repeat the load until it happens, with a trace of the
+   server's waits and timers. Nothing here shows that the first fix would help.
+3. Find the cause of the extra CPU in the fork and mutex programs ([#35](https://github.com/pkieltyka/blood/issues/35)).
+
+Then measure the missed limits again. New clients under load have no limit in the plan, but Go answers
+the last one four times sooner; that comes after these three.
