@@ -3730,7 +3730,7 @@ pub fn green_helpers_ensure() -> u64 {
     std.rt.atomic_store_at<u64>(table + GTBL_HELPERS_ARR_OFF, arr, std.sync.Ordering.Release);
     let created_count: u64 = 0u64;
     for i in 0..want {
-        if !shared_budget_try_reserve(page) { break }
+        if !shared_budget_try_reserve_carrier(page) { break }
         let cell = GreenCreatedCell { created: 0u64 };
         let created_a: u64 = green_created_cell_addr(cell);
         let fail_at: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_HELPER_SPAWN_OFF, std.sync.Ordering.Relaxed);

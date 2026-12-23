@@ -3976,6 +3976,54 @@ test "green helpers: thread creation failure, sched failure, tight budget, and f
     })
     assert st_latch == 0i32
 
+    // C3. Budget 6, width 8: helpers stop at pool_cap_for_budget(6) = 4 (3 helpers), leaving the
+    //     2-unit OffPoolTasks margin so an OffPoolTasks job runs on its own thread and never hangs
+    //     waiting for its caller's next step. Also verify existing `used` units count against the cap.
+    let (st_margin, msg_margin) = green_test_child(|| -> () {
+        green_test_reset_child_env("8")
+        let _ = rt_sanitize_flags()
+        let page: u64 = pool_page()
+        assert page != 0u64 && pool_state() == POOL_IDLE
+        std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 6u64, std.sync.Ordering.SeqCst)
+        assert green_helpers_ensure() == 3u64
+        assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst) == 3u64
+        let me: u64 = pool_tid()
+        let go = SpikeProbe {}
+        let go_a: u64 = spike_probe_addr(go)
+        let job_tid: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+            scope {
+                let h = fork {
+                    while std.rt.atomic_load_at<u32>(go_a, std.sync.Ordering.Acquire) == 0u32 {
+                        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+                    }
+                    pool_tid()
+                }
+                std.rt.atomic_store_at<u32>(go_a, 1u32, std.sync.Ordering.Release)
+                std.tasks.Task.join_ok(move h)
+            }
+        }
+        assert job_tid != 0u64 && job_tid != me
+    })
+    if st_margin != 0i32 {
+        provide { std.os.Libc } { std.os.write_stderr(msg_margin) }
+    }
+    assert st_margin == 0i32
+
+    let (st_used, _) = green_test_child(|| -> () {
+        green_test_reset_child_env("8")
+        let _ = rt_sanitize_flags()
+        let page: u64 = pool_page()
+        assert page != 0u64 && pool_state() == POOL_IDLE
+        std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 6u64, std.sync.Ordering.SeqCst)
+        // Simulate 2 already-running pool threads (`used == 2`); only 1 helper fits under cap 4.
+        assert shared_budget_try_reserve(page)
+        assert shared_budget_try_reserve(page)
+        assert green_helpers_ensure() == 1u64
+        assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst) == 3u64
+        pool_budget_release(page, 2u64)
+    })
+    assert st_used == 0i32
+
     // D. Failed array allocation gives 0 and wakes a waiting second caller parked on state 1.
     let (st_arr, _) = green_test_child(|| -> () {
         green_test_reset_child_env("4")
@@ -4369,8 +4417,8 @@ test "green helpers: fork wipes helpers, ample budget starts fresh helpers, exha
         let _ = rt_sanitize_flags()
         let outer_page: u64 = pool_page()
         assert outer_page != 0u64 && pool_state() == POOL_IDLE
-        // Seed explicit ample budget (>= 7: slot 0 + 3 parent helpers + 3 child helpers) independent of host limits.
-        std.rt.atomic_store_at<u64>(outer_page + BLK_BUDGET_OFF, 8u64, std.sync.Ordering.SeqCst)
+        // Seed explicit ample budget (pool_cap_for_budget(10) = 8 >= 7: slot 0 + 3 parent + 3 child helpers).
+        std.rt.atomic_store_at<u64>(outer_page + BLK_BUDGET_OFF, 10u64, std.sync.Ordering.SeqCst)
         assert green_helpers_ensure() == 3u64
         let (cst, _) = green_test_child(|| -> () {
             let page: u64 = pool_page()

@@ -2426,6 +2426,26 @@ pub fn shared_budget_try_reserve(page: u64) -> bool {
     }
 }
 
+/// Atomically reserves one detached OS-thread slot in `BLK_BUDGET_USED_OFF` while staying within
+/// `pool_cap_for_budget(budget)` (leaving the 2-unit `std.rt.OffPoolTasks` margin intact whenever
+/// `budget >= 6`, and unlimited when `budget == 0`). Never takes over a retired thread's unit so
+/// a helper carrier cannot capture a retired `OffPoolTasks` worker's margin unit.
+@overflow(wrap)
+priv fn shared_budget_try_reserve_carrier(page: u64) -> bool {
+    if page == 0 { return true }
+    let budget: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.SeqCst);
+    let cap: u64 = if budget == 0 { 0 } else { pool_cap_for_budget(budget) };
+    loop {
+        let used: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst);
+        if cap != 0 && used + 1 >= cap { return false }
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            page + BLK_BUDGET_USED_OFF, used, used + 1,
+            std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed,
+        );
+        if won { return true }
+    }
+}
+
 /// Drops one unit from `BLK_BUDGET_USED_OFF` (saturating at `0`) without notifying anyone: only
 /// [[pool_budget_release_woke]] calls it, which notifies once afterwards.
 @overflow(wrap)
