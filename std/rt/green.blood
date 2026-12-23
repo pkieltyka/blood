@@ -40,6 +40,9 @@ priv const GREEN_FREE_KEEP_MAX: u64 = 64u64;
 priv const GREEN_DEFAULT_MAX_MAP_COUNT: u64 = 65530u64;
 /// Linux `MADV_GUARD_INSTALL` (since Linux 6.13): guard pages with zero extra VMAs.
 priv const GREEN_MADV_GUARD_INSTALL: i32 = 102i32;
+/// Linux `MADV_WIPEONFORK` (since Linux 4.14): zero the parking table in forked children so no
+/// child can spin on a bucket lock held by another thread at `fork()` time.
+priv const GREEN_MADV_WIPEONFORK: i32 = 18i32;
 /// VMA budget charge per slab with `MADV_GUARD_INSTALL` vs. `mprotect(PROT_NONE)`.
 priv const GREEN_SLAB_COST_GUARD_MADV: u64 = 1u64;
 priv const GREEN_SLAB_COST_MPROTECT: u64 = 128u64;
@@ -52,10 +55,13 @@ priv const GREEN_MEMBARRIER_CMD_GLOBAL: i64 = 1i64;
 priv const GREEN_PROC_EINTR_MAX: u64 = 16u64;
 priv const GREEN_PROC_STATUS_MAX_BYTES: u64 = 65536u64;
 
-/// Pool-page green line (`POOL_HOOK_OFF + 1024 = 48128`, within `POOL_PAGE_BYTES = 49152`).
+/// Pool-page green line (`GREEN_LINE_OFF = POOL_HOOK_OFF + 1024 = 48128`, defined in `mem.blood`).
 /// Untouched by pool startup; holds process-wide green publication words (line 0), stack-slab
 /// probes & VMA mapping budget (line 1), and test-only fault-injection knobs (line 2).
-pub const GREEN_LINE_OFF: u64 = POOL_HOOK_OFF + 1024u64;
+priv const GREEN_SLOT_FP_OFF: u64 = GREEN_LINE_OFF + 0u64;
+priv const GREEN_SLOT_RT_OFF: u64 = GREEN_LINE_OFF + 8u64;
+priv const GREEN_TABLE_OFF: u64 = GREEN_LINE_OFF + 24u64;
+priv const GREEN_PUB_STATE_OFF: u64 = GREEN_LINE_OFF + 32u64;
 priv const GREEN_GUARD_MODE_OFF: u64 = GREEN_LINE_OFF + 64u64;
 priv const GREEN_MAP_LIMIT_OFF: u64 = GREEN_LINE_OFF + 72u64;
 priv const GREEN_MAP_USED_OFF: u64 = GREEN_LINE_OFF + 80u64;
@@ -65,6 +71,46 @@ priv const GREEN_FAULT_GETCTX_OFF: u64 = GREEN_LINE_OFF + 136u64;
 priv const GREEN_FAULT_SETCTX_OFF: u64 = GREEN_LINE_OFF + 144u64;
 priv const GREEN_FAULT_MAP_LIMIT_OFF: u64 = GREEN_LINE_OFF + 152u64;
 priv const GREEN_FAULT_NO_GUARD_MADV_OFF: u64 = GREEN_LINE_OFF + 160u64;
+priv const GREEN_FAULT_MEMBARRIER_OFF: u64 = GREEN_LINE_OFF + 168u64;
+priv const GREEN_FAULT_IDLE_HOOK_OFF: u64 = GREEN_LINE_OFF + 176u64;
+priv const GREEN_FAULT_WAKE_HOOK_OFF: u64 = GREEN_LINE_OFF + 184u64;
+priv const GREEN_FAULT_WIPEONFORK_OFF: u64 = GREEN_LINE_OFF + 192u64;
+
+/// Publication states stored in `GREEN_PUB_STATE_OFF` (low 2 bits = tag; while `GREEN_PUB_PUBLISHING`,
+/// upper bits carry the publishing process's `getpid()` so a child forked mid-publication detects
+/// the vanished publisher, marks `GREEN_PUB_FAILED` in its private pool page, and keeps green off).
+priv const GREEN_PUB_TAG_MASK: u64 = 3u64;
+priv const GREEN_PUB_UNSET: u64 = 0u64;
+priv const GREEN_PUB_PUBLISHING: u64 = 1u64;
+priv const GREEN_PUB_READY: u64 = 2u64;
+priv const GREEN_PUB_FAILED: u64 = 3u64;
+
+/// Process-wide parking table (`GreenTable`, allocated once via its own `mmap` and never freed):
+/// 256 cache-line-aligned parking buckets (16 KiB) + 64 cache-line-aligned completion sequence
+/// words (4 KiB) + 1 page holding the recycled `GreenSched` free-list lock and head (4 KiB;
+/// total 24 KiB = 6 pages, exact page multiple).
+///
+/// Invariant: all-zero bytes MUST remain the valid empty state of every field in `GreenTable`
+/// (free bucket spinlocks, empty bucket lists, zeroed completion sequence words, unlocked empty
+/// `GreenSched` recycle free list). The mapping is marked `MADV_WIPEONFORK` so a child created by
+/// `fork()` sees a freshly zeroed table and never spins on a bucket or recycle lock held by
+/// another parent thread. Do not add fields whose empty/initial state is non-zero.
+priv const GREEN_BUCKETS: u64 = 256u64;
+priv const GREEN_BUCKET_STRIDE: u64 = 64u64;
+priv const GBKT_LOCK: u64 = 0u64;
+priv const GBKT_HEAD: u64 = 8u64;
+priv const GBKT_TAIL: u64 = 16u64;
+priv const GREEN_COMP_SLOTS: u64 = 64u64;
+priv const GREEN_COMP_STRIDE: u64 = 64u64;
+priv const GTBL_BUCKETS_OFF: u64 = 0u64;
+priv const GTBL_COMP_OFF: u64 = GREEN_BUCKETS * GREEN_BUCKET_STRIDE;
+/// Process-wide recycled `GreenSched` free list inside the `MADV_WIPEONFORK` table (`GreenSched`
+/// records are never freed so late remote notifications to `GSCHED_SLEEP_SEQ` remain benign
+/// spurious wakes, and a forked child sees an unlocked empty free list).
+priv const GTBL_RECYCLE_OFF: u64 = GTBL_COMP_OFF + GREEN_COMP_SLOTS * GREEN_COMP_STRIDE;
+priv const GTBL_RECYCLE_LOCK: u64 = GTBL_RECYCLE_OFF + 0u64;
+priv const GTBL_RECYCLE_HEAD: u64 = GTBL_RECYCLE_OFF + 8u64;
+priv const GTBL_BYTES: u64 = GTBL_RECYCLE_OFF + 4096u64;
 
 /// Scratch `ucontext_t` storage used in place on first task dispatch (1024 bytes).
 priv const GREEN_UCONTEXT_BYTES: u64 = 1024u64;
@@ -79,14 +125,12 @@ priv const UC_REG_RCX: u64 = 152u64;
 priv const UC_REG_RSP: u64 = 160u64;
 priv const UC_REG_RIP: u64 = 168u64;
 
-/// Green hook operations dispatched through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, req)`.
-priv const GREEN_OP_YIELD: u64 = 1u64;
-
-/// Task lifecycle states.
+/// Task lifecycle states (stored atomically in `GTASK_STATE`).
 priv const GREEN_TASK_NEW: u64 = 0u64;
 priv const GREEN_TASK_RUNNING: u64 = 1u64;
 priv const GREEN_TASK_READY: u64 = 2u64;
-priv const GREEN_TASK_DONE: u64 = 3u64;
+priv const GREEN_TASK_PARKED: u64 = 3u64;
+priv const GREEN_TASK_DONE: u64 = 4u64;
 
 /// Out-of-band stack slab metadata (`GreenSlab`: 32-byte header + 64 16-byte `GreenStackSlot`s).
 /// Storing free-list links out of band lets `MADV_DONTNEED` zero stack bodies without clobbering links.
@@ -138,7 +182,25 @@ priv const GTASK_STATE: u64 = 312u64;
 priv const GTASK_NEXT: u64 = 320u64;
 priv const GTASK_ARENA_FREE: u64 = 328u64;
 priv const GTASK_SAVED: u64 = 336u64;
-priv const GTASK_BYTES: u64 = 336u64 + GREEN_STATE_BYTES;
+/// Set to `1` on cooperative `green_yield`, `0` when parking via `green_park_switch`.
+priv const GTASK_YIELDED: u64 = 512u64;
+/// Embedded wait node (protected by the parking bucket's spinlock while `GTASK_WAIT_LINKED == 1`).
+priv const GTASK_WAIT_ADDR: u64 = 520u64;
+priv const GTASK_WAIT_BUCKET: u64 = 528u64;
+priv const GTASK_WAIT_PREV: u64 = 536u64;
+priv const GTASK_WAIT_NEXT: u64 = 544u64;
+priv const GTASK_WAIT_LINKED: u64 = 552u64;
+/// Lock-free MPSC inbox next link (used by remote wakers pushing into the owning carrier's inbox).
+priv const GTASK_INBOX_NEXT: u64 = 560u64;
+/// Min-heap index + 1 (`0` = not in timer heap) and monotonic ns deadline (`0` = no timer).
+priv const GTASK_TIMER_IDX: u64 = 568u64;
+priv const GTASK_TIMER_DEADLINE: u64 = 576u64;
+/// Non-zero for a carrier's embedded root waiter record (runs on the OS thread's stack).
+priv const GTASK_IS_ROOT: u64 = 584u64;
+/// Set to `1` by `green_timers_fire_due` when a task's timer expires and wins the unlink race;
+/// cleared before each park so `green_park_point_hook` recognizes timeout without re-reading the clock.
+priv const GTASK_TIMED_OUT: u64 = 592u64;
+priv const GTASK_BYTES: u64 = 608u64;
 
 /// `GreenSched` byte layout (16-byte aligned; scheduler `jmp_buf` sits at offset 0).
 priv const GSCHED_JMP: u64 = 0u64;
@@ -158,12 +220,32 @@ priv const GSCHED_SLAB_COUNT: u64 = 344u64;
 priv const GSCHED_FREE_STACKS: u64 = 352u64;
 priv const GSCHED_FREE_COUNT: u64 = 360u64;
 priv const GSCHED_STEPS: u64 = 368u64;
-/// Non-zero while `green_sched_run_all` is active on this scheduler (prevents re-entry from its own tasks).
+/// Non-zero while the scheduler loop is active on this carrier (prevents re-entry from its own tasks).
 priv const GSCHED_RUNNING: u64 = 376u64;
 priv const GSCHED_ROOT_STATE: u64 = 384u64;
 priv const GSCHED_SCHED_STATE: u64 = 384u64 + GREEN_STATE_BYTES;
 priv const GSCHED_UCONTEXT: u64 = 384u64 + GREEN_STATE_BYTES + GREEN_STATE_BYTES;
-priv const GSCHED_BYTES: u64 = GSCHED_UCONTEXT + GREEN_UCONTEXT_BYTES;
+/// Lock-free MPSC inbox head (`u64` Treiber stack of tasks woken by remote threads).
+priv const GSCHED_INBOX_HEAD: u64 = GSCHED_UCONTEXT + GREEN_UCONTEXT_BYTES;
+/// Carrier idle sleep sequence (`u32` futex word bumped `SeqCst` + `wake_one_u32_raw` on remote push).
+priv const GSCHED_SLEEP_SEQ: u64 = GSCHED_INBOX_HEAD + 8u64;
+/// Number of live (spawned, not yet disposed) tasks owned by this scheduler.
+priv const GSCHED_LIVE_TASKS: u64 = GSCHED_INBOX_HEAD + 16u64;
+/// Count of idle kernel `park_u32_raw` entries (observable by deterministic wake-after-switch tests).
+priv const GSCHED_IDLE_WAITS: u64 = GSCHED_INBOX_HEAD + 24u64;
+/// Owner OS thread id (`pool_tid()`); spawning, running, or destroying from another thread traps.
+priv const GSCHED_OWNER_TID: u64 = GSCHED_INBOX_HEAD + 32u64;
+/// Intrusive link on the process-wide `GREEN_SCHED_FREE_HEAD_OFF` recycle list.
+priv const GSCHED_RECYCLE_NEXT: u64 = GSCHED_INBOX_HEAD + 40u64;
+/// Carrier-local timer binary min-heap (`arr` of `u64` task pointers, `len`, `cap`).
+priv const GSCHED_TIMER_ARR: u64 = GSCHED_INBOX_HEAD + 48u64;
+priv const GSCHED_TIMER_LEN: u64 = GSCHED_INBOX_HEAD + 56u64;
+priv const GSCHED_TIMER_CAP: u64 = GSCHED_INBOX_HEAD + 64u64;
+/// Persisted resume counter since last inbox/timer poll so root yield loops also poll every 64 resumes.
+priv const GSCHED_SINCE_POLL: u64 = GSCHED_INBOX_HEAD + 72u64;
+/// Embedded `GreenTask` record for the carrier's root waiter (16-byte aligned).
+priv const GSCHED_ROOT_TASK: u64 = GSCHED_INBOX_HEAD + 80u64;
+priv const GSCHED_BYTES: u64 = GSCHED_ROOT_TASK + GTASK_BYTES;
 
 /// Byte `i` of `"x86_Thread_features:"` (length 20), used by [[green_shstk_scan_step]].
 priv fn green_shstk_prefix_byte(i: u64) -> u8 {
@@ -484,6 +566,34 @@ priv fn green_resolve_context_fns() -> (u64, u64) {
     }
 }
 
+/// Returns the current process ID as `u64` (used only during first publication and by a waiter
+/// observing an in-progress publication, to detect a `fork()` child whose publisher vanished).
+priv fn green_pid_u64() -> u64 {
+    if !std.os.linux() { return 0u64 }
+    let p: i32 = provide { RtProfPosix } { RtProfPosix.getpid() };
+    if p > 0i32 { p.to_u64() } else { 0u64 }
+}
+
+/// Checks whether a `GREEN_PUB_STATE_OFF` value represents an in-progress publication owned by a
+/// different process (parent before `fork()`). If so, transitions this child's private pool page
+/// to `GREEN_PUB_FAILED` and returns `GREEN_PUB_FAILED` so green stays disabled in the child.
+priv fn green_pub_state_check_fork(page: u64, cur: u64) -> u64 {
+    if (cur & GREEN_PUB_TAG_MASK) == GREEN_PUB_PUBLISHING {
+        let owner_pid: u64 = cur >> 2u64;
+        if owner_pid != green_pid_u64() {
+            let _ = std.rt.atomic_cas_at<u64>(
+                page + GREEN_PUB_STATE_OFF,
+                cur,
+                GREEN_PUB_FAILED,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            );
+            return GREEN_PUB_FAILED
+        }
+    }
+    cur
+}
+
 /// Whether this host and carrier thread satisfy every precondition for green-thread switching:
 /// Linux x86-64, native (not VM), 512-byte TLS block, program build (`STATE_ARGV != 0`),
 /// zero export depth, lockdep off, deterministic scheduler off, `getcontext`/`setcontext` resolved,
@@ -498,12 +608,479 @@ pub fn green_platform_ok() -> bool {
     if det_sched_slot() != 0u64 { return false }
     let _ = rt_sanitize_flags();
     if !green_lockdep_off() { return false }
+    // Disable green in `--export-rt` hosts (where `@__blood_mutex_unwind` wakes waiters with a
+    // direct futex syscall after a caught `@export` trap). Depends on the compiler-emitted symbol
+    // `__blood_export_unwind` being exported only in `--export-rt` hosts, not ordinary programs.
+    if provide { RtSys } { RtSys.dlsym(LINUX_RTLD_DEFAULT, "__blood_export_unwind") } != 0u64 {
+        return false
+    }
     let (g, s) = green_resolve_context_fns();
     if g == 0u64 || s == 0u64 { return false }
     if !green_thread_shstk_ok() { return false }
     let page: u64 = pool_page();
     if page == 0u64 { return false }
+    let pub_st: u64 = std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire);
+    if green_pub_state_check_fork(page, pub_st) == GREEN_PUB_FAILED {
+        return false
+    }
     green_membarrier_ok(page)
+}
+
+/// Publishes the process-wide green parking table and dispatch slot on `page`'s green line once,
+/// followed by `membarrier(MEMBARRIER_CMD_GLOBAL)` so no concurrent waker that saw a zero hook
+/// word can miss a task that later parks. While publishing, `GREEN_PUB_STATE_OFF` carries
+/// `(getpid() << 2) | GREEN_PUB_PUBLISHING` so a child forked mid-publication detects the vanished
+/// publisher, marks `GREEN_PUB_FAILED`, and keeps green off (any wakes remain safe because
+/// `GREEN_TABLE_OFF` is already `MADV_WIPEONFORK`-marked before `GREEN_HOOK_CODE_OFF` is stored).
+@overflow(trap)
+priv fn green_publish(page: u64) -> bool {
+    if !std.os.linux() || page == 0u64 { return false }
+    let st0: u64 = std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire);
+    if st0 == GREEN_PUB_READY { return true }
+    if green_pub_state_check_fork(page, st0) == GREEN_PUB_FAILED { return false }
+    let my_pub: u64 = (green_pid_u64() << 2u64) | GREEN_PUB_PUBLISHING;
+    let (prev, won) = std.rt.atomic_cas_at<u64>(
+        page + GREEN_PUB_STATE_OFF,
+        GREEN_PUB_UNSET,
+        my_pub,
+        std.sync.Ordering.AcqRel,
+        std.sync.Ordering.Acquire,
+    );
+    if !won {
+        let cur: u64 = prev;
+        while (cur & GREEN_PUB_TAG_MASK) == GREEN_PUB_PUBLISHING {
+            if green_pub_state_check_fork(page, cur) == GREEN_PUB_FAILED { return false }
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() };
+            cur = std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire)
+        }
+        return cur == GREEN_PUB_READY
+    }
+    let hook_fp: u64 = pool_hook_addr();
+    let hook_code: u64 = green_hook_job_code();
+    let table: u64 = provide { RtSys } {
+        RtSys.mmap(0u64, GTBL_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64)
+    };
+    if hook_fp == 0u64 || hook_code == 0u64 || table == 0u64 || table == MAP_FAILED {
+        if table != 0u64 && table != MAP_FAILED {
+            let _ = provide { RtSys } { RtSys.munmap(table, GTBL_BYTES) }
+        }
+        std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_FAILED, std.sync.Ordering.Release);
+        return false
+    }
+    let injected_wipe: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_WIPEONFORK_OFF, 0u64, std.sync.Ordering.AcqRel);
+    let wipe_rc: i32 = if injected_wipe != 0u64 {
+        -1i32
+    } else {
+        provide { RtSys } { RtSys.madvise(table, GTBL_BYTES, GREEN_MADV_WIPEONFORK) }
+    };
+    if wipe_rc != 0i32 {
+        let _ = provide { RtSys } { RtSys.munmap(table, GTBL_BYTES) };
+        std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_FAILED, std.sync.Ordering.Release);
+        return false
+    }
+    // Store slot and table pointer first, then hook code (SeqCst), then global membarrier.
+    // Why `membarrier(MEMBARRIER_CMD_GLOBAL)` is required even though no test can reliably trigger
+    // the missing-fence race on x86-64: a concurrent waker on another OS thread may execute a plain
+    // or Relaxed store to a wait word followed by reading `ROOT_POOL_PAGE` / `GREEN_HOOK_CODE_OFF`
+    // with no full fence between the two; issuing a global membarrier across every CPU before
+    // `green_publish` returns guarantees that any waker whose store can be observed by a later
+    // `green_park_link` either finishes before the barrier or observes the non-zero hook code.
+    std.rt.atomic_store_at<u64>(page + GREEN_SLOT_FP_OFF, hook_fp, std.sync.Ordering.Release);
+    std.rt.atomic_store_at<u64>(page + GREEN_SLOT_RT_OFF, page, std.sync.Ordering.Release);
+    std.rt.atomic_store_at<u64>(page + GREEN_TABLE_OFF, table, std.sync.Ordering.Release);
+    std.rt.atomic_store_at<u64>(page + GREEN_HOOK_CODE_OFF, hook_code, std.sync.Ordering.SeqCst);
+    let injected: u64 = std.rt.atomic_swap_at<u64>(page + GREEN_FAULT_MEMBARRIER_OFF, 0u64, std.sync.Ordering.AcqRel);
+    let mb_rc: i64 = if injected != 0u64 {
+        -1i64
+    } else {
+        provide { GreenSys } {
+            GreenSys.syscall2(GREEN_SYS_MEMBARRIER_X64, GREEN_MEMBARRIER_CMD_GLOBAL, 0i64)
+        }
+    };
+    if mb_rc != 0i64 {
+        // Leave published slot/table/code valid so any waker that already saw code != 0 stays safe.
+        std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_FAILED, std.sync.Ordering.Release);
+        return false
+    }
+    std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_READY, std.sync.Ordering.Release);
+    true
+}
+
+/// Maps wait-word address `addr` to its cache-line-aligned parking bucket in `table`.
+@overflow(wrap)
+priv fn green_bucket_for(table: u64, addr: u64) -> u64 {
+    let idx: u64 = ((addr >> 2u64) ^ (addr >> 10u64) ^ (addr >> 18u64)) & (GREEN_BUCKETS - 1u64);
+    table + GTBL_BUCKETS_OFF + idx * GREEN_BUCKET_STRIDE
+}
+
+/// Returns the address of the completion sequence `u32` word in `page`'s published `GreenTable`
+/// keyed by a scope's `live` address, or `0` if green has not published a table.
+@overflow(wrap)
+pub fn green_completion_word(page: u64, live: u64) -> u64 {
+    if page == 0u64 { return 0u64 }
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { return 0u64 }
+    let idx: u64 = ((live >> 6u64) ^ (live >> 14u64)) & (GREEN_COMP_SLOTS - 1u64);
+    table + GTBL_COMP_OFF + idx * GREEN_COMP_STRIDE
+}
+
+/// Acquires a raw leaf spinlock at `lock_a` (never enters the scheduler or parks).
+@overflow(trap)
+priv fn green_spin_lock(lock_a: u64) {
+    let spins: u64 = 0u64;
+    while true {
+        if std.rt.atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed) == 0u32 {
+            let (_, ok) = std.rt.atomic_cas_at<u32>(
+                lock_a, 0u32, 1u32, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+            );
+            if ok { return () }
+        }
+        spins = spins + 1u64;
+        if spins >= 64u64 && std.os.linux() {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() };
+            spins = 0u64
+        }
+    }
+}
+
+/// Releases the raw leaf spinlock at `lock_a`.
+priv fn green_spin_unlock(lock_a: u64) {
+    std.rt.atomic_store_at<u32>(lock_a, 0u32, std.sync.Ordering.Release)
+}
+
+/// Acquires a raw leaf spinlock on parking bucket `bkt` (never enters the scheduler or parks).
+priv fn green_bucket_lock(bkt: u64) {
+    green_spin_lock(bkt + GBKT_LOCK)
+}
+
+/// Releases the raw leaf spinlock on parking bucket `bkt`.
+priv fn green_bucket_unlock(bkt: u64) {
+    green_spin_unlock(bkt + GBKT_LOCK)
+}
+
+/// Returns the address of the recycled-`GreenSched` free-list spinlock inside `GreenTable`, or `0`.
+priv fn green_sched_recycle_lock_addr(page: u64) -> u64 {
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { 0u64 } else { table + GTBL_RECYCLE_LOCK }
+}
+
+/// Pops a recycled `GreenSched` record from `GreenTable`'s `MADV_WIPEONFORK` free list, or returns `0`.
+priv fn green_sched_recycle_pop(page: u64) -> u64 {
+    let lock_a: u64 = green_sched_recycle_lock_addr(page);
+    if lock_a == 0u64 { return 0u64 }
+    let table: u64 = lock_a - GTBL_RECYCLE_LOCK;
+    green_spin_lock(lock_a);
+    let head: u64 = rt_load_u64(table, GTBL_RECYCLE_HEAD);
+    if head != 0u64 {
+        rt_store_u64(table, GTBL_RECYCLE_HEAD, rt_load_u64(head, GSCHED_RECYCLE_NEXT));
+        rt_store_u64(head, GSCHED_RECYCLE_NEXT, 0u64)
+    }
+    green_spin_unlock(lock_a);
+    head
+}
+
+/// Pushes a cleaned `GreenSched` record onto `GreenTable`'s `MADV_WIPEONFORK` free list (never freed).
+priv fn green_sched_recycle_push(page: u64, sched: u64) {
+    let lock_a: u64 = green_sched_recycle_lock_addr(page);
+    if lock_a == 0u64 {
+        rt_free(sched);
+        return ()
+    }
+    let table: u64 = lock_a - GTBL_RECYCLE_LOCK;
+    green_spin_lock(lock_a);
+    rt_store_u64(sched, GSCHED_RECYCLE_NEXT, rt_load_u64(table, GTBL_RECYCLE_HEAD));
+    rt_store_u64(table, GTBL_RECYCLE_HEAD, sched);
+    green_spin_unlock(lock_a)
+}
+
+/// Binary min-heap helpers for carrier-local task timers (`GTASK_TIMER_IDX = pos + 1`, `0` = absent).
+@overflow(trap)
+priv fn green_timer_sift_up(arr: u64, start: u64) {
+    let idx: u64 = start;
+    let task: u64 = rt_load_u64(arr, idx << 3u64);
+    let dl: u64 = rt_load_u64(task, GTASK_TIMER_DEADLINE);
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) >> 1u64;
+        let pt: u64 = rt_load_u64(arr, parent << 3u64);
+        if rt_load_u64(pt, GTASK_TIMER_DEADLINE) <= dl { break }
+        rt_store_u64(arr, idx << 3u64, pt);
+        rt_store_u64(pt, GTASK_TIMER_IDX, idx + 1u64);
+        idx = parent
+    }
+    rt_store_u64(arr, idx << 3u64, task);
+    rt_store_u64(task, GTASK_TIMER_IDX, idx + 1u64)
+}
+
+@overflow(trap)
+priv fn green_timer_sift_down(arr: u64, len: u64, start: u64) {
+    let idx: u64 = start;
+    let task: u64 = rt_load_u64(arr, idx << 3u64);
+    let dl: u64 = rt_load_u64(task, GTASK_TIMER_DEADLINE);
+    while true {
+        let left: u64 = (idx << 1u64) + 1u64;
+        if left >= len { break }
+        let right: u64 = left + 1u64;
+        let smallest: u64 = if right < len
+            && rt_load_u64(rt_load_u64(arr, right << 3u64), GTASK_TIMER_DEADLINE)
+                < rt_load_u64(rt_load_u64(arr, left << 3u64), GTASK_TIMER_DEADLINE)
+        {
+            right
+        } else {
+            left
+        };
+        let ct: u64 = rt_load_u64(arr, smallest << 3u64);
+        if dl <= rt_load_u64(ct, GTASK_TIMER_DEADLINE) { break }
+        rt_store_u64(arr, idx << 3u64, ct);
+        rt_store_u64(ct, GTASK_TIMER_IDX, idx + 1u64);
+        idx = smallest
+    }
+    rt_store_u64(arr, idx << 3u64, task);
+    rt_store_u64(task, GTASK_TIMER_IDX, idx + 1u64)
+}
+
+/// Removes `task`'s timer entry from `sched`'s min-heap in O(log N) if present.
+@overflow(trap)
+priv fn green_timer_remove(sched: u64, task: u64) {
+    let idx1: u64 = rt_load_u64(task, GTASK_TIMER_IDX);
+    if idx1 == 0u64 { return () }
+    let idx: u64 = idx1 - 1u64;
+    let len: u64 = rt_load_u64(sched, GSCHED_TIMER_LEN);
+    let arr: u64 = rt_load_u64(sched, GSCHED_TIMER_ARR);
+    rt_store_u64(task, GTASK_TIMER_IDX, 0u64);
+    rt_store_u64(task, GTASK_TIMER_DEADLINE, 0u64);
+    if len == 0u64 || arr == 0u64 || idx >= len { return () }
+    let new_len: u64 = len - 1u64;
+    rt_store_u64(sched, GSCHED_TIMER_LEN, new_len);
+    if idx < new_len {
+        let moved: u64 = rt_load_u64(arr, new_len << 3u64);
+        rt_store_u64(arr, idx << 3u64, moved);
+        rt_store_u64(moved, GTASK_TIMER_IDX, idx + 1u64);
+        green_timer_sift_up(arr, idx);
+        let cur_idx1: u64 = rt_load_u64(moved, GTASK_TIMER_IDX);
+        if cur_idx1 > 0u64 {
+            green_timer_sift_down(arr, new_len, cur_idx1 - 1u64)
+        }
+    }
+}
+
+/// Inserts `task` into `sched`'s timer min-heap with monotonic deadline `deadline_ns`.
+@overflow(trap)
+priv fn green_timer_add(sched: u64, task: u64, deadline_ns: u64) {
+    if rt_load_u64(task, GTASK_TIMER_IDX) != 0u64 {
+        green_timer_remove(sched, task)
+    }
+    let len: u64 = rt_load_u64(sched, GSCHED_TIMER_LEN);
+    let cap: u64 = rt_load_u64(sched, GSCHED_TIMER_CAP);
+    let arr: u64 = rt_load_u64(sched, GSCHED_TIMER_ARR);
+    if len >= cap {
+        let new_cap: u64 = if cap == 0u64 { 64u64 } else { cap << 1u64 };
+        let new_arr: u64 = rt_alloc(new_cap << 3u64);
+        if new_arr == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) }
+        if arr != 0u64 && len > 0u64 {
+            rt_memcpy(new_arr, 0u64, arr, 0u64, len << 3u64)
+        }
+        if arr != 0u64 { rt_free(arr) }
+        arr = new_arr;
+        rt_store_u64(sched, GSCHED_TIMER_ARR, arr);
+        rt_store_u64(sched, GSCHED_TIMER_CAP, new_cap)
+    }
+    rt_store_u64(task, GTASK_TIMER_DEADLINE, deadline_ns);
+    rt_store_u64(arr, len << 3u64, task);
+    rt_store_u64(task, GTASK_TIMER_IDX, len + 1u64);
+    rt_store_u64(sched, GSCHED_TIMER_LEN, len + 1u64);
+    green_timer_sift_up(arr, len)
+}
+
+/// Returns the earliest armed timer deadline on `sched`, or `0` if none are armed.
+priv fn green_timer_peek_deadline(sched: u64) -> u64 {
+    if rt_load_u64(sched, GSCHED_TIMER_LEN) == 0u64 { return 0u64 }
+    let arr: u64 = rt_load_u64(sched, GSCHED_TIMER_ARR);
+    if arr == 0u64 { return 0u64 }
+    rt_load_u64(rt_load_u64(arr, 0u64), GTASK_TIMER_DEADLINE)
+}
+
+/// Fires all timers on `sched` whose deadline is `<= monotonic_ns()`. For each expired timer,
+/// locks the task's parking bucket and unlinks it only if still linked (whoever unlinks wins the
+/// race against a concurrent waker). Returns the number of tasks woken by timers.
+@overflow(trap)
+priv fn green_timers_fire_due(sched: u64) -> u64 {
+    if rt_load_u64(sched, GSCHED_TIMER_LEN) == 0u64 { return 0u64 }
+    let now: u64 = std.rt.monotonic_ns();
+    let fired: u64 = 0u64;
+    while rt_load_u64(sched, GSCHED_TIMER_LEN) > 0u64 {
+        let arr: u64 = rt_load_u64(sched, GSCHED_TIMER_ARR);
+        let task: u64 = rt_load_u64(arr, 0u64);
+        let dl: u64 = rt_load_u64(task, GTASK_TIMER_DEADLINE);
+        if dl > now { break }
+        green_timer_remove(sched, task);
+        let bkt: u64 = std.rt.atomic_load_at<u64>(task + GTASK_WAIT_BUCKET, std.sync.Ordering.Acquire);
+        if bkt != 0u64 {
+            green_bucket_lock(bkt);
+            if rt_load_u64(task, GTASK_WAIT_LINKED) != 0u64 && rt_load_u64(task, GTASK_WAIT_BUCKET) == bkt {
+                green_bucket_unlink_locked(bkt, task);
+                rt_store_u64(task, GTASK_TIMED_OUT, 1u64);
+                std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_READY, std.sync.Ordering.Release);
+                green_bucket_unlock(bkt);
+                green_ready_push(sched, task);
+                fired = fired + 1u64
+            } else {
+                green_bucket_unlock(bkt)
+            }
+        }
+    }
+    fired
+}
+
+/// Appends `task` to the tail of parking bucket `bkt` (caller holds `bkt`'s lock).
+priv fn green_bucket_append_locked(bkt: u64, task: u64) {
+    let tail: u64 = rt_load_u64(bkt, GBKT_TAIL);
+    rt_store_u64(task, GTASK_WAIT_PREV, tail);
+    rt_store_u64(task, GTASK_WAIT_NEXT, 0u64);
+    if tail == 0u64 {
+        rt_store_u64(bkt, GBKT_HEAD, task);
+        rt_store_u64(bkt, GBKT_TAIL, task)
+    } else {
+        rt_store_u64(tail, GTASK_WAIT_NEXT, task);
+        rt_store_u64(bkt, GBKT_TAIL, task)
+    }
+}
+
+/// Unlinks `task` from parking bucket `bkt` in O(1) (caller holds `bkt`'s lock).
+priv fn green_bucket_unlink_locked(bkt: u64, task: u64) {
+    let prev: u64 = rt_load_u64(task, GTASK_WAIT_PREV);
+    let next: u64 = rt_load_u64(task, GTASK_WAIT_NEXT);
+    if prev == 0u64 {
+        rt_store_u64(bkt, GBKT_HEAD, next)
+    } else {
+        rt_store_u64(prev, GTASK_WAIT_NEXT, next)
+    }
+    if next == 0u64 {
+        rt_store_u64(bkt, GBKT_TAIL, prev)
+    } else {
+        rt_store_u64(next, GTASK_WAIT_PREV, prev)
+    }
+    rt_store_u64(task, GTASK_WAIT_PREV, 0u64);
+    rt_store_u64(task, GTASK_WAIT_NEXT, 0u64);
+    rt_store_u64(task, GTASK_WAIT_ADDR, 0u64);
+    std.rt.atomic_store_at<u64>(task + GTASK_WAIT_BUCKET, 0u64, std.sync.Ordering.Release);
+    rt_store_u64(task, GTASK_WAIT_LINKED, 0u64)
+}
+
+/// Pushes `task` onto `sched`'s lock-free MPSC inbox (last access to `task` by a remote waker).
+priv fn green_inbox_push(sched: u64, task: u64) {
+    let head_a: u64 = sched + GSCHED_INBOX_HEAD;
+    while true {
+        let cur: u64 = std.rt.atomic_load_at<u64>(head_a, std.sync.Ordering.Acquire);
+        rt_store_u64(task, GTASK_INBOX_NEXT, cur);
+        let (_, ok) = std.rt.atomic_cas_at<u64>(
+            head_a, cur, task, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        );
+        if ok { return () }
+    }
+}
+
+/// Bumps `sched`'s idle sleep sequence (`SeqCst`) and raw-wakes its carrier thread.
+priv fn green_notify_carrier(sched: u64) {
+    let seq_a: u64 = sched + GSCHED_SLEEP_SEQ;
+    let _ = std.rt.atomic_fetch_add_at<u32>(seq_a, 1u32, std.sync.Ordering.SeqCst);
+    std.rt.wake_one_u32_raw(seq_a)
+}
+
+/// Atomically drains `sched`'s MPSC inbox, reversing it into FIFO order onto `sched`'s ready queue.
+/// Returns the number of tasks moved. Must be called only by `sched`'s owning carrier thread.
+@overflow(trap)
+priv fn green_inbox_drain(sched: u64) -> u64 {
+    let raw: u64 = std.rt.atomic_swap_at<u64>(sched + GSCHED_INBOX_HEAD, 0u64, std.sync.Ordering.AcqRel);
+    if raw == 0u64 { return 0u64 }
+    // Reverse the Treiber LIFO list so remote wakes are delivered FIFO.
+    let rev: u64 = 0u64;
+    let cur: u64 = raw;
+    while cur != 0u64 {
+        let nxt: u64 = rt_load_u64(cur, GTASK_INBOX_NEXT);
+        rt_store_u64(cur, GTASK_INBOX_NEXT, rev);
+        rev = cur;
+        cur = nxt
+    }
+    let count: u64 = 0u64;
+    cur = rev;
+    while cur != 0u64 {
+        let nxt: u64 = rt_load_u64(cur, GTASK_INBOX_NEXT);
+        rt_store_u64(cur, GTASK_INBOX_NEXT, 0u64);
+        green_ready_push(sched, cur);
+        count = count + 1u64;
+        cur = nxt
+    }
+    count
+}
+
+/// Wakes one (`all == false`) or all (`all == true`) green tasks parked on `addr`.
+/// Unlinks under the bucket spinlock, releases the lock, then pushes same-carrier tasks directly
+/// to the ready queue and remote tasks to their carrier's lock-free inbox + raw wake.
+@overflow(trap)
+priv fn green_wake_bucket(page: u64, addr: u64, all: bool) -> u64 {
+    if page == 0u64 || addr == 0u64 { return 0u64 }
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { return 0u64 }
+    let bkt: u64 = green_bucket_for(table, addr);
+    green_bucket_lock(bkt);
+    let woken_head: u64 = 0u64;
+    let woken_tail: u64 = 0u64;
+    let count: u64 = 0u64;
+    let cur: u64 = rt_load_u64(bkt, GBKT_HEAD);
+    while cur != 0u64 {
+        let nxt: u64 = rt_load_u64(cur, GTASK_WAIT_NEXT);
+        if rt_load_u64(cur, GTASK_WAIT_ADDR) == addr && rt_load_u64(cur, GTASK_WAIT_LINKED) != 0u64 {
+            green_bucket_unlink_locked(bkt, cur);
+            std.rt.atomic_store_at<u64>(cur + GTASK_STATE, GREEN_TASK_READY, std.sync.Ordering.Release);
+            rt_store_u64(cur, GTASK_INBOX_NEXT, 0u64);
+            if woken_tail == 0u64 {
+                woken_head = cur;
+                woken_tail = cur
+            } else {
+                rt_store_u64(woken_tail, GTASK_INBOX_NEXT, cur);
+                woken_tail = cur
+            }
+            count = count + 1u64;
+            if !all { break }
+        }
+        cur = nxt
+    }
+    green_bucket_unlock(bkt);
+    if count == 0u64 { return 0u64 }
+    let my_sched: u64 = if rt_tls_has_ext512() && (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 {
+        tls_get(TLS_GREEN_SCHED)
+    } else {
+        0u64
+    };
+    let wake_hook: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, std.sync.Ordering.Acquire);
+    let node: u64 = woken_head;
+    while node != 0u64 {
+        let nxt: u64 = rt_load_u64(node, GTASK_INBOX_NEXT);
+        rt_store_u64(node, GTASK_INBOX_NEXT, 0u64);
+        let target_sched: u64 = rt_load_u64(node, GTASK_SCHED);
+        if target_sched == my_sched && my_sched != 0u64 {
+            green_ready_push(target_sched, node)
+        } else if target_sched != 0u64 {
+            if wake_hook != 0u64 {
+                // Optional test pause window 1: after unlink, before inbox push.
+                std.rt.atomic_store_at<u32>(wake_hook + 0u64, 1u32, std.sync.Ordering.Release);
+                while std.rt.atomic_load_at<u32>(wake_hook + 4u64, std.sync.Ordering.Acquire) == 0u32 {
+                    let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+                }
+            }
+            green_inbox_push(target_sched, node);
+            if wake_hook != 0u64 {
+                // Optional test pause window 2: after inbox push, before notify_carrier.
+                std.rt.atomic_store_at<u32>(wake_hook + 8u64, 1u32, std.sync.Ordering.Release);
+                while std.rt.atomic_load_at<u32>(wake_hook + 12u64, std.sync.Ordering.Acquire) == 0u32 {
+                    let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+                }
+            }
+            green_notify_carrier(target_sched)
+        }
+        node = nxt
+    }
+    count
 }
 
 /// Maps one 16 MiB slab of 64 stacks, installs 16 KiB low guards on every stack (via
@@ -652,7 +1229,7 @@ priv fn green_entry_run() {
     rt_state_set(STATE_ARENA_BASE, 0u64);
     rt_state_set(STATE_ARENA_WM, 0u64);
     rt_state_set(STATE_ARENA_DROPS, 0u64);
-    rt_store_u64(task, GTASK_STATE, GREEN_TASK_DONE);
+    std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_DONE, std.sync.Ordering.Release);
     // Clear TLS_FLAG_GREEN and swap back to scheduler state before jumping to the scheduler stack.
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
     green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
@@ -671,9 +1248,12 @@ priv fn green_entry_job_code() -> u64 {
 
 /// Suspends the current task and switches back to the carrier's scheduler loop.
 /// Kept non-inlined so its `_setjmp` frame stays live on the task's stack while paused.
+/// When `is_yield` is `true`, marks `GTASK_YIELDED = 1` and `GREEN_TASK_READY` so the scheduler
+/// re-enqueues the task immediately; when `false` (`green_park_switch`), leaves `GTASK_STATE`
+/// untouched because a concurrent waker may already have transitioned it from `PARKED` to `READY`.
 @cold
 @overflow(wrap)
-priv fn green_task_switch_to_sched() {
+priv fn green_task_switch_to_sched(is_yield: bool) {
     let task: u64 = tls_get(TLS_GREEN_TASK);
     let sched: u64 = tls_get(TLS_GREEN_SCHED);
     if task == 0u64 || sched == 0u64 || !std.os.linux() { return () }
@@ -682,7 +1262,12 @@ priv fn green_task_switch_to_sched() {
         // Flush any unflushed profiler deltas while the task's state is still current so an exit
         // while this task is paused never loses its counts. No-op (one load) when profiling is off.
         rt_prof_flush_thread(false);
-        rt_store_u64(task, GTASK_STATE, GREEN_TASK_READY);
+        if is_yield {
+            rt_store_u64(task, GTASK_YIELDED, 1u64);
+            std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_READY, std.sync.Ordering.Release)
+        } else {
+            rt_store_u64(task, GTASK_YIELDED, 0u64)
+        }
         tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
         green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
         tls_set(TLS_GREEN_TASK, 0u64);
@@ -691,13 +1276,268 @@ priv fn green_task_switch_to_sched() {
     // Resumed by the scheduler, which already swapped `sched -> task` and set `TLS_FLAG_GREEN`.
 }
 
-/// Shared hook job invoked through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, req)`.
+/// Core scheduler loop shared by [[green_sched_run_all]] (`wait_target == 0`) and root waits
+/// (`wait_target == sched + GSCHED_ROOT_TASK`). Runs with `sched_state` loaded and `TLS_FLAG_GREEN`
+/// clear. Drains inbox and fires due timers every 64 resumes and whenever the ready queue empties;
+/// wraps idle kernel waits in `enter_blocking`/`exit_blocking` so pool tokens are released while idle.
+@overflow(trap)
+priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
+    let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+    let ok: bool = true;
+    let steps: u64 = 0u64;
+    let since_poll: u64 = rt_load_u64(sched, GSCHED_SINCE_POLL);
+    while true {
+        if since_poll >= 64u64 {
+            let _ = green_inbox_drain(sched);
+            let _ = green_timers_fire_due(sched);
+            since_poll = 0u64
+        }
+        let task: u64 = green_ready_pop(sched);
+        if task == 0u64 {
+            let drained: u64 = green_inbox_drain(sched);
+            let fired: u64 = green_timers_fire_due(sched);
+            if drained > 0u64 || fired > 0u64 || rt_load_u64(sched, GSCHED_READY_HEAD) != 0u64 {
+                since_poll = 0u64;
+                continue
+            }
+            if wait_target == 0u64 && rt_load_u64(sched, GSCHED_LIVE_TASKS) == 0u64 { break }
+            // Snapshot sleep sequence before re-checking inbox and timers so no wake is missed.
+            let seq: u32 = std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.SeqCst);
+            if green_inbox_drain(sched) > 0u64 || green_timers_fire_due(sched) > 0u64
+                || rt_load_u64(sched, GSCHED_READY_HEAD) != 0u64
+            {
+                since_poll = 0u64;
+                continue
+            }
+            let idle_hook: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_IDLE_HOOK_OFF, std.sync.Ordering.Acquire);
+            if idle_hook != 0u64 {
+                // Optional test pause right after seq snapshot, before raw kernel park.
+                std.rt.atomic_store_at<u32>(idle_hook + 0u64, 1u32, std.sync.Ordering.Release);
+                while std.rt.atomic_load_at<u32>(idle_hook + 4u64, std.sync.Ordering.Acquire) == 0u32 {
+                    let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+                }
+            }
+            let _ = std.rt.atomic_fetch_add_at<u64>(sched + GSCHED_IDLE_WAITS, 1u64, std.sync.Ordering.Release);
+            let next_dl: u64 = green_timer_peek_deadline(sched);
+            let tok = enter_blocking(.Readiness);
+            // Re-read `pool_host_wait_slice_ns()` on every idle wait (changes as rescue threads
+            // start/stop), clamp to the smaller of the next timer and the slice, and call
+            // `pool_block_hint()` BEFORE `exit_blocking(tok)` when a non-zero slice times out: on a
+            // pool-worker carrier `pool_block_hint()` can hand off the worker's runnable token, so
+            // the blocking interval must still be open for `exit_blocking(tok)` to take it back
+            // before resuming tasks (not observable on a main-thread carrier). When `slice == 0`,
+            // sleep untimed without periodic wakeups.
+            let slice: u64 = pool_host_wait_slice_ns();
+            if next_dl == 0u64 {
+                if slice == 0u64 {
+                    std.rt.park_u32_raw(sched + GSCHED_SLEEP_SEQ, seq)
+                } else {
+                    park_u32_timeout_raw(sched + GSCHED_SLEEP_SEQ, seq, slice);
+                    if std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.Acquire) == seq {
+                        pool_block_hint()
+                    }
+                }
+            } else {
+                let now: u64 = std.rt.monotonic_ns();
+                if next_dl > now {
+                    let rem: u64 = next_dl - now;
+                    let wait_ns: u64 = if slice != 0u64 && slice < rem { slice } else { rem };
+                    park_u32_timeout_raw(sched + GSCHED_SLEEP_SEQ, seq, wait_ns);
+                    if slice != 0u64
+                        && std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.Acquire) == seq
+                    {
+                        pool_block_hint()
+                    }
+                }
+            }
+            exit_blocking(tok);
+            since_poll = 0u64;
+            continue
+        }
+        // Always remove any armed timer before resuming `task` (or returning to root).
+        green_timer_remove(sched, task);
+        if wait_target != 0u64 && task == wait_target {
+            since_poll = since_poll + 1u64;
+            break
+        }
+        steps = steps + 1u64;
+        since_poll = since_poll + 1u64;
+        green_sched_step_task(sched, task);
+        let st: u64 = std.rt.atomic_load_at<u64>(task + GTASK_STATE, std.sync.Ordering.Acquire);
+        if st == GREEN_TASK_DONE {
+            rt_store_u64(sched, GSCHED_LIVE_TASKS, rt_load_u64(sched, GSCHED_LIVE_TASKS) - 1u64);
+            green_task_dispose(sched, task)
+        } else if rt_load_u64(task, GTASK_YIELDED) != 0u64 {
+            rt_store_u64(task, GTASK_YIELDED, 0u64);
+            green_ready_push(sched, task)
+        }
+    }
+    rt_store_u64(sched, GSCHED_SINCE_POLL, since_poll);
+    rt_store_u64(sched, GSCHED_STEPS, rt_load_u64(sched, GSCHED_STEPS) + steps);
+    (ok, steps)
+}
+
+/// Runs the scheduler loop on the carrier thread's own stack until `root_task`'s ready entry is
+/// consumed from the ready queue or inbox. Used when the carrier's root yields or parks.
+@overflow(trap)
+priv fn green_root_wait_until_consumed(sched: u64, root_task: u64) {
+    if rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    if rt_load_u64(sched, GSCHED_RUNNING) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    rt_store_u64(sched, GSCHED_RUNNING, 1u64);
+    defer rt_store_u64(sched, GSCHED_RUNNING, 0u64);
+    rt_prof_flush_thread(false);
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
+    tls_set(TLS_GREEN_TASK, 0u64);
+
+    let _ = green_sched_loop(sched, root_task);
+
+    arena_release();
+    rt_prof_flush_thread(false);
+    let sched_arena: u64 = rt_state_get(STATE_ARENA_BASE);
+    if sched_arena != 0u64 {
+        rt_state_set(STATE_ARENA_BASE, 0u64);
+        rt_state_set(STATE_ARENA_WM, 0u64);
+        rt_state_set(STATE_ARENA_DROPS, 0u64);
+        arena_block_free(sched_arena)
+    }
+    green_swap_state(sched + GSCHED_SCHED_STATE, sched + GSCHED_ROOT_STATE);
+    tls_set(TLS_GREEN_SCHED, sched);
+    tls_set(TLS_GREEN_TASK, root_task);
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN)
+}
+
+/// Links the current task (or carrier root) into `addr`'s parking bucket if `*addr == expect` and
+/// optionally arms a carrier timer for absolute monotonic `deadline` (`0` = untimed).
+@overflow(trap)
+priv fn green_park_link_deadline(addr: u64, expect: u32, deadline: u64) -> bool {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return false }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return false }
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let task: u64 = tls_get(TLS_GREEN_TASK);
+    if sched == 0u64 || task == 0u64 || addr == 0u64 { return false }
+    let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { return false }
+    let bkt: u64 = green_bucket_for(table, addr);
+    green_bucket_lock(bkt);
+    if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect {
+        green_bucket_unlock(bkt);
+        return false
+    }
+    rt_store_u64(task, GTASK_WAIT_ADDR, addr);
+    std.rt.atomic_store_at<u64>(task + GTASK_WAIT_BUCKET, bkt, std.sync.Ordering.Release);
+    rt_store_u64(task, GTASK_WAIT_LINKED, 1u64);
+    rt_store_u64(task, GTASK_YIELDED, 0u64);
+    rt_store_u64(task, GTASK_TIMED_OUT, 0u64);
+    green_bucket_append_locked(bkt, task);
+    std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_PARKED, std.sync.Ordering.Release);
+    green_bucket_unlock(bkt);
+    if deadline != 0u64 {
+        green_timer_add(sched, task, deadline)
+    }
+    true
+}
+
+/// First half of timed parking: locks `addr`'s bucket, checks `*addr == expect`, links the current
+/// task's wait node, marks it `GREEN_TASK_PARKED`, unlocks the bucket, and if `has_timeout != 0`
+/// arms a carrier timer for `monotonic_ns() + timeout_ns`.
+@overflow(trap)
+pub fn green_park_link_timed(addr: u64, expect: u32, has_timeout: u64, timeout_ns: u64) -> bool {
+    if has_timeout != 0u64 && timeout_ns == 0u64 { return false }
+    let deadline: u64 = if has_timeout != 0u64 {
+        let now: u64 = std.rt.monotonic_ns();
+        let sum: u64 = if timeout_ns > std.u64.MAX - now { std.u64.MAX } else { now + timeout_ns };
+        if sum == 0u64 { 1u64 } else { sum }
+    } else {
+        0u64
+    };
+    green_park_link_deadline(addr, expect, deadline)
+}
+
+/// Switches the currently linked task or carrier root back to the scheduler loop.
+priv fn green_park_switch_current() {
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let task: u64 = tls_get(TLS_GREEN_TASK);
+    if sched == 0u64 || task == 0u64 { return () }
+    if rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
+        green_root_wait_until_consumed(sched, task)
+    } else {
+        green_task_switch_to_sched(false)
+    }
+}
+
+/// Dispatches `GREEN_OP_PARK_POINT` from `park_point`: copies fields from the caller-stack
+/// [[GreenParkReq]] before switching, links the task (with optional timer), and switches.
+/// For timed waits, matches `park_point_system`'s contract: a spurious wake that leaves `*addr ==
+/// expect` before the original deadline re-parks for the remaining time instead of returning early.
+@overflow(trap)
+priv fn green_park_point_hook(req_a: u64) {
+    if req_a == 0u64 { return () }
+    let addr: u64 = rt_load_u64(req_a, 0u64);
+    let expect: u32 = rt_load_u64(req_a, 8u64).to_u32();
+    let has_to: u64 = rt_load_u64(req_a, 16u64);
+    let to_ns: u64 = rt_load_u64(req_a, 24u64);
+    if has_to == 0u64 {
+        if !green_park_link_deadline(addr, expect, 0u64) { return () }
+        green_park_switch_current();
+        return ()
+    }
+    if to_ns == 0u64 { return () }
+    let task: u64 = tls_get(TLS_GREEN_TASK);
+    if task == 0u64 { return () }
+    let now0: u64 = std.rt.monotonic_ns();
+    let deadline: u64 = if to_ns > std.u64.MAX - now0 {
+        std.u64.MAX
+    } else {
+        let sum: u64 = now0 + to_ns;
+        if sum == 0u64 { 1u64 } else { sum }
+    };
+    while true {
+        if !green_park_link_deadline(addr, expect, deadline) { return () }
+        green_park_switch_current();
+        if rt_load_u64(task, GTASK_TIMED_OUT) != 0u64 { return () }
+        if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect { return () }
+        if std.rt.monotonic_ns() >= deadline { return () }
+    }
+}
+
+/// Shared hook job invoked through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, arg)`.
 priv fn green_hook_run() {
     let op: u64 = tls_get(TLS_GREEN_ARG0);
-    let _req: u64 = tls_get(TLS_GREEN_ARG1);
+    let arg: u64 = tls_get(TLS_GREEN_ARG1);
     let res: u64 = if op == GREEN_OP_YIELD {
-        green_task_switch_to_sched();
+        let sched: u64 = tls_get(TLS_GREEN_SCHED);
+        let task: u64 = tls_get(TLS_GREEN_TASK);
+        if sched != 0u64 && task != 0u64 && rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
+            green_ready_push(sched, task);
+            green_root_wait_until_consumed(sched, task)
+        } else {
+            green_task_switch_to_sched(true)
+        }
         1u64
+    } else if op == GREEN_OP_PARK_SWITCH {
+        let sched: u64 = tls_get(TLS_GREEN_SCHED);
+        let task: u64 = tls_get(TLS_GREEN_TASK);
+        if sched != 0u64 && task != 0u64 && rt_load_u64(task, GTASK_IS_ROOT) != 0u64 {
+            green_root_wait_until_consumed(sched, task)
+        } else {
+            green_task_switch_to_sched(false)
+        }
+        1u64
+    } else if op == GREEN_OP_PARK_POINT {
+        green_park_point_hook(arg);
+        1u64
+    } else if op == GREEN_OP_WAKE_ONE {
+        let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+        green_wake_bucket(page, arg, false)
+    } else if op == GREEN_OP_WAKE_ALL {
+        let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+        green_wake_bucket(page, arg, true)
     } else {
         0u64
     };
@@ -710,7 +1550,7 @@ priv fn green_hook_job_code() -> u64 {
     code
 }
 
-/// Yields the running green task through the real `det_sched_dispatch` -> `blood_rt_pool_hook` path.
+/// Yields the running green task (or carrier root) through `det_sched_dispatch` -> `blood_rt_pool_hook`.
 @overflow(wrap)
 pub fn green_yield() -> u64 {
     if !std.os.linux() || std.perf.steps() != 0u64 { return 0u64 }
@@ -721,19 +1561,46 @@ pub fn green_yield() -> u64 {
     det_sched_dispatch(POOL_HOOK_GREEN, sched + GSCHED_SLOT_FP, hook_code, GREEN_OP_YIELD, 0u64)
 }
 
+/// First half of untimed parking: locks `addr`'s bucket, checks `*addr == expect`, and if equal
+/// links the current task's wait node and marks it `GREEN_TASK_PARKED`. Returns `true` if linked.
+pub fn green_park_link(addr: u64, expect: u32) -> bool {
+    green_park_link_timed(addr, expect, 0u64, 0u64)
+}
+
+/// Second half of parking: switches from a task (or carrier root) linked by [[green_park_link]]
+/// into its carrier scheduler loop until woken. Safe even if a concurrent remote waker already
+/// unlinked the task and pushed it onto the carrier's inbox between link and switch.
+@overflow(wrap)
+pub fn green_park_switch() {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return () }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return () }
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    if sched == 0u64 { return () }
+    let hook_code: u64 = rt_load_u64(sched, GSCHED_HOOK_CODE);
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, sched + GSCHED_SLOT_FP, hook_code, GREEN_OP_PARK_SWITCH, 0u64)
+}
+
+/// Parks the running green task (or carrier root) on `addr == expect` until a matching wake arrives.
+pub fn green_park(addr: u64, expect: u32) {
+    if green_park_link(addr, expect) {
+        green_park_switch()
+    }
+}
+
 /// Switches from the carrier's scheduler stack (with `sched_state` active and `TLS_FLAG_GREEN`
 /// clear) into `task` (entering via `getcontext` + `setcontext` on first run, or `_longjmp` on
-/// subsequent resumes). Returns once `task` yields or finishes, with `sched_state` active again.
-/// Returns `true` on normal return from the task, `false` if `getcontext` or `setcontext` failed.
+/// subsequent resumes). Returns once `task` yields, parks, or finishes, with `sched_state` active
+/// again. Traps with [[TRAP_ARENA_OUT_OF_MEMORY]] if `getcontext` or `setcontext` fails on first
+/// dispatch so no carrier can continue with unstarted tasks or stranded waiters.
 @cold
 @overflow(wrap)
-priv fn green_sched_step_task(sched: u64, task: u64) -> bool {
-    if !std.os.linux() { return false }
+priv fn green_sched_step_task(sched: u64, task: u64) {
+    if !std.os.linux() { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) }
     let st: u64 = rt_load_u64(task, GTASK_STATE);
-    if st == GREEN_TASK_DONE { return true }
+    if st == GREEN_TASK_DONE { return () }
     let back: i32 = provide { GreenSys } { GreenSys.setjmp(sched + GSCHED_JMP) };
     if back != 0i32 {
-        return true
+        return ()
     }
     if st == GREEN_TASK_NEW {
         let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
@@ -746,7 +1613,7 @@ priv fn green_sched_step_task(sched: u64, task: u64) -> bool {
         } else {
             provide { GreenSys } { GreenSys.call_getcontext(gfp, ucp) }
         };
-        if rc != 0i32 { return false }
+        if rc != 0i32 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) }
         let top: u64 = rt_load_u64(task, GTASK_STACK_TOP);
         // System V AMD64 ABI requires RSP % 16 == 8 at function entry (as after a CALL).
         let rsp: u64 = (top & (15u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)) - 8u64;
@@ -768,12 +1635,12 @@ priv fn green_sched_step_task(sched: u64, task: u64) -> bool {
         if injected_s == 0u64 {
             let _ = provide { GreenSys } { GreenSys.call_setcontext(sfp, ucp) }
         }
-        // setcontext only returns on error; roll back task state to scheduler state cleanly.
+        // setcontext only returns on error; roll back to scheduler state before trapping.
         tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
         green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
         tls_set(TLS_GREEN_TASK, 0u64);
         rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
-        return false
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
     }
     rt_store_u64(task, GTASK_STATE, GREEN_TASK_RUNNING);
     tls_set(TLS_GREEN_SCHED, sched);
@@ -781,7 +1648,7 @@ priv fn green_sched_step_task(sched: u64, task: u64) -> bool {
     green_swap_state(sched + GSCHED_SCHED_STATE, task + GTASK_SAVED);
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
     provide { GreenSys } { GreenSys.longjmp(task + GTASK_JMP, 1i32) };
-    false
+    rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
 }
 
 /// Allocates and initializes a single-carrier `GreenSched`, or returns `0` if unsupported/OOM.
@@ -794,10 +1661,21 @@ pub fn green_sched_new() -> u64 {
     let page: u64 = pool_page();
     let hook_fp: u64 = pool_hook_addr();
     if page == 0u64 || hook_fp == 0u64 { return 0u64 }
+    if !green_publish(page) { return 0u64 }
     let (gfp, sfp) = green_resolve_context_fns();
     if gfp == 0u64 || sfp == 0u64 { return 0u64 }
-    let sched: u64 = rt_alloc(GSCHED_BYTES);
-    if sched == 0u64 { return 0u64 }
+    let recycled: u64 = green_sched_recycle_pop(page);
+    let sched: u64 = if recycled != 0u64 {
+        recycled
+    } else {
+        let fresh: u64 = rt_alloc(GSCHED_BYTES);
+        if fresh == 0u64 { return 0u64 }
+        // Only initialize monotonic sleep seq and inbox head on first allocation; recycled
+        // records preserve `GSCHED_SLEEP_SEQ` so late notifications from prior owners never ABA.
+        std.rt.atomic_store_at<u64>(fresh + GSCHED_INBOX_HEAD, 0u64, std.sync.Ordering.Relaxed);
+        std.rt.atomic_store_at<u32>(fresh + GSCHED_SLEEP_SEQ, 0u32, std.sync.Ordering.Relaxed);
+        fresh
+    };
     rt_store_u64(sched, GSCHED_PAGE, page);
     rt_store_u64(sched, GSCHED_GETCTX, gfp);
     rt_store_u64(sched, GSCHED_SETCTX, sfp);
@@ -814,30 +1692,80 @@ pub fn green_sched_new() -> u64 {
     rt_store_u64(sched, GSCHED_FREE_COUNT, 0u64);
     rt_store_u64(sched, GSCHED_STEPS, 0u64);
     rt_store_u64(sched, GSCHED_RUNNING, 0u64);
+    rt_store_u64(sched, GSCHED_LIVE_TASKS, 0u64);
+    std.rt.atomic_store_at<u64>(sched + GSCHED_IDLE_WAITS, 0u64, std.sync.Ordering.Relaxed);
+    rt_store_u64(sched, GSCHED_OWNER_TID, pool_tid());
+    rt_store_u64(sched, GSCHED_RECYCLE_NEXT, 0u64);
+    rt_store_u64(sched, GSCHED_TIMER_ARR, 0u64);
+    rt_store_u64(sched, GSCHED_TIMER_LEN, 0u64);
+    rt_store_u64(sched, GSCHED_TIMER_CAP, 0u64);
+    rt_store_u64(sched, GSCHED_SINCE_POLL, 0u64);
     green_state_init_fresh(sched + GSCHED_ROOT_STATE);
     green_state_init_fresh(sched + GSCHED_SCHED_STATE);
+    // Initialize embedded root waiter record.
+    let root_task: u64 = sched + GSCHED_ROOT_TASK;
+    rt_store_u64(root_task, GTASK_SCHED, sched);
+    rt_store_u64(root_task, GTASK_STACK_SLOT, 0u64);
+    rt_store_u64(root_task, GTASK_STACK_BASE, 0u64);
+    rt_store_u64(root_task, GTASK_STACK_TOP, 0u64);
+    rt_store_u64(root_task, GTASK_CODE, 0u64);
+    rt_store_u64(root_task, GTASK_ENV, 0u64);
+    rt_store_u64(root_task, GTASK_ENV_OWNED, 0u64);
+    std.rt.atomic_store_at<u64>(root_task + GTASK_STATE, GREEN_TASK_RUNNING, std.sync.Ordering.Relaxed);
+    rt_store_u64(root_task, GTASK_NEXT, 0u64);
+    rt_store_u64(root_task, GTASK_ARENA_FREE, 0u64);
+    rt_store_u64(root_task, GTASK_YIELDED, 0u64);
+    rt_store_u64(root_task, GTASK_WAIT_ADDR, 0u64);
+    std.rt.atomic_store_at<u64>(root_task + GTASK_WAIT_BUCKET, 0u64, std.sync.Ordering.Relaxed);
+    rt_store_u64(root_task, GTASK_WAIT_PREV, 0u64);
+    rt_store_u64(root_task, GTASK_WAIT_NEXT, 0u64);
+    rt_store_u64(root_task, GTASK_WAIT_LINKED, 0u64);
+    rt_store_u64(root_task, GTASK_INBOX_NEXT, 0u64);
+    rt_store_u64(root_task, GTASK_TIMER_IDX, 0u64);
+    rt_store_u64(root_task, GTASK_TIMER_DEADLINE, 0u64);
+    rt_store_u64(root_task, GTASK_IS_ROOT, 1u64);
+    rt_store_u64(root_task, GTASK_TIMED_OUT, 0u64);
     sched
 }
 
-/// Frees a finished or aborted task record on the scheduler stack (or during `green_sched_destroy`),
-/// releasing its arena block (and any overflow chain if the task was still parked) and returning its
-/// guarded stack slot to `sched`'s free list.
+/// Installs `sched` and its embedded root waiter record on the owning carrier thread with
+/// [[TLS_FLAG_GREEN]] set so root waits (`park_point`, `green_park`, `green_yield`) drive `sched`.
+/// Returns `(prev_green_flag, prev_sched, prev_task)` for [[green_carrier_exit]].
+@overflow(wrap)
+pub fn green_carrier_enter(sched: u64) -> (u64, u64, u64) {
+    if sched == 0u64 || rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    let prev_flag: u64 = tls_get(TLS_FLAGS) & TLS_FLAG_GREEN;
+    let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let prev_task: u64 = tls_get(TLS_GREEN_TASK);
+    tls_set(TLS_GREEN_SCHED, sched);
+    tls_set(TLS_GREEN_TASK, sched + GSCHED_ROOT_TASK);
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
+    (prev_flag, prev_sched, prev_task)
+}
+
+/// Restores the thread's carrier TLS slots saved by [[green_carrier_enter]].
+@overflow(wrap)
+pub fn green_carrier_exit(sched: u64, prev_flag: u64, prev_sched: u64, prev_task: u64) {
+    if sched != 0u64 && rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    tls_set(TLS_GREEN_SCHED, prev_sched);
+    tls_set(TLS_GREEN_TASK, prev_task);
+    tls_set(TLS_FLAGS, (tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | prev_flag)
+}
+
+/// Frees a finished (`GREEN_TASK_DONE`) task record on the scheduler stack, releasing its main
+/// arena block (`GTASK_ARENA_FREE`; overflow blocks were already released in `green_entry_run`)
+/// and returning its guarded stack slot to `sched`'s free list.
 @overflow(trap)
 priv fn green_task_dispose(sched: u64, task: u64) {
+    green_timer_remove(sched, task);
     let arena_base: u64 = rt_load_u64(task, GTASK_ARENA_FREE);
     if arena_base != 0u64 {
         rt_store_u64(task, GTASK_ARENA_FREE, 0u64);
         arena_block_free(arena_base)
-    } else {
-        let saved_base: u64 = rt_load_u64(task + GTASK_SAVED, GSTATE_ARENA_BASE);
-        if saved_base != 0u64 {
-            rt_store_u64(task + GTASK_SAVED, GSTATE_ARENA_BASE, 0u64);
-            let cur_base: u64 = rt_state_get(STATE_ARENA_BASE);
-            rt_state_set(STATE_ARENA_BASE, saved_base);
-            arena_release();
-            rt_state_set(STATE_ARENA_BASE, cur_base);
-            arena_block_free(saved_base)
-        }
     }
     let env_owned: u64 = rt_load_u64(task, GTASK_ENV_OWNED);
     let env: u64 = rt_load_u64(task, GTASK_ENV);
@@ -863,6 +1791,9 @@ priv fn green_task_dispose(sched: u64, task: u64) {
 @overflow(trap)
 pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
     if sched == 0u64 { return false }
+    if rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
     let slot: u64 = green_stack_acquire(sched);
     if slot == 0u64 { return false }
     let stack_base: u64 = rt_load_u64(slot, GSSLOT_BASE);
@@ -894,7 +1825,19 @@ pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
     rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
     rt_store_u64(task, GTASK_NEXT, 0u64);
     rt_store_u64(task, GTASK_ARENA_FREE, 0u64);
+    rt_store_u64(task, GTASK_YIELDED, 0u64);
+    rt_store_u64(task, GTASK_WAIT_ADDR, 0u64);
+    rt_store_u64(task, GTASK_WAIT_BUCKET, 0u64);
+    rt_store_u64(task, GTASK_WAIT_PREV, 0u64);
+    rt_store_u64(task, GTASK_WAIT_NEXT, 0u64);
+    rt_store_u64(task, GTASK_WAIT_LINKED, 0u64);
+    rt_store_u64(task, GTASK_INBOX_NEXT, 0u64);
+    rt_store_u64(task, GTASK_TIMER_IDX, 0u64);
+    rt_store_u64(task, GTASK_TIMER_DEADLINE, 0u64);
+    rt_store_u64(task, GTASK_IS_ROOT, 0u64);
+    rt_store_u64(task, GTASK_TIMED_OUT, 0u64);
     green_state_init_fresh(task + GTASK_SAVED);
+    rt_store_u64(sched, GSCHED_LIVE_TASKS, rt_load_u64(sched, GSCHED_LIVE_TASKS) + 1u64);
     green_ready_push(sched, task);
     true
 }
@@ -916,6 +1859,9 @@ pub fn green_sched_spawn_or_trap(sched: u64, job: || -> ()) {
 @overflow(trap)
 pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
     if sched == 0u64 { return (false, 0u64) }
+    if rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
     if rt_load_u64(sched, GSCHED_RUNNING) != 0u64 {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
     }
@@ -934,25 +1880,7 @@ pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
     tls_set(TLS_GREEN_SCHED, sched);
     tls_set(TLS_GREEN_TASK, 0u64);
 
-    let ok: bool = true;
-    let steps: u64 = 0u64;
-    while true {
-        let task: u64 = green_ready_pop(sched);
-        if task == 0u64 { break }
-        steps = steps + 1u64;
-        if !green_sched_step_task(sched, task) {
-            green_task_dispose(sched, task);
-            ok = false;
-            break
-        }
-        let st: u64 = rt_load_u64(task, GTASK_STATE);
-        if st == GREEN_TASK_READY {
-            green_ready_push(sched, task)
-        } else {
-            green_task_dispose(sched, task)
-        }
-    }
-    rt_store_u64(sched, GSCHED_STEPS, rt_load_u64(sched, GSCHED_STEPS) + steps);
+    let (ok, steps) = green_sched_loop(sched, 0u64);
 
     // Flush any profiler deltas (under ROOT_PROF_LOCK) and release any arena the scheduler touched.
     arena_release();
@@ -973,24 +1901,39 @@ pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
     (ok, steps)
 }
 
-/// Destroys `sched`, unmapping all owned stack slabs and refunding their VMA mapping budget.
+/// Destroys `sched`, unmapping all owned stack slabs, refunding their VMA mapping budget, and
+/// recycling the `GreenSched` record onto `GreenTable`'s `MADV_WIPEONFORK` free list (never freed,
+/// so a late remote wake targeting `GSCHED_SLEEP_SEQ` remains a harmless spurious wake).
 ///
-/// Traps with [[TRAP_REQUIRES_VIOLATION]] if `sched` is currently running. Callers must run a
-/// scheduler to completion before destroying it (a `GreenTasks` scope in 3c-1 never destroys a
-/// scheduler while tasks remain parked). Disposing parked tasks here frees their stack slots, env
-/// packets, saved arena blocks, and arena overflow chains, but does not unwind their stacks — any
-/// heap values still owned by abandoned parked tasks leak because their destructors do not run.
+/// Traps with [[TRAP_REQUIRES_VIOLATION]] if called from another thread, while `sched` is running,
+/// or while any task is still live (or the root waiter is still linked in a bucket): every spawned
+/// task must finish before its scheduler is destroyed.
 @overflow(trap)
 pub fn green_sched_destroy(sched: u64) {
     if sched == 0u64 { return () }
+    if rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
     if rt_load_u64(sched, GSCHED_RUNNING) != 0u64 {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
     }
-    while true {
-        let task: u64 = green_ready_pop(sched);
-        if task == 0u64 { break }
-        green_task_dispose(sched, task)
+    let root_task: u64 = sched + GSCHED_ROOT_TASK;
+    if rt_load_u64(sched, GSCHED_LIVE_TASKS) != 0u64
+        || rt_load_u64(sched, GSCHED_READY_HEAD) != 0u64
+        || std.rt.atomic_load_at<u64>(sched + GSCHED_INBOX_HEAD, std.sync.Ordering.Acquire) != 0u64
+        || std.rt.atomic_load_at<u64>(root_task + GTASK_WAIT_BUCKET, std.sync.Ordering.Acquire) != 0u64
+    {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
     }
+    green_timer_remove(sched, root_task);
+    let t_arr: u64 = rt_load_u64(sched, GSCHED_TIMER_ARR);
+    if t_arr != 0u64 {
+        rt_store_u64(sched, GSCHED_TIMER_ARR, 0u64);
+        rt_store_u64(sched, GSCHED_TIMER_LEN, 0u64);
+        rt_store_u64(sched, GSCHED_TIMER_CAP, 0u64);
+        rt_free(t_arr)
+    }
+    rt_store_u64(sched, GSCHED_LIVE_TASKS, 0u64);
     let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
     let slab: u64 = rt_load_u64(sched, GSCHED_SLABS_HEAD);
     rt_store_u64(sched, GSCHED_SLABS_HEAD, 0u64);
@@ -1010,7 +1953,12 @@ pub fn green_sched_destroy(sched: u64) {
         rt_free(slab);
         slab = next
     }
-    rt_free(sched)
+    rt_store_u64(sched, GSCHED_OWNER_TID, 0u64);
+    if page != 0u64 {
+        green_sched_recycle_push(page, sched)
+    } else {
+        rt_free(sched)
+    }
 }
 
 /// Runs `job` to completion on its own 256 KiB guarded stack on the calling thread through the real

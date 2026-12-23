@@ -776,6 +776,50 @@ pub fn det_sched_dispatch(op: u64, slot_a: u64, a0: u64, a1: u64, a2: u64) -> u6
     provide { DetHookCall } { DetHookCall.call(fp, op, run, a0, a1, a2) }
 }
 
+/// Stack-allocated request payload passed via `det_sched_dispatch(POOL_HOOK_GREEN, ..., GREEN_OP_PARK_POINT, req_a)`.
+/// Copied into locals inside `green_hook_run` before switching; no pointer is retained after return.
+@repr(C) @interior_mut
+pub struct GreenParkReq {
+    pub addr: u64 = 0u64,
+    pub expect: u64 = 0u64,
+    pub has_timeout: u64 = 0u64,
+    pub timeout_ns: u64 = 0u64,
+}
+
+/// Raw address of a stack-allocated [[GreenParkReq]].
+pub fn green_park_req_addr(r: GreenParkReq) -> u64 = @intrinsic("atomic_addr");
+
+/// Pool hook operation id for green-thread entry and shared dispatch (`blood_rt_pool_hook`).
+pub const POOL_HOOK_GREEN: u64 = 3u64;
+/// Pool-page offset of the green runtime's process-wide publication line (`POOL_HOOK_OFF + 1024`,
+/// within `POOL_PAGE_BYTES = 49152`): holds `{ hook_fp, page }` (the `det_sched_dispatch` slot),
+/// followed by the published hook job code pointer at `+16`.
+pub const GREEN_LINE_OFF: u64 = 48128u64;
+pub const GREEN_HOOK_CODE_OFF: u64 = GREEN_LINE_OFF + 16u64;
+
+/// Green hook operations dispatched through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, arg)`.
+pub const GREEN_OP_YIELD: u64 = 1u64;
+pub const GREEN_OP_WAKE_ONE: u64 = 2u64;
+pub const GREEN_OP_WAKE_ALL: u64 = 3u64;
+pub const GREEN_OP_PARK_SWITCH: u64 = 4u64;
+pub const GREEN_OP_PARK_POINT: u64 = 5u64;
+
+/// Notifies the green-thread parking table on `addr` if green scheduling has published its hook on
+/// the pool page. Returns before reading `RtRoot` under the BIR VM and on WebAssembly so VM fiber
+/// test tiers stay intact, and reads `ROOT_POOL_PAGE` and `GREEN_HOOK_CODE_OFF` with `SeqCst`
+/// ordering after the caller's wake-word store (zero fences on x86-64; zero linked green code in
+/// programs that never publish green).
+@inline
+pub fn green_wake_u32(addr: u64, all: bool) {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return () }
+    let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.SeqCst);
+    if page == 0u64 { return () }
+    let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.SeqCst);
+    if code == 0u64 { return () }
+    let op: u64 = if all { GREEN_OP_WAKE_ALL } else { GREEN_OP_WAKE_ONE };
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, op, addr);
+}
+
 /// Brief spin budget for a once-init latch before parking with `park_u32`.
 pub const ONCE_SPIN_BEFORE_PARK: u64 = 64u64;
 
