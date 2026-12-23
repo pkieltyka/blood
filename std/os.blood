@@ -325,6 +325,8 @@ pub fn std.os.close(move fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Err
             if std.os.target() is .Windows {
                 win_fd_close(raw)?
             } else {
+                let closing: bool = std.rt.green_io_close_begin(raw);
+                defer { if closing { std.rt.green_io_close_end(raw) } }
                 provide { std.os.FdAtSys } { std.os.FdAtSys.close(raw)? };
                 ()
             }

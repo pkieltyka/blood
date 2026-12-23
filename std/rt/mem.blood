@@ -798,13 +798,28 @@ pub const GREEN_LINE_OFF: u64 = 48128u64;
 pub const GREEN_HOOK_CODE_OFF: u64 = GREEN_LINE_OFF + 16u64;
 pub const GREEN_TABLE_OFF: u64 = GREEN_LINE_OFF + 24u64;
 
-/// Shared `GreenTable` layout constants (defined here so `green_completion_word` in `mem.blood`
-/// and `green_wait` in `sync.blood` never pull `std/rt/green.blood` into programs without green).
+/// Shared `GreenTable` layout constants (defined here so `green_completion_word`, `green_io_close_begin`
+/// in `mem.blood`, and `green_wait` in `sync.blood` never pull `std/rt/green.blood` into programs
+/// without green).
 pub const GREEN_BUCKETS: u64 = 256u64;
 pub const GREEN_BUCKET_STRIDE: u64 = 64u64;
 pub const GREEN_COMP_SLOTS: u64 = 64u64;
 pub const GREEN_COMP_STRIDE: u64 = 64u64;
 pub const GTBL_COMP_OFF: u64 = GREEN_BUCKETS * GREEN_BUCKET_STRIDE;
+pub const GTBL_RECYCLE_OFF: u64 = GTBL_COMP_OFF + GREEN_COMP_SLOTS * GREEN_COMP_STRIDE;
+/// Process-local epoch stored inside the `MADV_WIPEONFORK` table (zeroed in a forked child so
+/// inherited `GreenSched` pollers and copied parked waiters from the parent are detected as stale
+/// before any registration, poll, unlink, or eventfd write).
+pub const GTBL_PROCESS_EPOCH_OFF: u64 = GTBL_RECYCLE_OFF + 64u64;
+/// Page-aligned 1,024-slot directory of per-fd chunk pointers (`1024 * 8 = 8192` bytes = 2 pages;
+/// all zeros means no chunks allocated; wiped on `fork()`).
+pub const GTBL_FD_DIR_OFF: u64 = GTBL_RECYCLE_OFF + 4096u64;
+pub const GREEN_FD_DIR_SLOTS: u64 = 1024u64;
+pub const GREEN_FD_CHUNK_ENTRIES: u64 = 1024u64;
+pub const GREEN_FD_ENTRY_BYTES: u64 = 64u64;
+pub const GREEN_FD_CHUNK_BYTES: u64 = GREEN_FD_CHUNK_ENTRIES * GREEN_FD_ENTRY_BYTES;
+pub const GREEN_FD_MAX: u64 = GREEN_FD_DIR_SLOTS * GREEN_FD_CHUNK_ENTRIES;
+pub const GTBL_BYTES: u64 = GTBL_FD_DIR_OFF + GREEN_FD_DIR_SLOTS * 8u64;
 
 /// Green hook operations dispatched through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, arg)`.
 pub const GREEN_OP_YIELD: u64 = 1u64;
@@ -812,6 +827,31 @@ pub const GREEN_OP_WAKE_ONE: u64 = 2u64;
 pub const GREEN_OP_WAKE_ALL: u64 = 3u64;
 pub const GREEN_OP_PARK_SWITCH: u64 = 4u64;
 pub const GREEN_OP_PARK_POINT: u64 = 5u64;
+pub const GREEN_OP_IO_DEADLINE: u64 = 6u64;
+pub const GREEN_OP_IO_WAIT: u64 = 7u64;
+pub const GREEN_OP_IO_CLOSE_BEGIN: u64 = 8u64;
+pub const GREEN_OP_IO_CLOSE_END: u64 = 9u64;
+
+/// Direction flags and result codes for [[green_io_wait]].
+pub const GREEN_IO_READ: u32 = 1u32;
+pub const GREEN_IO_WRITE: u32 = 2u32;
+pub const GREEN_IO_OFF: i64 = 0i64;
+pub const GREEN_IO_READY: i64 = 1i64;
+pub const GREEN_IO_TIMED_OUT: i64 = 2i64;
+pub const GREEN_IO_CANCELLED: i64 = 3i64;
+pub const GREEN_IO_CLOSED: i64 = 4i64;
+
+/// Stack-allocated request/response payload for `GREEN_OP_IO_WAIT`.
+@repr(C) @interior_mut
+pub struct GreenIoWaitReq {
+    pub fd: i64 = 0i64,
+    pub dir: u64 = 0u64,
+    pub deadline_ns: u64 = 0u64,
+    pub result: i64 = 0i64,
+}
+
+/// Raw address of a stack-allocated [[GreenIoWaitReq]].
+pub fn green_io_wait_req_addr(r: GreenIoWaitReq) -> u64 = @intrinsic("atomic_addr");
 
 /// Notifies the green-thread parking table on `addr` if green scheduling has published its hook on
 /// the pool page. Returns before reading `RtRoot` under the BIR VM and on WebAssembly so VM fiber
@@ -851,6 +891,80 @@ pub fn green_park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> 
     let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_PARK_POINT, req_a);
     let _ = std.u64.black_box(req_a);
     true
+}
+
+/// Computes an absolute deadline on the active green carrier's monotonic clock (`GSCHED_CLOCK_NOW`),
+/// or returns `0` for `None` or off a carrier (`0` = untimed; `1` = already due for `.Some(0)`).
+/// Lives in `std/rt/mem.blood` so `std.sys.Net` and `std.sys.Poll` never reference `green.blood`.
+@overflow(trap)
+pub fn green_io_deadline(timeout_ns: std.Option<u64>) -> u64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
+    match timeout_ns {
+        .None => 0u64,
+        .Some(ns) => {
+            let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+            if page == 0u64 { return 0u64 }
+            let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+            if code == 0u64 { return 0u64 }
+            det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_IO_DEADLINE, ns)
+        },
+    }
+}
+
+/// Waits on descriptor `fd` for direction `dir` (`GREEN_IO_READ` or `GREEN_IO_WRITE`) until
+/// `deadline_ns` (`0` = untimed, `1` = already due, or an absolute value from [[green_io_deadline]]).
+/// Returns [[GREEN_IO_OFF]] when not on a green carrier, [[GREEN_IO_READY]] when the kernel reports
+/// readiness, [[GREEN_IO_TIMED_OUT]], [[GREEN_IO_CANCELLED]], [[GREEN_IO_CLOSED]], or `-errno`.
+@overflow(trap)
+pub fn green_io_wait(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return GREEN_IO_OFF }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return GREEN_IO_OFF }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return GREEN_IO_OFF }
+    let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if code == 0u64 { return GREEN_IO_OFF }
+    let req = GreenIoWaitReq { fd: fd.to_i64(), dir: dir.to_u64(), deadline_ns, result: GREEN_IO_OFF };
+    let req_a: u64 = green_io_wait_req_addr(req);
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_IO_WAIT, req_a);
+    let _ = std.u64.black_box(req_a);
+    req.result
+}
+
+/// First half of the `std.os.close` hook (runs on any Linux thread, with or without `TLS_FLAG_GREEN`).
+/// Costs programs without green network waits at most three plain loads (pool page, table pointer,
+/// directory slot) with no store, lock, or syscall. Returns `true` if `fd`'s closing count was
+/// incremented and the caller must pair it with [[green_io_close_end]] after the system close.
+@inline
+@overflow(wrap)
+pub fn green_io_close_begin(fd: i32) -> bool {
+    if !std.os.linux() || std.perf.steps() != 0u64 || fd < 0i32 { return false }
+    let fd_u: u64 = fd.to_u64();
+    if fd_u >= GREEN_FD_MAX { return false }
+    let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire);
+    if page == 0u64 { return false }
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { return false }
+    let chunk: u64 = std.rt.atomic_load_at<u64>(table + GTBL_FD_DIR_OFF + ((fd_u >> 10u64) << 3u64), std.sync.Ordering.Acquire);
+    if chunk == 0u64 { return false }
+    let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if code == 0u64 { return false }
+    det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_IO_CLOSE_BEGIN, fd_u) != 0u64
+}
+
+/// Second half of the `std.os.close` hook; called only when [[green_io_close_begin]] returned `true`,
+/// decrementing `fd`'s closing count whether the system close succeeded or failed.
+@cold
+@overflow(wrap)
+pub fn green_io_close_end(fd: i32) {
+    if !std.os.linux() || std.perf.steps() != 0u64 || fd < 0i32 { return () }
+    let fd_u: u64 = fd.to_u64();
+    if fd_u >= GREEN_FD_MAX { return () }
+    let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire);
+    if page == 0u64 { return () }
+    let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if code == 0u64 { return () }
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_IO_CLOSE_END, fd_u);
 }
 
 /// Returns the address of the completion sequence `u32` word in `page`'s published `GreenTable`
