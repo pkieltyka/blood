@@ -3301,6 +3301,37 @@ priv fn green_task_dispose(sched: u64, task: u64) {
     rt_free(task)
 }
 
+/// Initializes a newly allocated `GreenTask` record in state `GREEN_TASK_NEW` with zero stack
+/// fields (filled immediately by [[green_sched_spawn_parts]] for local starts, or by
+/// [[green_task_adopt]] on the target carrier for remote starts).
+@overflow(trap)
+priv fn green_task_init(task: u64, sched: u64, live: u64, code: u64, env: u64, pay: u64) {
+    rt_store_u64(task, GTASK_SCHED, sched);
+    rt_store_u64(task, GTASK_STACK_SLOT, 0u64);
+    rt_store_u64(task, GTASK_STACK_BASE, 0u64);
+    rt_store_u64(task, GTASK_STACK_TOP, 0u64);
+    rt_store_u64(task, GTASK_CODE, code);
+    rt_store_u64(task, GTASK_ENV, env);
+    rt_store_u64(task, GTASK_ENV_OWNED, if pay > 0u64 { 1u64 } else { 0u64 });
+    rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
+    rt_store_u64(task, GTASK_NEXT, 0u64);
+    rt_store_u64(task, GTASK_ARENA_FREE, 0u64);
+    rt_store_u64(task, GTASK_YIELDED, 0u64);
+    rt_store_u64(task, GTASK_WAIT_ADDR, 0u64);
+    rt_store_u64(task, GTASK_WAIT_BUCKET, 0u64);
+    rt_store_u64(task, GTASK_WAIT_PREV, 0u64);
+    rt_store_u64(task, GTASK_WAIT_NEXT, 0u64);
+    rt_store_u64(task, GTASK_WAIT_LINKED, 0u64);
+    rt_store_u64(task, GTASK_INBOX_NEXT, 0u64);
+    rt_store_u64(task, GTASK_TIMER_IDX, 0u64);
+    rt_store_u64(task, GTASK_TIMER_DEADLINE, 0u64);
+    rt_store_u64(task, GTASK_IS_ROOT, 0u64);
+    rt_store_u64(task, GTASK_TIMED_OUT, 0u64);
+    rt_store_u64(task, GTASK_LIVE, live);
+    rt_store_u64(task, GTASK_WAIT_EPOCH, 0u64);
+    green_state_init_fresh(task + GTASK_SAVED)
+}
+
 /// Spawns `(code, raw_env, pay)` onto `sched`'s FIFO ready queue on a 256 KiB guarded stack from
 /// `sched`'s slab pool, associating it with `live` (the enclosing `GreenTasks` scope's live word,
 /// or `0` for raw scheduler tasks). Copies the `pay`-byte capture packet into heap storage owned
@@ -3332,30 +3363,10 @@ pub fn green_sched_spawn_parts(sched: u64, live: u64, code: u64, raw_env: u64, p
     } else {
         0u64
     };
-    rt_store_u64(task, GTASK_SCHED, sched);
+    green_task_init(task, sched, live, code, env, pay);
     rt_store_u64(task, GTASK_STACK_SLOT, slot);
     rt_store_u64(task, GTASK_STACK_BASE, stack_base);
     rt_store_u64(task, GTASK_STACK_TOP, stack_base + GREEN_STACK_BYTES);
-    rt_store_u64(task, GTASK_CODE, code);
-    rt_store_u64(task, GTASK_ENV, env);
-    rt_store_u64(task, GTASK_ENV_OWNED, if pay > 0u64 { 1u64 } else { 0u64 });
-    rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
-    rt_store_u64(task, GTASK_NEXT, 0u64);
-    rt_store_u64(task, GTASK_ARENA_FREE, 0u64);
-    rt_store_u64(task, GTASK_YIELDED, 0u64);
-    rt_store_u64(task, GTASK_WAIT_ADDR, 0u64);
-    rt_store_u64(task, GTASK_WAIT_BUCKET, 0u64);
-    rt_store_u64(task, GTASK_WAIT_PREV, 0u64);
-    rt_store_u64(task, GTASK_WAIT_NEXT, 0u64);
-    rt_store_u64(task, GTASK_WAIT_LINKED, 0u64);
-    rt_store_u64(task, GTASK_INBOX_NEXT, 0u64);
-    rt_store_u64(task, GTASK_TIMER_IDX, 0u64);
-    rt_store_u64(task, GTASK_TIMER_DEADLINE, 0u64);
-    rt_store_u64(task, GTASK_IS_ROOT, 0u64);
-    rt_store_u64(task, GTASK_TIMED_OUT, 0u64);
-    rt_store_u64(task, GTASK_LIVE, live);
-    rt_store_u64(task, GTASK_WAIT_EPOCH, 0u64);
-    green_state_init_fresh(task + GTASK_SAVED);
     rt_store_u64(sched, GSCHED_LIVE_TASKS, rt_load_u64(sched, GSCHED_LIVE_TASKS) + 1u64);
     if first { green_ready_push_first(sched, task) } else { green_ready_push(sched, task) }
     true
