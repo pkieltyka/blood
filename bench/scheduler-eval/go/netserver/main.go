@@ -75,15 +75,20 @@ func handleConn(conn net.Conn) {
 }
 
 func main() {
+	host := flag.String("host", "127.0.0.1", "IPv4 loopback address to listen on")
 	port := flag.Int("port", 18900, "TCP port to listen on")
 	flag.Parse()
 	if *port < 0 || *port > 65535 {
 		os.Exit(2)
 	}
+	ip := net.ParseIP(*host)
+	if ip == nil || ip.To4() == nil || !ip.IsLoopback() {
+		os.Exit(2)
+	}
 
 	lc := net.ListenConfig{KeepAlive: -1}
 	lc.SetMultipathTCP(false)
-	ln, err := lc.Listen(context.Background(), "tcp4", fmt.Sprintf("0.0.0.0:%d", *port))
+	ln, err := lc.Listen(context.Background(), "tcp4", fmt.Sprintf("%s:%d", ip.To4().String(), *port))
 	if err != nil {
 		os.Exit(1)
 	}
