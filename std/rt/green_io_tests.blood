@@ -1646,7 +1646,7 @@ test "green io: creation epoll probe refusal returns -errno without parking and 
     let code: i32 = (st >> 8i32) & 255i32;
     assert exited && code == 101i32
     assert report.contains("blood trap: requires_violation")
-    assert report.contains("epoll_wait failed permanently (errno=9,")
+    assert report.contains("blood green carrier: epoll_wait failed permanently (errno=9, poller descriptor closed or replaced)\n")
 }
 
 test "green io: forked child poller repair preserves reused inherited fd and destroy ignores stale wait count" {
@@ -1705,7 +1705,7 @@ test "green io: forked child poller repair preserves reused inherited fd and des
     assert st == 0i32
 }
 
-test "green io: reused fd waiting on outstanding close_end returns READY when end and data precede 50 ms deadline despite 100 ms compute" {
+test "green io: reused fd waiting on outstanding close_end returns READY when end and data precede deadline" {
     if !gio_supported() { return () }
     let (st, _) = gio_child(|| -> () {
         let (a, b) = gio_socketpair();
@@ -1734,24 +1734,69 @@ test "green io: reused fd waiting on outstanding close_end returns READY when en
         }
         defer { gio_close_std(fd_num); gio_close_std(nb) }
 
+        let dl_w = GioWord {};
+        let dl_a: u64 = gio_word_addr(dl_w);
         let res = GioWord {};
         let res_a: u64 = gio_word_addr(res);
         assert green_sched_spawn(sched, || -> () {
-            let r: i64 = green_io_wait(fd_num, GREEN_IO_READ, green_io_deadline(.Some(50_000_000u64)));
+            // Generous 5 s carrier-clock deadline; sibling advances GSCHED_CLOCK_NOW past it after
+            // completing close_end and sending 0xAB, so the test never depends on host scheduling.
+            let dl: u64 = green_io_deadline(.Some(5_000_000_000u64));
+            std.rt.atomic_store_at<u64>(dl_a, dl, std.sync.Ordering.Release);
+            let r: i64 = green_io_wait(fd_num, GREEN_IO_READ, dl);
             std.rt.atomic_store_at<u64>(res_a, r.to_u64(), std.sync.Ordering.Release)
         })
         assert green_sched_spawn(sched, || -> () {
-            // Complete the old close_end and send 0xAB before the 50 ms deadline, then compute for 100 ms.
+            let dl: u64 = std.rt.atomic_load_at<u64>(dl_a, std.sync.Ordering.Acquire);
+            assert dl != 0u64
             green_io_close_end(fd_num);
             assert gio_try_send_byte(nb, 0xABu8) == 1i64
-            let until: u64 = std.rt.monotonic_ns() + 100_000_000u64;
-            while std.rt.monotonic_ns() < until {}
+            rt_store_u64(sched, GSCHED_CLOCK_NOW, dl + 1u64)
         })
         let (ok1, _) = green_sched_run_all(sched);
         assert ok1
         assert std.rt.atomic_load_at<u64>(res_a, std.sync.Ordering.Acquire) == GREEN_IO_READY.to_u64()
         let (gn, gb) = gio_try_recv_byte(fd_num);
         assert gn == 1i64 && gb == 0xABu8
+    });
+    assert st == 0i32
+}
+
+test "green io: green_sched_run_all resets GSCHED_IO_TICKS before returning to an active root" {
+    if !gio_supported() { return () }
+    let (st, _) = gio_child(|| -> () {
+        let sched: u64 = green_sched_new();
+        assert sched != 0u64
+        defer green_sched_destroy(sched)
+        let (pf, ps, pt) = green_carrier_enter(sched);
+        defer green_carrier_exit(sched, pf, ps, pt)
+
+        // Child makes 15 ticks (one shy of GREEN_IO_TICK_LIMIT = 16) and exits via green_sched_run_all (wait_target == 0).
+        assert green_sched_spawn(sched, || -> () {
+            let i: u64 = 0u64;
+            while i < 15u64 {
+                green_io_tick();
+                i = i + 1u64
+            }
+        })
+        let (ok0, _) = green_sched_run_all(sched);
+        assert ok0
+        assert rt_load_u64(sched, GSCHED_IO_TICKS) == 0u64
+
+        // Spawn a sibling: root's first tick must NOT yield early; its 16th tick must yield.
+        let sib_ran = GioWord {};
+        let sib_a: u64 = gio_word_addr(sib_ran);
+        assert green_sched_spawn(sched, || -> () {
+            std.rt.atomic_store_at<u64>(sib_a, 1u64, std.sync.Ordering.Release)
+        })
+        green_io_tick();
+        assert std.rt.atomic_load_at<u64>(sib_a, std.sync.Ordering.Acquire) == 0u64
+        let j: u64 = 1u64;
+        while j < 16u64 {
+            green_io_tick();
+            j = j + 1u64
+        }
+        assert std.rt.atomic_load_at<u64>(sib_a, std.sync.Ordering.Acquire) == 1u64
     });
     assert st == 0i32
 }
