@@ -1370,9 +1370,13 @@ priv fn pool_fork_on_green_frame(off_pool: bool) {
         let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
         frame.sched = 16u64
         if off_pool {
-            provide { std.rt.OffPoolTasks } { let _ = Tasks.fork(frame, || -> () { () }).inner.task_id }
+            provide { std.rt.OffPoolTasks } {
+                let t = Tasks.fork(frame, || -> () { () })
+                task_forget(move t)
+            }
         } else {
-            let _ = Tasks.fork(frame, || -> () { () }).inner.task_id
+            let t = Tasks.fork(frame, || -> () { () })
+            task_forget(move t)
         }
     }
 }

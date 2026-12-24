@@ -1187,12 +1187,14 @@ pub fn green_io_tick() {
 }
 
 /// True when the current native thread is executing on an active green carrier (`TLS_FLAG_GREEN`
-/// set). Always `false` under the BIR VM and on WebAssembly without reading TLS. Inlined always:
-/// every lock, fork and join of a pool program asks this, and a call would cost more than the answer.
+/// set). Always `false` on WebAssembly, and under the BIR VM, whose fibers never set the flag.
+///
+/// Every lock, fork and join of a pool program asks this, so it has to be inlined. No `std.perf.steps()`
+/// here or in [[green_self_task_id]]: a release build never inlines a function that reads a counter
+/// into another part of the program, not even with `@inline(always)`. [[task_tls_read]] is the same on both engines.
 @inline(always)
 pub fn green_on_carrier() -> bool {
-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return false }
-    (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64
+    std.os.target_os() != 3u8 && (task_tls_read(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64
 }
 
 /// Returns the active green carrier scheduler pointer on this thread when `TLS_FLAG_GREEN` is
@@ -1209,9 +1211,8 @@ pub fn green_active_sched() -> u64 {
 /// 0`), off a carrier, under the BIR VM, or on WebAssembly.
 @inline(always)
 pub fn green_self_task_id() -> u64 {
-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
-    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
-    let task: u64 = tls_get(TLS_GREEN_TASK);
+    if !green_on_carrier() { return 0u64 }
+    let task: u64 = task_tls_read(TLS_GREEN_TASK);
     if task != 0u64 { task | 1u64 } else { 0u64 }
 }
 
