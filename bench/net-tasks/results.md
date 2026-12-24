@@ -194,6 +194,15 @@ head `6a3198dfa9a6da307994073d28b2c0f7e5e913bb`) against Go 1.27.4, for
 points (5 runs for one-core `echo-1000` and `new`, 3 runs for all others). Medians with `[min–max]`.
 Every reply was checked; none was wrong or missing.
 
+In the older sections above, `green` ran `Net.serve_each`; here and in the current runner, `green`
+runs `Net.serve` and `green-each` keeps `Net.serve_each`. Unlike the earlier sections (which ran
+without connection tracking, `conntrack=0`), this host network namespace has active `nf_conntrack`
+(`conntrack=20,000–72,000`), lowering both Blood and Go by about 11–13 %; compare figures only
+within this table (a 5-round paired check of `green-each` on `790af5dc` vs `c1f3f25c` gave 118.0k
+vs 118.2k replies/s at 5.49 GHz, confirming no regression in `std`). One-core points use 4 client
+workers and 2-, 4- and 8-core points use 8 for `echo-1000` and `wait-open` (`jobs_of` in
+`run.blood`); `short` and `new` always use 4 echo/short workers (plus 1 burst worker for `new`).
+
 ### `echo-1000` (thousand replies/s; `p99` ms; `client_idle_pct`)
 
 | Cores | `GreenTasks` (`Net.serve`) | Go (`GOMAXPROCS=N`) |
@@ -205,7 +214,10 @@ Every reply was checked; none was wrong or missing.
 | 8 | 931.4 [929.8–931.4] (p99 1.36 ms, idle 13 %) | 1,085.3 [1,082.6–1,088.9] \* (p99 1.50 ms, idle 2 %) |
 
 \* Client near saturation (`client_idle_pct` 1–2 %), so this is a lower bound for Go on 8 cores.
-`GreenTasks` scales 7.92× from 1 to 8 cores with server CPU per reply flat at 5.7–5.8 µs.
+Go is ahead in throughput at every core count: 17 % faster on 1 core, 6 % on 2, 13 % on 4, and at
+least 17 % on 8. Both scale nearly linearly from 1 to 8 cores: `GreenTasks` reaches 7.92× (with
+server CPU per reply flat at 5.7–5.8 µs) and Go reaches at least 7.90× (1,085.3 / 137.3, lower
+bound).
 
 ### `short` (2,500 connections/s; server CPU time per connection, µs)
 
@@ -217,31 +229,38 @@ Every reply was checked; none was wrong or missing.
 | 4 | 30.0 [29.6–30.0] (p99 0.054 ms) | 32.8 [32.8–32.8] (p99 0.055 ms) |
 | 8 | 31.6 [31.6–32.8] (p99 0.057 ms) | 32.8 [32.8–33.2] (p99 0.053 ms) |
 
-`GreenTasks` stays below Go's CPU time per connection at every core count, though its median rises
-by 4.4 µs (+16 %) from 1 to 8 cores (above the single-core spread); profile before changing the
-shared cancel hub or slots vector. One `green` run saw a brief foreign-CPU burst (`foreign_pct=378`),
-giving the 30.4 µs high end.
+`GreenTasks` has lower medians than Go at every core count, though on 1 core the ranges overlap
+(27.2–30.4 vs 29.6–30.4 µs) and on 8 cores they meet at 32.8 µs (one 10 ms clock tick is 0.4 µs per
+connection here, so 31.6 against 32.8 µs is three ticks). `GreenTasks`'s median rises by 4.4 µs
+(+16 %) from 1 to 8 cores (above the single-core spread); profile before changing the shared cancel
+hub or slots vector. One `green` run saw a brief foreign-CPU burst (`foreign_pct=378`), giving the
+30.4 µs high end.
 
 ### `new` (1,000 new clients onto `echo-1000`; last first reply `first_max`, ms)
 
 | Cores | `GreenTasks` (`Net.serve`) | Go (`GOMAXPROCS=N`) |
 |---|---|---|
-| 1 | 129.7 [129.5–130.7] (`own_max` 100.7 ms) | 39.3 [35.3–44.2] (`own_max` 23.2 ms) |
-| 2 | 51.6 [49.5–64.8] (`own_max` 22.4 ms) | 33.4 [32.6–34.2] (`own_max` 17.3 ms) |
-| 4 | 33.8 [33.5–33.9] (`own_max` 12.1 ms) | 31.7 [31.6–32.5] (`own_max` 13.6 ms) |
-| 8 | 32.4 [31.8–33.4] \* (`own_max` 5.3 ms) | 31.8 [31.7–31.8] \* (`own_max` 10.8 ms) |
+| 1 | 129.7 [129.5–130.7] (`own_max` 100.7 ms, idle 73 %) | 39.3 [35.3–44.2] (`own_max` 23.2 ms, idle 70 %) |
+| 2 | 51.6 [49.5–64.8] (`own_max` 22.4 ms, idle 53 %) | 33.4 [32.6–34.2] (`own_max` 17.3 ms, idle 50 %) |
+| 4 | 33.8 [33.5–33.9] (`own_max` 12.1 ms, idle 13 %) | 31.7 [31.6–32.5] (`own_max` 13.6 ms, idle 6 %) |
+| 8 | 32.4 [31.8–33.4] \* (`own_max` 5.3 ms, idle 0 %) | 31.8 [31.7–31.8] \* (`own_max` 10.8 ms, idle 0 %) |
 
-\* Both 8-core `new` runs had `client_idle_pct` 0 % (background echoers saturated the 4 echo client
-workers at 585.7k rps for Blood and 571.2k rps for Go).
+Go answers new clients under load much sooner on 1 core (39.3 vs 129.7 ms for the last new client)
+and on 2 cores (33.4 vs 51.6 ms); by 4 and 8 cores both are near 32–34 ms. \* This load has 4 echo
+workers that saturate near 580k replies/s, so 4-core Go (6 % client idle) is already close to that
+limit and both 8-core points (0 % idle; 585.7k rps for Blood, 571.2k for Go) are client-limited.
 
 ### `wait-open` (10,000 open connections, 100 ms waits)
 
-| Cores | `GreenTasks` peak RSS (KiB/conn) | `GreenTasks` rps / p99 | Go peak RSS (KiB/conn) | Go rps / p99 |
+| Cores | `GreenTasks` peak RSS (KiB/conn) | `GreenTasks` thousand rps / p99 ms | Go peak RSS (KiB/conn) | Go thousand rps / p99 ms |
 |---|---|---|---|---|
-| 1 | 50.3 [50.2–50.5] MiB (5.15) | 71.2k / 44.30 ms | 40.6 [40.6–40.6] MiB (4.16) | 59.4k / 102.76 ms |
-| 2 | 50.1 [50.1–50.4] MiB (5.13) | 99.8k / 3.17 ms | 40.9 [40.9–41.0] MiB (4.19) | 91.0k / 39.45 ms |
-| 4 | 50.2 [50.1–50.5] MiB (5.14) | 99.9k / 0.26 ms | 41.2 [40.9–41.2] MiB (4.21) | 89.4k / 28.51 ms |
-| 8 | 49.7 [49.7–49.7] MiB (5.09) | 99.9k / 0.20 ms | 41.8 [41.5–41.8] MiB (4.28) | 99.2k / 2.16 ms |
+| 1 | 50.3 [50.2–50.5] MiB (5.15) | 71.2 [71.0–71.4] / 44.30 [42.60–44.43] | 40.6 [40.6–40.6] MiB (4.16) | 59.4 [58.7–59.4] / 102.76 [102.24–103.02] |
+| 2 | 50.1 [50.1–50.4] MiB (5.13) | 99.8 [99.7–99.8] / 3.17 [2.23–5.60] | 40.9 [40.9–41.0] MiB (4.19) | 91.0 [90.7–91.8] / 39.45 [33.55–40.37] |
+| 4 | 50.2 [50.1–50.5] MiB (5.14) | 99.9 [99.9–99.9] / 0.26 [0.24–0.33] | 41.2 [40.9–41.2] MiB (4.21) | 89.4 [88.1–95.7] / 28.51 [16.97–28.64] |
+| 8 | 49.7 [49.7–49.7] MiB (5.09) | 99.9 [99.9–99.9] / 0.20 [0.19–0.20] | 41.8 [41.5–41.8] MiB (4.28) | 99.2 [99.0–99.3] / 2.16 [2.11–5.42] |
+
+Blood uses 19 to 24 % more memory per connection than Go (5.09–5.15 vs 4.16–4.28 KiB/connection). In
+return it answers more requests on 1, 2 and 4 cores, with a lower p99 at every core count.
 
 ### Issue #25 checks
 

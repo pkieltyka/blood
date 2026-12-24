@@ -232,13 +232,16 @@ priv fn point(name: str, load: str, server: Server, jobs: Vec<Job>, warm: u64, w
             }
             k += 1u64
         }
-        let one = server.cpus.len() == 1u64
         let foreign = 0u64
         for c in 0u64..m1.len() { if !ours(c, server.cpus, jobs) { foreign += m1[c] - m0[c] } }
         // Time in the network's soft interrupts is not in the process's own time, but in its CPU's.
         let core = 0u64
         for c in 0u64..m1.len() { if ours(c, server.cpus, []) { core += m1[c] - m0[c] } }
-        let sibling = if one { m1[18u64] - m0[18u64] } else { 0u64 }
+        let sibling = 0u64
+        for c in server.cpus {
+            let s = c + 16u64
+            if c < 16u64 && s < m1.len() && !ours(s, server.cpus, []) { sibling += m1[s] - m0[s] }
+        }
         let ticks = u1 + k1 - u0 - k0
         let line = "server=$name load=$load warm_s=${warm / MS / 1000u64} window_s=${window / MS / 1000u64} rps=${done * 1_000_000_000u64 / window} core_pct=${core * 1_000_000_000u64 / span} cpu_pct=${ticks * 1_000_000_000u64 / span} user_pct=${(u1 - u0) * 1_000_000_000u64 / span}"
         if done > 0u64 { line.push(" core_us_each=${us(core * 10_000_000u64 / done)} cpu_us_each=${us(ticks * 10_000_000u64 / done)} user_us_each=${us((u1 - u0) * 10_000_000u64 / done)}") }
