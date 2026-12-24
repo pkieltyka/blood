@@ -9215,16 +9215,9 @@ pub fn task_native_join(task_id: u64, cell: u64) {
         return ()
     }
     if tag == TASK_ID_SCHED_POOL {
-        if green_on_carrier() {
-            rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
-            return ()
-        }
+        // [[pool_wait]] and [[blocking_wait]] refuse a green carrier themselves, before they look at the task.
         pool_wait(live, cell, 1u64);
     } else if tag == TASK_ID_SCHED_BLOCKING {
-        if green_on_carrier() {
-            rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
-            return ()
-        }
         blocking_wait(live, cell, 1u64);
     } else if tag == TASK_ID_SCHED_GREEN {
         if live < 4096u64 || (live & 7u64) != 0u64 {
