@@ -884,13 +884,6 @@ priv fn rtb_run_one_offload_frame(ran_a: u64) -> bool {
     ok
 }
 
-priv fn rtb_scribble_stack(depth: u64, acc: u64) -> u64 {
-    if depth == 0u64 { return acc }
-    let pad: [u64; 16] = [acc; 16];
-    let v: u64 = std.u64.black_box(pad[0] + pad[15] + depth);
-    rtb_scribble_stack(depth - 1u64, v)
-}
-
 @target(os: "linux")
 priv shareable extern service RtbThreadSym {
     @c_symbol("rtb_test_recover_entry") fn recover_entry() -> std.ffi.CFn<u64>;
@@ -1310,8 +1303,11 @@ test "green_offload 6: cap 1 refuses inside OffPoolTasks and avoids hang behind 
     assert rtb_exited_zero(st)
 }
 
-test "green_offload 7: reclaims unrun job at claim deadline when starting worker dies despite early completion wake and busy sibling" {
+test "green_offload 7: reclaims unrun job at claim deadline when starting worker dies despite repeated completion wakes, busy sibling, or frozen clock" {
     if !rtb_green_ok() { return }
+
+    // 7a. Busy sibling continuously wakes all completion words every 1.5 ms until done.
+    //     If each wake reset the 10 ms claim deadline, green_offload would never return before alarm.
     let (st, report) = rtb_green_child_report(|| -> () {
         rtb_alarm(5u32);
         rtb_child_fresh_rt();
@@ -1321,17 +1317,17 @@ test "green_offload 7: reclaims unrun job at claim deadline when starting worker
             scope {
                 let done = std.sync.Atomic.new<u64>(0u64);
                 let sib_ticks = std.sync.Atomic.new<u64>(0u64);
-                let early_woke = std.sync.Atomic.new<u64>(0u64);
+                let wake_count = std.sync.Atomic.new<u64>(0u64);
                 let job_ran = std.sync.Atomic.new<u64>(0u64);
-                let start_ns: u64 = std.rt.monotonic_ns();
                 let sib = fork {
+                    let next_wake: u64 = std.rt.monotonic_ns() + 1_500_000u64;
                     while done.load(std.sync.Ordering.Acquire) == 0u64 {
                         let _ = sib_ticks.fetch_add(1u64, std.sync.Ordering.Relaxed);
-                        if early_woke.load(std.sync.Ordering.Relaxed) == 0u64
-                            && std.rt.monotonic_ns() - start_ns >= 2_000_000u64
-                        {
+                        let now: u64 = std.rt.monotonic_ns();
+                        if now >= next_wake {
                             rtb_wake_all_comp_words(page);
-                            early_woke.store(1u64, std.sync.Ordering.Release)
+                            let _ = wake_count.fetch_add(1u64, std.sync.Ordering.Release);
+                            next_wake = now + 1_500_000u64
                         }
                         let _ = green_yield()
                     }
@@ -1346,9 +1342,9 @@ test "green_offload 7: reclaims unrun job at claim deadline when starting worker
                 assert std.tasks.Task.join_ok(move sib) == 1u64
                 assert !ok
                 assert std.sync.Atomic.into_inner<u64>(move job_ran) == 0u64
-                assert std.sync.Atomic.into_inner<u64>(move early_woke) == 1u64
+                assert std.sync.Atomic.into_inner<u64>(move wake_count) >= 4u64
                 assert std.sync.Atomic.into_inner<u64>(move sib_ticks) >= 5u64
-                assert dt >= GREEN_OFFLOAD_CLAIM_NS
+                assert dt >= GREEN_OFFLOAD_CLAIM_NS && dt < 2_000_000_000u64
                 assert std.rt.atomic_load_at<u64>(page + BLK_QUEUED_OFF, std.sync.Ordering.Acquire) == 0u64
                 assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.Acquire) == 0u64
                 let _ = std.sync.Atomic.into_inner<u64>(move done)
@@ -1357,9 +1353,45 @@ test "green_offload 7: reclaims unrun job at claim deadline when starting worker
     });
     if !rtb_exited_zero(st) { rtb_eprint(report) }
     assert rtb_exited_zero(st)
+
+    // 7b. Idle carrier whose raw clock is behind/frozen relative to GSCHED_CLOCK_NOW:
+    //     init fault still reclaims after 10 ms via carrier clock + unchanged-seq expiry,
+    //     and a real worker that runs past 10 ms (failed unlink) still completes normally.
+    let (st_b, rep_b) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let sched: u64 = green_active_sched();
+                assert sched != 0u64
+                let floor: u64 = std.rt.monotonic_ns() + 3_600_000_000_000u64;
+                rt_store_u64(sched, GSCHED_CLOCK_NOW, floor);
+                rt_store_u64(sched, GSCHED_CLOCK_RAW, std.u64.MAX);
+                std.rt.atomic_store_at<u64>(page + BLK_FAULT_INIT_OFF, 1u64, std.sync.Ordering.SeqCst);
+                let ran_fail = std.sync.Atomic.new<u64>(0u64);
+                let ok_fail: bool = green_offload(|| -> () {
+                    ran_fail.store(1u64, std.sync.Ordering.Release)
+                });
+                assert !ok_fail && std.sync.Atomic.into_inner<u64>(move ran_fail) == 0u64
+                assert rt_load_u64(sched, GSCHED_CLOCK_NOW) >= floor + GREEN_OFFLOAD_CLAIM_NS
+                assert std.rt.atomic_load_at<u64>(page + BLK_QUEUED_OFF, std.sync.Ordering.Acquire) == 0u64
+
+                // Real worker running > 10 ms: claim timer expires, unlink fails, caller waits for completion.
+                let ran_slow = std.sync.Atomic.new<u64>(0u64);
+                let ok_slow: bool = green_offload(|| -> () {
+                    rtb_sleep_os_ms(25i64);
+                    ran_slow.store(1u64, std.sync.Ordering.Release)
+                });
+                assert ok_slow && std.sync.Atomic.into_inner<u64>(move ran_slow) == 1u64
+            }
+        }
+    });
+    if !rtb_exited_zero(st_b) { rtb_eprint(rep_b) }
+    assert rtb_exited_zero(st_b)
 }
 
-test "green_offload 8: worker paused between live decrement and wake is safe after caller exits and stack is reused" {
+test "green_offload 8: worker paused between live decrement and wake is safe after carrier exits and unmaps slabs" {
     if !rtb_green_ok() { return }
     let (st, report) = rtb_green_child_report(|| -> () {
         rtb_alarm(5u32);
@@ -1387,17 +1419,25 @@ test "green_offload 8: worker paused between live decrement and wake is safe aft
                 rtb_wake_all_comp_words(page);
                 assert std.tasks.Task.join_ok(move task_a) == 1u64
                 assert std.sync.Atomic.into_inner<u64>(move caller_done) == 1u64
-                // Reuse Task A's recycled stack and scribble frames over it before letting the worker wake.
-                let task_c = fork { rtb_scribble_stack(24u64, 0x5A5Au64) };
-                assert std.tasks.Task.join_ok(move task_c) != 0u64
-                // Release the paused worker; `blocking_wake_green_at` must not touch Task A's dead stack.
-                std.rt.atomic_store_at<u64>(hook + 8u64, 1u64, std.sync.Ordering.Release);
-                while std.rt.atomic_load_at<u64>(hook, std.sync.Ordering.Acquire) < 2u64 {
-                    let _ = try std.tasks.sleep(std.time.millis(1))
-                }
-                assert std.rt.atomic_load_at<u64>(ran_cell, std.sync.Ordering.Acquire) == 1u64
             }
         }
+        // Outermost carrier has exited and unmapped Task A's stack slab; any dereference of `live`
+        // inside `blocking_wake_green_at` would now SIGSEGV.
+        assert !green_on_carrier()
+        std.rt.atomic_store_at<u64>(hook + 8u64, 1u64, std.sync.Ordering.Release);
+        while std.rt.atomic_load_at<u64>(hook, std.sync.Ordering.Acquire) < 2u64 {
+            rtb_sleep_os_ms(1i64)
+        }
+        let settled: bool = false;
+        for _ in 0u64..200u64 {
+            if blocking_counts() == (1u64, 1u64, 0u64) {
+                settled = true;
+                break
+            }
+            rtb_sleep_os_ms(1i64)
+        }
+        assert settled
+        assert std.rt.atomic_load_at<u64>(ran_cell, std.sync.Ordering.Acquire) == 1u64
     });
     if !rtb_exited_zero(st) { rtb_eprint(report) }
     assert rtb_exited_zero(st)
@@ -1604,6 +1644,56 @@ test "green_offload 12: forked child from carrier root with warm idle worker ret
     });
     if !rtb_exited_zero(st) { rtb_eprint(report) }
     assert rtb_exited_zero(st)
+
+    // 12b. Copied timed handover in a forked child with BLK_LOCK_OFF held over fork:
+    //      the copied waiter wakes at the 10 ms claim deadline, sees POOL_BORN_PID_OFF mismatch,
+    //      skips BLK_LOCK_OFF and leaves the job unrun, so an unrelated 30 ms child timer finishes.
+    let (st2, rep2) = rtb_green_child_report(|| -> () {
+        rtb_alarm(10u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        std.rt.atomic_store_at<u64>(page + BLK_FAULT_INIT_OFF, 1u64, std.sync.Ordering.SeqCst);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let sib_ran = std.sync.Atomic.new<u64>(0u64);
+                let sib = fork {
+                    green_offload(|| -> () {
+                        sib_ran.store(1u64, std.sync.Ordering.Release)
+                    })
+                };
+                // Yield until the sibling has admitted its node and parked in the 10 ms claim phase.
+                while std.rt.atomic_load_at<u64>(page + BLK_QUEUED_OFF, std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = green_yield()
+                }
+                let cst2: i32 = provide { std.test.TrapChild } {
+                    try {
+                        std.test.run_child(|| -> () {
+                            rtb_alarm(3u32);
+                            // Simulate BLK_LOCK_OFF held by another parent thread across fork().
+                            std.rt.atomic_store_at<u32>(page + BLK_LOCK_OFF, 1u32, std.sync.Ordering.SeqCst);
+                            pool_st(page + BLK_OWNER_OFF, 0xDEADu64);
+                            // Wait past the 10 ms claim deadline on an unrelated green timer so the
+                            // copied waiter wakes and runs its reclaim check.
+                            let sleep_w = GreenOffloadLive { val: 0u64 };
+                            let sleep_a: u64 = green_offload_live_addr(sleep_w);
+                            park_point(sleep_a, 0u32, std.Option.Some(30_000_000u64));
+                            let _ = std.u64.black_box(sleep_a);
+                            if sib_ran.load(std.sync.Ordering.Acquire) != 0u64 { rtb_child_fail(61i32) }
+                            if std.rt.atomic_load_at<u32>(page + BLK_LOCK_OFF, std.sync.Ordering.Acquire) != 1u32 {
+                                rtb_child_fail(62i32)
+                            }
+                            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0i32) }
+                        })?
+                    } catch { std.os.Errno { .. } => -1i32 }
+                };
+                assert rtb_exited_zero(cst2)
+                assert !std.tasks.Task.join_ok(move sib)
+                assert std.sync.Atomic.into_inner<u64>(move sib_ran) == 0u64
+            }
+        }
+    });
+    if !rtb_exited_zero(st2) { rtb_eprint(rep2) }
+    assert rtb_exited_zero(st2)
 }
 
 test "green_offload 13: Dns.Live.resolve handles localhost, numeric hosts, busy fallback, and InvalidHost on a carrier" {

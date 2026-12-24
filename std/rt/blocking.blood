@@ -1346,12 +1346,14 @@ priv fn blocking_wake_green_at(page: u64, live: u64) {
         while std.rt.atomic_load_at<u64>(hook + 8u64, std.sync.Ordering.Acquire) == 0u64 {
             pool_yield()
         }
-        std.rt.atomic_store_at<u64>(hook, 2u64, std.sync.Ordering.Release)
     }
     let cw: u64 = green_completion_word(p, live);
     if cw != 0u64 {
         let _ = std.rt.atomic_fetch_add_at<u32>(cw, 1u32, std.sync.Ordering.SeqCst);
         std.rt.wake_all_u32(cw)
+    }
+    if hook != 0u64 {
+        std.rt.atomic_store_at<u64>(hook, 2u64, std.sync.Ordering.Release)
     }
 }
 
@@ -1444,9 +1446,15 @@ priv fn blocking_admit_green(live: u64, code: u64, env: u64, pay: u64) -> (u64, 
 
 /// Unlinks and frees a still-queued green offload node `(node, gen)` on `page` under
 /// `BLK_LOCK_OFF` without touching `BLK_WAITERS_OFF`. Returns `true` if the node was still
-/// queued and reclaimed unrun, or `false` if a worker already popped it.
+/// queued and reclaimed unrun, or `false` if a worker already popped it or `page` belongs to a
+/// parent process after `fork()` (avoiding an inherited `BLK_LOCK_OFF` or re-running a parent job).
 @overflow(wrap)
 priv fn blocking_reclaim_green(page: u64, node: u64, gen: u64) -> bool {
+    if std.os.target_os() != 3u8
+        && std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) != std.os.current_pid().to_u64()
+    {
+        return false
+    }
     pool_lock_no_hint(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
     let unlinked: bool = blocking_unlink_at_locked(page, node, gen);
     std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
@@ -1460,28 +1468,35 @@ priv fn blocking_reclaim_green(page: u64, node: u64, gen: u64) -> bool {
 
 /// Waits on a green carrier until `live_a`'s job count reaches zero, or reclaims `(node, gen)`
 /// once `GREEN_OFFLOAD_CLAIM_NS` elapses without a worker popping it (when `!already_claimed`).
-/// Checks only `LIVE_COUNT` (ignoring recorded trap bits while count is still 1) and bounds every
-/// pre-claim park to the remaining claim time so early wakes on a shared completion word never
-/// reset the deadline or park unbounded before a worker owns the job.
+/// Checks only `LIVE_COUNT` (ignoring recorded trap bits while count is still 1), uses the
+/// carrier's own monotonic clock (`green_io_deadline`) so a failed or backward raw clock cannot
+/// loop forever, and bounds every pre-claim park to the remaining claim time so early wakes on a
+/// shared completion word never reset the deadline or park unbounded before a worker owns the job.
 @overflow(trap)
 priv fn green_offload_wait(page: u64, live_a: u64, node: u64, gen: u64, already_claimed: bool) -> bool {
     let cw: u64 = green_completion_word(page, live_a);
-    let claim_dl: u64 = if already_claimed { 0u64 } else { add_sat_u64(std.rt.monotonic_ns(), GREEN_OFFLOAD_CLAIM_NS) };
+    let claim_dl: u64 = if already_claimed { 0u64 } else { green_io_deadline(std.Option.Some(GREEN_OFFLOAD_CLAIM_NS)) };
     let claimed: bool = already_claimed;
+    let timed_out: bool = false;
     loop {
         let seq: u32 = std.rt.atomic_load_at<u32>(cw, std.sync.Ordering.SeqCst);
         let lv: u64 = std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.SeqCst);
         if (lv & LIVE_COUNT) == 0u64 { return true }
         if !claimed {
-            let now: u64 = std.rt.monotonic_ns();
-            if now >= claim_dl {
+            let now_p1: u64 = green_io_deadline(std.Option.Some(1u64));
+            let now: u64 = sub_sat_u64(now_p1, 1u64);
+            if timed_out || claim_dl == 0u64 || now_p1 == 0u64 || now >= claim_dl {
                 if blocking_reclaim_green(page, node, gen) {
                     return false
                 }
                 claimed = true;
                 continue
             }
-            park_point(cw, seq, std.Option.Some(claim_dl - now))
+            let rem: u64 = claim_dl - now;
+            park_point(cw, seq, std.Option.Some(rem));
+            if std.rt.atomic_load_at<u32>(cw, std.sync.Ordering.Acquire) == seq {
+                timed_out = true
+            }
         } else {
             park_point(cw, seq, std.Option.None)
         }
