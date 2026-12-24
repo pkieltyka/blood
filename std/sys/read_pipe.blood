@@ -24,26 +24,62 @@ priv fn read_fd_until(
     if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, program) }
     let fds = std.os.poll_batch(fd, std.os.POLLIN)
     let blocks = deadline > now
+    let use_green = std.os.linux() && blocks && std.rt.green_on_carrier()
     let tok = if blocks { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }
     defer std.rt.exit_blocking(tok)
     loop {
-        // While the pool has no confirmed-running rescue thread each poll is cut to a bounded
-        // slice ([[std.rt.pool_host_wait_slice_ns]]) and an empty slice re-runs the scheduler
-        // handoff, so a carrier lost mid-wait is replaced without waiting out the whole timeout.
-        let s: u64 = if blocks { std.rt.pool_host_wait_slice_ns() } else { 0 }
-        // Re-measured after the handoff and the slice query, so neither stretches the wait past
-        // `deadline`: an expired one polls once without waiting.
-        let left: i32 = if blocks { std.os.remaining_ms(deadline, std.rt.monotonic_ns()) } else { 0 }
-        let step: i32 = if s == 0 { left } else {
-            let cap: i32 = std.sys.poll_timeout_ms(.Some(s))
-            if left > cap { cap } else { left }
+        let ready: i32 = if use_green {
+            let cur: u64 = std.rt.monotonic_ns()
+            if cur >= deadline {
+                // Deadline already reached on entry (late start): fall through to one `poll(0)`
+                // so bytes already buffered on `fd` are read rather than lost to `TimedOut`.
+                use_green = false
+                -1i32
+            } else {
+                let dl: u64 = std.rt.green_io_deadline(.Some(deadline - cur))
+                let gr: i64 = std.rt.green_io_wait_deaf(fd, std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE, dl)
+                if gr == std.rt.GREEN_IO_READY {
+                    1i32
+                } else if gr == std.rt.GREEN_IO_TIMED_OUT {
+                    let probe: i32 = try {
+                        std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0i32)?
+                    } catch {
+                        std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.sys.io_of(code, program) }
+                    }
+                    if probe > 0i32 { probe } else { fail std.sys.io(.TimedOut, program) }
+                } else if gr == std.rt.GREEN_IO_CLOSED {
+                    // Never poll/read `fd` after `GREEN_IO_CLOSED`: another task or thread may
+                    // already have reused that descriptor number for a different file.
+                    fail std.sys.io_of(std.os.EBADF, program)
+                } else {
+                    // `GREEN_IO_OFF` or `-EPERM` (e.g. a regular file not supported by epoll):
+                    // fall back to `poll(2)` + `read(2)`.
+                    use_green = false
+                    -1i32
+                }
+            }
+        } else {
+            -1i32
         }
-        let ready: i32 = try {
-            std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), step)?
-        } catch {
-            std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.sys.io_of(code, program) }
+        if ready < 0i32 {
+            // While the pool has no confirmed-running rescue thread each poll is cut to a bounded
+            // slice ([[std.rt.pool_host_wait_slice_ns]]) and an empty slice re-runs the scheduler
+            // handoff, so a carrier lost mid-wait is replaced without waiting out the whole timeout.
+            let s: u64 = if blocks { std.rt.pool_host_wait_slice_ns() } else { 0 }
+            // Re-measured after the handoff and the slice query, so neither stretches the wait past
+            // `deadline`: an expired one polls once without waiting.
+            let left: i32 = if blocks { std.os.remaining_ms(deadline, std.rt.monotonic_ns()) } else { 0 }
+            let step: i32 = if s == 0 { left } else {
+                let cap: i32 = std.sys.poll_timeout_ms(.Some(s))
+                if left > cap { cap } else { left }
+            }
+            ready = try {
+                std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), step)?
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.sys.io_of(code, program) }
+            }
+            if ready == 0 && step != left { std.rt.pool_block_hint() }
         }
-        if ready == 0 && step != left { std.rt.pool_block_hint() }
         if ready > 0 {
             // Read once inside the active blocking bracket to drain buffered bytes on hangup
             // without a second `enter_blocking` or `poll(2)`, returning to the deadline loop on

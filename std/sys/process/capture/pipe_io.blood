@@ -155,12 +155,83 @@ priv fn pipe_try_read_into(raw: i32, mut scratch: buf<u8>, mut into: std.bytes.B
     }
 }
 
+priv fn pipe_poll_wait_ns(ms: i32, deadline: std.Option<u64>) -> std.Option<u64> {
+    match deadline {
+        std.Option.Some { value: end } => {
+            let now: u64 = std.rt.monotonic_ns();
+            std.Option.Some { value: if end > now { end - now } else { 0u64 } }
+        },
+        std.Option.None => if ms > 0i32 {
+            std.Option.Some { value: ms.to_u64() * 1_000_000u64 }
+        } else {
+            std.Option.None
+        },
+    }
+}
+
+/// On a `GreenTasks` carrier: waits until one of two read ends is readable or `wait_ns` has
+/// passed, in a poller of its own, so the task parks and a cancel does not end the wait.
+/// `None` when the poller could not be made or failed; the caller then polls as before.
+priv fn pipe_wait_two_parked(
+    target_fd: i32,
+    sibling_fd: i32,
+    wait_ns: std.Option<u64>,
+) -> std.Option<(bool, bool)> needs { std.os.Libc } {
+    provide { std.sys.Poll.Live } {
+        try {
+            let p: std.sys.Poller = std.sys.Poll.open()?;
+            defer { let _ = try std.sys.Poll.close(mut p); };
+            std.sys.Poll.register(mut p, target_fd, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?;
+            std.sys.Poll.register(mut p, sibling_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?;
+            let events: std.Vec<std.sys.PollEvent> = std.Vec.new();
+            let prev_mask: u64 = std.rt.interrupt_mask_enter();
+            let wait_res: std.Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut p, mut events, wait_ns);
+            std.rt.interrupt_mask_leave(prev_mask);
+            let n: u64 = match wait_res {
+                .Ok(v) => v,
+                .Err(err) => fail err,
+            };
+            let target_ready: bool = false;
+            let sibling_ready: bool = false;
+            for k: u64 in 0u64..n {
+                let raw_tok: u64 = events[k].token.raw;
+                if raw_tok == 0u64 {
+                    target_ready = true
+                } else if raw_tok == 1u64 {
+                    sibling_ready = true
+                }
+            };
+            std.Option.Some { value: (target_ready, sibling_ready) }
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+    }
+}
+
 priv fn pipe_poll_read(target_fd: i32, sibling_fd: i32, ms: i32, deadline: std.Option<u64>, program: str) -> (bool, bool) needs { std.os.Libc } fails { std.sys.IoError } {
     if std.os.target() is .Windows {
         fail std.sys.io_of(std.os.ENOSYS, program)
     };
     if std.os.target() is .Wasm {
         fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    if std.os.linux() && ms != 0i32 && std.rt.green_on_carrier() {
+        let wait_ns: std.Option<u64> = pipe_poll_wait_ns(ms, deadline);
+        if !(wait_ns is std.Option.Some { value: 0u64 }) {
+            if sibling_fd < 0i32 {
+                let dl: u64 = std.rt.green_io_deadline(wait_ns);
+                let r: i64 = std.rt.green_io_wait_deaf(target_fd, std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE, dl);
+                if r == std.rt.GREEN_IO_READY {
+                    return (true, false)
+                } else if r == std.rt.GREEN_IO_TIMED_OUT {
+                    return (false, false)
+                } else if r == std.rt.GREEN_IO_CLOSED {
+                    fail std.sys.io_of(std.os.EBADF, program)
+                }
+            } else if pipe_wait_two_parked(target_fd, sibling_fd, wait_ns) is std.Option.Some { value } {
+                return value
+            }
+        }
     };
     let fds: std.os.PollBatch = std.os.poll_batch(target_fd, std.os.POLLIN);
     let nfds: u64 = if sibling_fd >= 0 {

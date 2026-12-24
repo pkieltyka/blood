@@ -233,10 +233,22 @@ priv fn proc_exit_wait_darwin(kq: i32, wait_ns: u64) -> ProcExitStep needs { std
     step
 }
 
-/// Waits up to `wait_ns` on Linux `pidfd` `fd`, slicing by `pool_host_wait_slice_ns`.
+/// Waits up to `wait_ns` on Linux `pidfd` `fd`, parking the green task on a `GreenTasks` carrier
+/// (deaf to cancellation) or slicing `poll(2)` by `pool_host_wait_slice_ns` elsewhere.
 priv fn proc_exit_wait_linux(fd: i32, wait_ns: u64) -> ProcExitStep needs { std.os.Libc } {
     if !(std.os.target() is .Linux) {
         return .Failed
+    }
+    if std.rt.green_on_carrier() {
+        let dl: u64 = if wait_ns == std.u64.MAX { 0u64 } else { std.rt.green_io_deadline(.Some(wait_ns)) }
+        let r: i64 = std.rt.green_io_wait_deaf(fd, std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE, dl)
+        if r == std.rt.GREEN_IO_READY {
+            return .Ready
+        } else if r == std.rt.GREEN_IO_TIMED_OUT {
+            return .Timeout
+        } else if r != std.rt.GREEN_IO_OFF {
+            return .Failed
+        }
     }
     let pool_slice: u64 = std.rt.pool_host_wait_slice_ns()
     let sliced: bool = pool_slice != 0 && pool_slice < wait_ns
