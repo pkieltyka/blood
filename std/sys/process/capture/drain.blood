@@ -224,6 +224,27 @@ priv fn abandon(mut child: std.sys.Child) -> std.sys.Exit needs { std.os.Libc, s
     reap(mut child)
 }
 
+/// [[abandon]] without parking a `GreenTasks` carrier. Used by [[abandon_window]] while
+/// `batch_window` holds `BATCH_GUARD_BITS` blocked on the calling thread, so no sibling green task
+/// can run (or spawn children) with `SIGINT`/`SIGTERM`/`SIGHUP` masked.
+priv fn abandon_os(mut child: std.sys.Child) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
+    close_read(mut child.out);
+    close_read(mut child.err);
+    close_write(mut child.out);
+    close_write(mut child.err);
+    close_actions(mut child);
+    let phase: std.sys.ChildPhase = child.phase;
+    match phase {
+        std.sys.ChildPhase.Spawned { pid } => {
+            let exit: std.sys.Exit = wait_blocking_os(pid);
+            child.phase = reaped_phase(pid, child.grouped, exit);
+            exit
+        },
+        std.sys.ChildPhase.Reaped { exit, .. } => exit,
+        std.sys.ChildPhase.Built => std.sys.Exit.Unknown,
+    }
+}
+
 /// Destroys `child`'s action set once, when this run made one, and re-zeroes the words either way
 /// so a later close never frees stale bytes. A set whose `actions_init` failed is never destroyed:
 /// on Darwin that is a null pointer the host's destroy would dereference.
@@ -292,18 +313,11 @@ priv fn wait_parked(pid: std.sys.SpawnPid) -> std.Option<std.sys.Exit> needs { s
     }
 }
 
-/// One blocking wait for `pid`, retrying `EINTR` so a signal never leaks a zombie: how it ended,
-/// `Unknown` when the host had no answer for it. On a Linux `GreenTasks` carrier parks via
-/// [[wait_parked]] instead of blocking the carrier thread; elsewhere hands the caller's `PoolTasks`
-/// runnable token to another carrier while waiting.
-priv fn wait_blocking(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
+/// One blocking OS wait for `pid`, retrying `EINTR` so a signal never leaks a zombie, and never
+/// parking a `GreenTasks` carrier (for callers holding thread-wide state such as `hold_signals`).
+priv fn wait_blocking_os(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
     if std.os.target() is .Windows { return std.sys.Exit.Unknown };
     if std.os.target() is .Wasm { return std.sys.Exit.Unknown };
-    if std.os.linux() && std.rt.green_on_carrier() {
-        if wait_parked(pid) is .Some(exit) {
-            return exit
-        }
-    };
     let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 };
     let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
     defer std.rt.exit_blocking(tok);
@@ -319,6 +333,21 @@ priv fn wait_blocking(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.os.Libc
             std.os.Attempt.Err { .. } => break std.sys.Exit.Unknown,
         }
     }
+}
+
+/// One blocking wait for `pid`, retrying `EINTR` so a signal never leaks a zombie: how it ended,
+/// `Unknown` when the host had no answer for it. On a Linux `GreenTasks` carrier parks via
+/// [[wait_parked]] instead of blocking the carrier thread; elsewhere hands the caller's `PoolTasks`
+/// runnable token to another carrier while waiting.
+priv fn wait_blocking(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
+    if std.os.target() is .Windows { return std.sys.Exit.Unknown };
+    if std.os.target() is .Wasm { return std.sys.Exit.Unknown };
+    if std.os.linux() && std.rt.green_on_carrier() {
+        if wait_parked(pid) is .Some(exit) {
+            return exit
+        }
+    };
+    wait_blocking_os(pid)
 }
 
 /// Waits for `pid` within `budget`: probes `WNOHANG` first, then waits on the kernel's

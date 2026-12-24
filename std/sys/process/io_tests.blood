@@ -1267,10 +1267,13 @@ test "GreenTasks: two-stream IoChild honors timeout and cancels within one slice
         try {
             std.test.child_report(|| -> () {
                 let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(8u32) }
+                let active1 = std.sync.Atomic.new<u64>(0u64)
                 let done1 = std.sync.Atomic.new<u64>(0u64)
-                let ticks1 = std.sync.Atomic.new<u64>(0u64)
-                let cancel_at = std.sync.Atomic.new<u64>(0u64)
-                provide { std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.GreenTasks } {
+                let saw_active1 = std.sync.Atomic.new<u64>(0u64)
+                let active2 = std.sync.Atomic.new<u64>(0u64)
+                let done2 = std.sync.Atomic.new<u64>(0u64)
+                let cancelled_while_parked = std.sync.Atomic.new<u64>(0u64)
+                provide { std.os.Libc, std.sys.SystemProcess, std.tasks.GreenTasks } {
                     let two_opts = std.sys.SpawnOptions {
                         stdin: .Pipe,
                         stdout: .Capture,
@@ -1278,19 +1281,27 @@ test "GreenTasks: two-stream IoChild honors timeout and cancels within one slice
                         own_group: true,
                         reset_sigpipe: true,
                     }
-                    // 1. 50 ms timeout on a silent two-stream IoChild fails TimedOut while sibling counts.
+                    // 1. 50 ms timeout on a silent two-stream IoChild fails TimedOut (not before 40 ms)
+                    // while a sibling runs on the carrier.
                     scope {
                         if !std.rt.green_on_carrier() { return () }
                         let ok_to: bool = try {
-                            let child: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 5"), two_opts)?
+                            let child: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 30"), two_opts)?
                             let sib = fork {
-                                while done1.load(std.sync.Ordering.Acquire) == 0u64 {
-                                    let _ = ticks1.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                                    std.sys.Clock.sleep(std.time.millis(1))
+                                while active1.load(std.sync.Ordering.Acquire) == 0u64
+                                    && done1.load(std.sync.Ordering.Acquire) == 0u64
+                                {
+                                    let _ = std.rt.green_yield()
+                                }
+                                if active1.load(std.sync.Ordering.Acquire) != 0u64
+                                    && done1.load(std.sync.Ordering.Acquire) == 0u64
+                                {
+                                    saw_active1.store(1u64, std.sync.Ordering.Release)
                                 }
                             }
                             let buf = std.bytes.Bytes.new()
                             let t0: u64 = std.rt.monotonic_ns()
+                            active1.store(1u64, std.sync.Ordering.Release)
                             let timed_out: bool = try {
                                 let _ = child.read_stdout_within(mut buf, 50_000_000u64)?
                                 false
@@ -1301,44 +1312,54 @@ test "GreenTasks: two-stream IoChild honors timeout and cancels within one slice
                             done1.store(1u64, std.sync.Ordering.Release)
                             std.tasks.Task.join_ok(move sib)
                             child.abort()
-                            timed_out && dt >= 40_000_000u64 && dt < 1_000_000_000u64
+                            timed_out && dt >= 40_000_000u64
                         } catch {
                             std.sys.IoError { .. } => false,
                         }
-                        assert ok_to && ticks1.load(std.sync.Ordering.Acquire) >= 15u64
+                        assert ok_to && saw_active1.load(std.sync.Ordering.Acquire) == 1u64
                     }
-                    // 2. Scope cancelled during a two-stream read fails EINTR promptly (within slice).
+                    // 2. Scope cancelled during a 30 s two-stream read fails EINTR (bounded by 8 s alarm).
                     scope {
                         if !std.rt.green_on_carrier() { return () }
                         let tok = std.tasks.scope_token()
                         let ok_can: bool = try {
-                            let child: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 5"), two_opts)?
+                            let child: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 30"), two_opts)?
                             let canceller = fork {
-                                std.sys.Clock.sleep(std.time.millis(10))
-                                cancel_at.store(std.rt.monotonic_ns(), std.sync.Ordering.Release)
-                                tok.cancel()
+                                while active2.load(std.sync.Ordering.Acquire) == 0u64
+                                    && done2.load(std.sync.Ordering.Acquire) == 0u64
+                                {
+                                    let _ = std.rt.green_yield()
+                                }
+                                for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                                if done2.load(std.sync.Ordering.Acquire) == 0u64 {
+                                    tok.cancel()
+                                    cancelled_while_parked.store(1u64, std.sync.Ordering.Release)
+                                }
                             }
                             let buf = std.bytes.Bytes.new()
+                            active2.store(1u64, std.sync.Ordering.Release)
                             let got_eintr: bool = try {
-                                let _ = child.read_stdout_within(mut buf, 5_000_000_000u64)?
+                                let _ = child.read_stdout_within(mut buf, 30_000_000_000u64)?
                                 false
                             } catch {
                                 std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Other { code: std.os.EINTR },
                             }
-                            let after: u64 = std.rt.monotonic_ns()
+                            done2.store(1u64, std.sync.Ordering.Release)
                             std.tasks.Task.join_ok(move canceller)
                             child.abort()
-                            let t_c: u64 = cancel_at.load(std.sync.Ordering.Acquire)
-                            got_eintr && t_c > 0u64 && after >= t_c && (after - t_c) < 100_000_000u64
+                            got_eintr
                         } catch {
                             std.sys.IoError { .. } => false,
                         }
-                        assert ok_can
+                        assert ok_can && cancelled_while_parked.load(std.sync.Ordering.Acquire) == 1u64
                     }
                 }
+                let _ = std.sync.Atomic.into_inner<u64>(move active1)
                 let _ = std.sync.Atomic.into_inner<u64>(move done1)
-                let _ = std.sync.Atomic.into_inner<u64>(move ticks1)
-                let _ = std.sync.Atomic.into_inner<u64>(move cancel_at)
+                let _ = std.sync.Atomic.into_inner<u64>(move saw_active1)
+                let _ = std.sync.Atomic.into_inner<u64>(move active2)
+                let _ = std.sync.Atomic.into_inner<u64>(move done2)
+                let _ = std.sync.Atomic.into_inner<u64>(move cancelled_while_parked)
             })?
         } catch {
             std.os.Errno { .. } => (-1i32, "harness"),

@@ -474,14 +474,15 @@ priv fn kill_if_spent(mut child: std.sys.Child) needs { std.os.Libc, std.sys.Pro
 }
 
 /// Kills, closes and reaps every child left in `active` (each one's whole process group), for a
-/// batch that is failing or was told to stop.
+/// batch that is failing or was told to stop. Uses [[abandon_os]] so reaping never parks a
+/// `GreenTasks` carrier while `batch_window` holds `BATCH_GUARD_BITS` blocked on this thread.
 priv fn abandon_window(mut active: Vec<std.sys.BatchSlot>) needs { std.os.Libc, std.sys.ProcSys } {
     for i in 0..active.len() {
         let phase: std.sys.ChildPhase = active[i].child.phase;
         if phase is std.sys.ChildPhase.Spawned { pid } {
             kill_tree(pid, active[i].child.grouped)
         };
-        let _ = abandon(mut active[i].child);
+        let _ = abandon_os(mut active[i].child);
     }
 }
 

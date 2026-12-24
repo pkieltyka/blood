@@ -225,6 +225,8 @@ priv fn pipe_poll_read(target_fd: i32, sibling_fd: i32, ms: i32, deadline: std.O
                     return (true, false)
                 } else if r == std.rt.GREEN_IO_TIMED_OUT {
                     return (false, false)
+                } else if r == std.rt.GREEN_IO_CLOSED {
+                    fail std.sys.io_of(std.os.EBADF, program)
                 }
             } else if pipe_wait_two_parked(target_fd, sibling_fd, wait_ns) is std.Option.Some { value } {
                 return value

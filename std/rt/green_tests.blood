@@ -6002,7 +6002,7 @@ test "green_io_wait_deaf ignores scope cancellation while green_io_wait returns 
     let (st, msg) = green_test_child(|| -> () {
         let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(5u32) };
         let ok: bool = try {
-            provide { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.tasks.GreenTasks } {
+            provide { std.os.Libc, std.sys.ProcSys, std.tasks.GreenTasks } {
                 let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 };
                 let _ = std.sys.ProcSys.pipe(mut fds)?;
                 let r_raw: i32 = fds.read;
@@ -6015,14 +6015,13 @@ test "green_io_wait_deaf ignores scope cancellation while green_io_wait returns 
                 let mid_done = std.sync.Atomic.new<u64>(0u64);
                 scope {
                     if !green_on_carrier() { return () }
-                    // Part A: pre-cancelled scope.
+                    // Part A: pre-cancelled scope. Sibling yields several turns before writing;
+                    // parent must stay parked until the write and keep its interrupt mask per-task.
                     let tok_a = std.tasks.scope_token();
                     tok_a.cancel();
                     assert green_io_wait(r_raw, GREEN_IO_READ | GREEN_IO_ONCE, 0u64) == GREEN_IO_CANCELLED
                     let w1 = fork {
-                        std.sys.Clock.sleep(std.time.millis(20));
-                        // Parent is parked inside `green_io_wait_deaf` with the interrupt mask on;
-                        // the mask must stay per-task so siblings still see scope cancellation.
+                        for _ in 0u64..3u64 { let _ = green_yield() }
                         assert cancel_scope_state() == CANCEL_SCOPE_CANCELLED
                         assert pre_done.load(std.sync.Ordering.Acquire) == 0u64
                         let _ = try std.os.write_raw_all(w_raw, b"a")
@@ -6037,12 +6036,13 @@ test "green_io_wait_deaf ignores scope cancellation while green_io_wait returns 
                 };
                 scope {
                     if !green_on_carrier() { return () }
-                    // Part B: cancelled mid-wait.
+                    // Part B: cancelled mid-wait. Sibling cancels while parent is parked, yields
+                    // several turns so an unmasked wait would resume and set `mid_done`, then writes.
                     let tok_b = std.tasks.scope_token();
                     let w2 = fork {
-                        std.sys.Clock.sleep(std.time.millis(10));
+                        let _ = green_yield();
                         tok_b.cancel();
-                        std.sys.Clock.sleep(std.time.millis(20));
+                        for _ in 0u64..3u64 { let _ = green_yield() }
                         assert mid_done.load(std.sync.Ordering.Acquire) == 0u64
                         let _ = try std.os.write_raw_all(w_raw, b"b")
                     };
