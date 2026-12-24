@@ -6021,6 +6021,9 @@ test "green_io_wait_deaf ignores scope cancellation while green_io_wait returns 
                     assert green_io_wait(r_raw, GREEN_IO_READ | GREEN_IO_ONCE, 0u64) == GREEN_IO_CANCELLED
                     let w1 = fork {
                         std.sys.Clock.sleep(std.time.millis(20));
+                        // Parent is parked inside `green_io_wait_deaf` with the interrupt mask on;
+                        // the mask must stay per-task so siblings still see scope cancellation.
+                        assert cancel_scope_state() == CANCEL_SCOPE_CANCELLED
                         assert pre_done.load(std.sync.Ordering.Acquire) == 0u64
                         let _ = try std.os.write_raw_all(w_raw, b"a")
                     };
