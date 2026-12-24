@@ -1,9 +1,10 @@
 /// Cooperative green-thread runtime behind `std.tasks.GreenTasks` (Linux x86-64).
 ///
 /// Tasks run on guarded fixed stacks on one carrier OS thread and switch only at waits:
-/// first entry uses `getcontext` + `setcontext` (resolved via `dlsym` so musl/non-Linux links
-/// carry no undefined references) entering the bare hidden `blood_rt_pool_hook` (`POOL_HOOK_GREEN`),
-/// and every subsequent switch uses `_setjmp` / `_longjmp`.
+/// the first task on a stack uses `getcontext` + `setcontext` (resolved via `dlsym` so musl/non-Linux
+/// links carry no undefined references) entering the bare hidden `blood_rt_pool_hook`
+/// (`POOL_HOOK_GREEN`). Every other switch, also into a new task on a used stack, uses `_setjmp` /
+/// `_longjmp`, which make no system call.
 namespace std.rt;
 
 /// 512-byte stack buffer for Linux `/proc` reads (`open`/`read`/`close` via [[GreenSys]]).
@@ -347,15 +348,19 @@ priv const GREEN_TASK_READY: u64 = 2u64;
 priv const GREEN_TASK_PARKED: u64 = 3u64;
 priv const GREEN_TASK_DONE: u64 = 4u64;
 
-/// Out-of-band stack slab metadata (`GreenSlab`: 32-byte header + 64 16-byte `GreenStackSlot`s).
+/// Out-of-band stack slab metadata (`GreenSlab`: 32-byte header + 64 280-byte `GreenStackSlot`s).
 /// Storing free-list links out of band lets `MADV_DONTNEED` zero stack bodies without clobbering links.
+/// `GSSLOT_PRIMED == 1` means that `GSSLOT_JMP` (a `jmp_buf`) holds the place where the entry frame of
+/// an ended task waits for the next one ([[green_entry_park]]).
 priv const GSLAB_BASE: u64 = 0u64;
 priv const GSLAB_COST: u64 = 8u64;
 priv const GSLAB_NEXT: u64 = 16u64;
 priv const GSLAB_HDR_BYTES: u64 = 32u64;
 priv const GSSLOT_BASE: u64 = 0u64;
 priv const GSSLOT_NEXT: u64 = 8u64;
-priv const GSSLOT_BYTES: u64 = 16u64;
+priv const GSSLOT_PRIMED: u64 = 16u64;
+priv const GSSLOT_JMP: u64 = 24u64;
+priv const GSSLOT_BYTES: u64 = 280u64;
 priv const GSLAB_META_BYTES: u64 = GSLAB_HDR_BYTES + GREEN_SLAB_STACKS * GSSLOT_BYTES;
 
 /// Per-context saved runtime state (`GreenState`, 22 words = 176 bytes, 16-byte aligned).
@@ -2216,6 +2221,7 @@ priv fn green_slab_alloc(sched: u64) -> bool {
         j = j - 1u64;
         let slot: u64 = meta + GSLAB_HDR_BYTES + j * GSSLOT_BYTES;
         rt_store_u64(slot, GSSLOT_BASE, base + j * GREEN_STACK_BYTES);
+        rt_store_u64(slot, GSSLOT_PRIMED, 0u64);
         rt_store_u64(slot, GSSLOT_NEXT, head);
         head = slot
     }
@@ -2357,7 +2363,8 @@ priv fn green_stack_acquire(sched: u64) -> u64 {
 /// Returns a task's stack slot to `sched`'s free lists (always called on the scheduler stack).
 /// Keeps up to `GREEN_FREE_KEEP_MAX` (64) warm slots on `GSCHED_FREE_STACKS`; overflow slots have
 /// their usable body pages released via `MADV_DONTNEED` and are pushed onto `GSCHED_COLD_STACKS`
-/// so subsequent short tasks still reuse warm stacks first.
+/// so subsequent short tasks still reuse warm stacks first. A released body has lost its waiting entry
+/// frame, so its mark goes first and the next task on it starts as on a new stack.
 @overflow(trap)
 priv fn green_stack_release(sched: u64, slot: u64) {
     if slot == 0u64 { return () }
@@ -2367,6 +2374,7 @@ priv fn green_stack_release(sched: u64, slot: u64) {
         rt_store_u64(sched, GSCHED_FREE_STACKS, slot);
         rt_store_u64(sched, GSCHED_WARM_COUNT, warm_count + 1u64)
     } else {
+        rt_store_u64(slot, GSSLOT_PRIMED, 0u64);
         if std.os.linux() {
             let base: u64 = rt_load_u64(slot, GSSLOT_BASE);
             let _ = provide { RtSys } {
@@ -2423,49 +2431,71 @@ priv fn green_ready_pop(sched: u64) -> u64 {
     head
 }
 
-/// First Blood frame on every task's stack, invoked through `blood_rt_pool_hook` (`POOL_HOOK_GREEN`).
-/// Entered with `task`'s saved state already loaded and `TLS_FLAG_GREEN` set. Never returns: finishes
-/// by tearing down task-local arena/profiler state, swapping back to scheduler state, and `_longjmp`.
+/// First Blood frame on every task's stack, invoked through `blood_rt_pool_hook` (`POOL_HOOK_GREEN`)
+/// for the first task there. Each round runs one task, entered with its saved state already loaded and
+/// `TLS_FLAG_GREEN` set, tears down its arena/profiler state and waits in [[green_entry_park]] for the
+/// next. Never returns. Everything is read again from `TLS_GREEN_TASK` in each round: the task of the
+/// round before is freed by then.
 @overflow(wrap)
 priv fn green_entry_run() {
-    let task: u64 = tls_get(TLS_GREEN_ARG0);
-    let sched: u64 = rt_load_u64(task, GTASK_SCHED);
-    let code: u64 = rt_load_u64(task, GTASK_CODE);
-    let env: u64 = rt_load_u64(task, GTASK_ENV);
-    let env_owned: u64 = rt_load_u64(task, GTASK_ENV_OWNED);
-    let live: u64 = rt_load_u64(task, GTASK_LIVE);
-    provide { JobSys } { JobSys.run(code, env) };
-    if env_owned != 0u64 && env != 0u64 {
-        rt_store_u64(task, GTASK_ENV, 0u64);
-        rt_store_u64(task, GTASK_ENV_OWNED, 0u64);
-        rt_free(env)
-    }
-    if live != 0u64 {
-        let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
-        let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
-        let cw: u64 = green_completion_word(page, live);
-        if cw != 0u64 {
-            let _ = std.rt.atomic_fetch_add_at<u32>(cw, 1u32, std.sync.Ordering.SeqCst);
-            std.rt.wake_all_u32(cw)
+    while true {
+        let task: u64 = tls_get(TLS_GREEN_TASK);
+        let sched: u64 = rt_load_u64(task, GTASK_SCHED);
+        let code: u64 = rt_load_u64(task, GTASK_CODE);
+        let env: u64 = rt_load_u64(task, GTASK_ENV);
+        let env_owned: u64 = rt_load_u64(task, GTASK_ENV_OWNED);
+        let live: u64 = rt_load_u64(task, GTASK_LIVE);
+        provide { JobSys } { JobSys.run(code, env) };
+        if env_owned != 0u64 && env != 0u64 {
+            rt_store_u64(task, GTASK_ENV, 0u64);
+            rt_store_u64(task, GTASK_ENV_OWNED, 0u64);
+            rt_free(env)
         }
+        if live != 0u64 {
+            let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
+            let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+            let cw: u64 = green_completion_word(page, live);
+            if cw != 0u64 {
+                let _ = std.rt.atomic_fetch_add_at<u32>(cw, 1u32, std.sync.Ordering.SeqCst);
+                std.rt.wake_all_u32(cw)
+            }
+        }
+        // Release arena overflow and flush scalar profiler deltas (under ROOT_PROF_LOCK) while task state is live.
+        arena_release();
+        green_prof_flush_counters();
+        let arena_base: u64 = rt_state_get(STATE_ARENA_BASE);
+        rt_store_u64(task, GTASK_ARENA_FREE, arena_base);
+        rt_state_set(STATE_ARENA_BASE, 0u64);
+        rt_state_set(STATE_ARENA_WM, 0u64);
+        rt_state_set(STATE_ARENA_DROPS, 0u64);
+        green_entry_park(sched, task)
     }
-    // Release arena overflow and flush scalar profiler deltas (under ROOT_PROF_LOCK) while task state is live.
-    arena_release();
-    green_prof_flush_counters();
-    let arena_base: u64 = rt_state_get(STATE_ARENA_BASE);
-    rt_store_u64(task, GTASK_ARENA_FREE, arena_base);
-    rt_state_set(STATE_ARENA_BASE, 0u64);
-    rt_state_set(STATE_ARENA_WM, 0u64);
-    rt_state_set(STATE_ARENA_DROPS, 0u64);
-    std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_DONE, std.sync.Ordering.Release);
-    // Clear TLS_FLAG_GREEN and swap back to scheduler state before jumping to the scheduler stack.
-    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
-    green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
-    tls_set(TLS_GREEN_TASK, 0u64);
-    if std.os.linux() {
-        provide { GreenSys } { GreenSys.longjmp(sched + GSCHED_JMP, 1i32) }
+}
+
+/// Ends `task` on its stack: saves this frame's place in the stack's record, marks the record and
+/// jumps to the scheduler. Returns when the scheduler starts the next task on this stack, with that
+/// task's state loaded and `TLS_FLAG_GREEN` set. Only this function sets `GSSLOT_PRIMED`.
+/// Kept non-inlined so its `_setjmp` frame stays live on the stack between two tasks.
+@cold
+@overflow(wrap)
+priv fn green_entry_park(sched: u64, task: u64) {
+    let slot: u64 = rt_load_u64(task, GTASK_STACK_SLOT);
+    if !std.os.linux() || slot == 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+        return ()
     }
-    rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    let resumed: i32 = provide { GreenSys } { GreenSys.setjmp(slot + GSSLOT_JMP) };
+    if resumed == 0i32 {
+        rt_store_u64(slot, GSSLOT_PRIMED, 1u64);
+        std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_DONE, std.sync.Ordering.Release);
+        // Clear TLS_FLAG_GREEN and swap back to scheduler state before jumping to the scheduler stack.
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+        green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
+        tls_set(TLS_GREEN_TASK, 0u64);
+        provide { GreenSys } { GreenSys.longjmp(sched + GSCHED_JMP, 1i32) };
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    // Resumed by [[green_sched_step_task]] for the next task; the old `task` is gone.
 }
 
 /// Entry job code pointer (0-capture closure) passed to `blood_rt_pool_hook`.
@@ -3429,10 +3459,11 @@ pub fn green_park(addr: u64, expect: u32) {
 }
 
 /// Switches from the carrier's scheduler stack (with `sched_state` active and `TLS_FLAG_GREEN`
-/// clear) into `task` (entering via `getcontext` + `setcontext` on first run, or `_longjmp` on
-/// subsequent resumes). Returns once `task` yields, parks, or finishes, with `sched_state` active
-/// again. Traps with [[TRAP_ARENA_OUT_OF_MEMORY]] if `getcontext` or `setcontext` fails on first
-/// dispatch so no carrier can continue with unstarted tasks or stranded waiters.
+/// clear) into `task`. A resume, and the start of a task on a stack whose entry frame waits in
+/// [[green_entry_park]], is a `_longjmp`; the first start on a stack is `getcontext` + `setcontext`.
+/// Returns once `task` yields, parks, or finishes, with `sched_state` active again. Traps with
+/// [[TRAP_ARENA_OUT_OF_MEMORY]] if `getcontext` or `setcontext` fails so no carrier can continue with
+/// unstarted tasks or stranded waiters.
 @cold
 @overflow(wrap)
 priv fn green_sched_step_task(sched: u64, task: u64) {
@@ -3446,7 +3477,9 @@ priv fn green_sched_step_task(sched: u64, task: u64) {
     if back != 0i32 {
         return ()
     }
-    if st == GREEN_TASK_NEW {
+    let slot: u64 = rt_load_u64(task, GTASK_STACK_SLOT);
+    let primed: bool = st == GREEN_TASK_NEW && slot != 0u64 && rt_load_u64(slot, GSSLOT_PRIMED) != 0u64;
+    if st == GREEN_TASK_NEW && !primed {
         let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
         let gfp: u64 = rt_load_u64(sched, GSCHED_GETCTX);
         let sfp: u64 = rt_load_u64(sched, GSCHED_SETCTX);
@@ -3486,12 +3519,14 @@ priv fn green_sched_step_task(sched: u64, task: u64) {
         rt_store_u64(task, GTASK_STATE, GREEN_TASK_NEW);
         rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
     }
+    if primed { rt_store_u64(slot, GSSLOT_PRIMED, 0u64) }
+    let target: u64 = if primed { slot + GSSLOT_JMP } else { task + GTASK_JMP };
     rt_store_u64(task, GTASK_STATE, GREEN_TASK_RUNNING);
     tls_set(TLS_GREEN_SCHED, sched);
     tls_set(TLS_GREEN_TASK, task);
     green_swap_state(sched + GSCHED_SCHED_STATE, task + GTASK_SAVED);
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | TLS_FLAG_GREEN);
-    provide { GreenSys } { GreenSys.longjmp(task + GTASK_JMP, 1i32) };
+    provide { GreenSys } { GreenSys.longjmp(target, 1i32) };
     rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
 }
 
