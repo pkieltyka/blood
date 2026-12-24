@@ -169,8 +169,9 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     ///
     /// On a `GreenTasks` carrier std may remember that a socket has no limit, once a wait has found none,
     /// until the descriptor is closed or `set_timeouts` is called on it. A limit that native code sets
-    /// with `setsockopt`, or that is set through a duplicate of the socket, is then not seen, and a wait
-    /// it should have ended can last for ever. Set limits with this call.
+    /// with `setsockopt`, or that is set through a duplicate of the socket or by another process that
+    /// shares it, is then not seen, and a wait it should have ended can last for ever. Set limits with
+    /// this call, on this descriptor.
     fn set_timeouts(_fd: std.os.Fd, _recv: Option<std.os.Timespec>, _send: Option<std.os.Timespec>) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
