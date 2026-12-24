@@ -2451,6 +2451,150 @@ test "green start: getcontext and setcontext failures trap arena_out_of_memory i
     }
 }
 
+test "green start: a task on a used stack makes no getcontext or setcontext call" {
+    if !green_tests_ready("start_on_used_stack") { return }
+    let (st, _) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        let ran = SpikeProbe {}
+        let ran_a: u64 = spike_probe_addr(ran)
+        assert green_sched_spawn(sched, || -> () { rt_store_u64(ran_a, 0u64, 1u64) })
+        let (first_ok, _) = green_sched_run_all(sched)
+        assert first_ok && rt_load_u64(ran_a, 0u64) == 1u64
+        // Either call would now fail and trap.
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_GETCTX_OFF, 1u64, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_SETCTX_OFF, 1u64, std.sync.Ordering.SeqCst)
+        assert green_sched_spawn(sched, || -> () { rt_store_u64(ran_a, 0u64, 2u64) })
+        let (second_ok, _) = green_sched_run_all(sched)
+        assert second_ok && rt_load_u64(ran_a, 0u64) == 2u64
+        assert std.rt.atomic_load_at<u64>(page + GREEN_FAULT_GETCTX_OFF, std.sync.Ordering.SeqCst) == 1u64
+        assert std.rt.atomic_load_at<u64>(page + GREEN_FAULT_SETCTX_OFF, std.sync.Ordering.SeqCst) == 1u64
+        green_sched_destroy(sched)
+    })
+    assert st == 0i32
+}
+
+/// How far below the top of the running task's stack `at` lies. `0` for an address outside it, where
+/// AddressSanitizer puts locals.
+priv fn green_test_depth(at: u64) -> u64 {
+    let (base, top) = green_current_stack_bounds()
+    if at > base && at < top { top - at } else { 0u64 }
+}
+
+test "green start: 1,000 tasks on one stack start at the same depth, each with its own captures" {
+    if !green_tests_ready("start_same_depth") { return }
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    // The two closures have frames of their own, so each is compared with its own first run.
+    let small_depth = SpikeProbe {}
+    let small_depth_a: u64 = spike_probe_addr(small_depth)
+    let large_depth = SpikeProbe {}
+    let large_depth_a: u64 = spike_probe_addr(large_depth)
+    let seen = SpikeProbe {}
+    let seen_a: u64 = spike_probe_addr(seen)
+    for i in 0..1000u64 {
+        let first: bool = i < 2u64
+        if i % 2u64 == 0u64 {
+            assert green_sched_spawn(sched, || -> () {
+                let here = SpikeProbe {}
+                let depth: u64 = green_test_depth(spike_probe_addr(here))
+                if first { rt_store_u64(small_depth_a, 0u64, depth) }
+                assert rt_load_u64(small_depth_a, 0u64) == depth
+                rt_store_u64(seen_a, 0u64, i)
+            })
+        } else {
+            let twice: u64 = i * 2u64
+            let more: u64 = i + 7u64
+            assert green_sched_spawn(sched, || -> () {
+                let here = SpikeProbe {}
+                let depth: u64 = green_test_depth(spike_probe_addr(here))
+                if first { rt_store_u64(large_depth_a, 0u64, depth) }
+                assert rt_load_u64(large_depth_a, 0u64) == depth
+                assert twice == i * 2u64 && more == i + 7u64
+                rt_store_u64(seen_a, 0u64, i)
+            })
+        }
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok && rt_load_u64(seen_a, 0u64) == i
+    }
+    assert green_sched_slab_count(sched) == 1u64
+    green_sched_destroy(sched)
+}
+
+test "green start: a stack whose memory was given back has no mark and starts as a new one" {
+    if !green_tests_ready("start_after_purge") { return }
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    let ran = SpikeProbe {}
+    let ran_a: u64 = spike_probe_addr(ran)
+    for round in 1..3u64 {
+        // All 130 have a stack at the same time, so 66 of them give its memory back.
+        for _ in 0..130u64 {
+            assert green_sched_spawn(sched, || -> () {
+                let _ = green_yield()
+                rt_store_u64(ran_a, 0u64, rt_load_u64(ran_a, 0u64) + 1u64)
+            })
+        }
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok && rt_load_u64(ran_a, 0u64) == round * 130u64
+        let marked = 0u64
+        let warm: u64 = rt_load_u64(sched, GSCHED_FREE_STACKS)
+        while warm != 0u64 {
+            marked = marked + rt_load_u64(warm, GSSLOT_PRIMED)
+            warm = rt_load_u64(warm, GSSLOT_NEXT)
+        }
+        assert marked == GREEN_FREE_KEEP_MAX
+        let cold_count = 0u64
+        let cold: u64 = rt_load_u64(sched, GSCHED_COLD_STACKS)
+        while cold != 0u64 {
+            assert rt_load_u64(cold, GSSLOT_PRIMED) == 0u64
+            cold_count = cold_count + 1u64
+            cold = rt_load_u64(cold, GSSLOT_NEXT)
+        }
+        assert cold_count >= 66u64
+    }
+    green_sched_destroy(sched)
+}
+
+test "green start: a task on the stack of one that parked can park and be woken too" {
+    if !green_tests_ready("start_after_park") { return }
+    let sched: u64 = green_sched_new()
+    assert sched != 0u64
+    let word = SpikeProbe {}
+    let word_a: u64 = spike_probe_addr(word)
+    let wakes = SpikeProbe {}
+    let wakes_a: u64 = spike_probe_addr(wakes)
+    let stack = SpikeProbe {}
+    let stack_a: u64 = spike_probe_addr(stack)
+    let first_stack = 0u64
+    // The two stacks change places in each round, so round 2 parks on the stack of round 0 again.
+    for round in 0..3u64 {
+        std.rt.atomic_store_at<u32>(word_a, 0u32, std.sync.Ordering.Release)
+        assert green_sched_spawn(sched, || -> () {
+            let (base, _) = green_current_stack_bounds()
+            rt_store_u64(stack_a, 0u64, base)
+            for k in 0..3u32 {
+                green_park(word_a, k)
+                assert std.rt.atomic_load_at<u32>(word_a, std.sync.Ordering.Acquire) == k + 1u32
+                rt_store_u64(wakes_a, 0u64, rt_load_u64(wakes_a, 0u64) + 1u64)
+            }
+        })
+        assert green_sched_spawn(sched, || -> () {
+            for k in 0..3u32 {
+                std.rt.atomic_store_at<u32>(word_a, k + 1u32, std.sync.Ordering.Release)
+                std.rt.wake_one_u32(word_a)
+                assert green_yield() == 1u64
+            }
+        })
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok && rt_load_u64(wakes_a, 0u64) == (round + 1u64) * 3u64
+        if round == 0u64 { first_stack = rt_load_u64(stack_a, 0u64) }
+    }
+    assert rt_load_u64(stack_a, 0u64) == first_stack
+    green_sched_destroy(sched)
+}
+
 test "green destroy: destroying a scheduler with live tasks traps requires_violation" {
     if !green_tests_ready("destroy_live_tasks_trap") { return }
     // 1. Spawned task never run.
