@@ -1697,6 +1697,65 @@ test "green_offload 12: forked child from carrier root with warm idle worker ret
     assert rtb_exited_zero(st2)
 }
 
+test "OffPoolTasks: forked child starts budget-deferred worker once a unit comes free" {
+    if std.os.target_os() >= 2u8 { return }
+    let (st_outer, rep_outer) = rtb_green_child_report(|| -> () {
+        rtb_alarm(6u32);
+        rtb_child_fresh_rt();
+        // Budget 3 allows 2 worker units; hold 1 unit in the parent before fork so the child
+        // starts with exactly 1 unit free and an inherited `POOL_BORN_PID_OFF != child_pid`.
+        let page: u64 = rtb_seed_budget(3u64);
+        let parent_pid: u64 = std.os.current_pid().to_u64();
+        assert std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) == parent_pid
+        assert shared_budget_try_reserve(page)
+        let cst: i32 = provide { std.test.TrapChild } {
+            try {
+                std.test.run_child(|| -> () {
+                    rtb_alarm(4u32);
+                    if std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) != parent_pid {
+                        rtb_child_fail(70i32)
+                    }
+                    if parent_pid == std.os.current_pid().to_u64() { rtb_child_fail(71i32) }
+                    let a_started = std.sync.Atomic.new<u64>(0u64);
+                    let b_done = std.sync.WaitFlag.new();
+                    provide { std.rt.OffPoolTasks } {
+                        scope {
+                            // Job A takes the sole remaining unit and waits for Job B.
+                            let ha = fork {
+                                a_started.store(1u64, std.sync.Ordering.Release);
+                                if !b_done.wait_timeout(2_500_000_000u64) { rtb_child_fail(72i32) }
+                            };
+                            while a_started.load(std.sync.Ordering.Acquire) == 0u64 {
+                                rtb_sleep_os_ms(1i64)
+                            }
+                            // Job B queues with a deferred worker (budget full: used == 2 of 2).
+                            let hb = fork {
+                                b_done.notify_all()
+                            };
+                            while std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.Acquire) == 0u64 {
+                                rtb_sleep_os_ms(1i64)
+                            }
+                            // Release the held unit and wake capacity: B's deferred worker MUST start
+                            // without waiting for inline help from join.
+                            pool_budget_release(page, 1u64);
+                            blocking_wake_capacity_at(page);
+                            if !b_done.wait_timeout(2_000_000_000u64) { rtb_child_fail(73i32) }
+                            std.tasks.Task.join_ok(move ha);
+                            std.tasks.Task.join_ok(move hb)
+                        }
+                    }
+                    std.sync.WaitFlag.close(move b_done);
+                    let _ = std.sync.Atomic.into_inner<u64>(move a_started);
+                    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0i32) }
+                })?
+            } catch { std.os.Errno { .. } => -1i32 }
+        };
+        assert rtb_exited_zero(cst)
+    });
+    if !rtb_exited_zero(st_outer) { rtb_eprint(rep_outer) }
+    assert rtb_exited_zero(st_outer)
+}
+
 test "green_offload 13: Dns.Live.resolve handles localhost, numeric hosts, busy fallback, and InvalidHost on a carrier" {
     if !rtb_green_ok() { return }
     let (st, report) = rtb_green_child_report(|| -> () {

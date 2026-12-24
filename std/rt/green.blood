@@ -807,6 +807,14 @@ priv fn green_pid_u64() -> u64 {
     if p > 0i32 { p.to_u64() } else { 0u64 }
 }
 
+/// True when `page` was mapped in a parent process before `fork()`, so a green carrier copied into
+/// the child must not call `pool_block_hint()` into locks inherited from vanished parent threads.
+priv fn green_page_from_parent(page: u64) -> bool {
+    if page == 0u64 || !std.os.linux() { return false }
+    let born: u64 = std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire);
+    born != 0u64 && born != green_pid_u64()
+}
+
 /// Checks whether a `GREEN_PUB_STATE_OFF` value represents an in-progress publication owned by a
 /// different process (parent before `fork()`). If so, transitions this child's private pool page
 /// to `GREEN_PUB_FAILED` and returns `GREEN_PUB_FAILED` so green stays disabled in the child.
@@ -2367,7 +2375,7 @@ priv fn green_sched_idle_wait(sched: u64, page: u64, seq: u32) {
                     // and `EINTR` (`n < 0`) advance only if the real clock moved.
                     let timed_out: bool = n == 0i32;
                     let _ = green_sched_clock_step(sched, if timed_out { wait_ns } else { 0u64 });
-                    if slice != 0u64 && timed_out {
+                    if slice != 0u64 && timed_out && !green_page_from_parent(page) {
                         pool_block_hint()
                     }
                 }
@@ -2398,7 +2406,7 @@ priv fn green_sched_idle_wait(sched: u64, page: u64, seq: u32) {
             park_u32_timeout_since(sched + GSCHED_SLEEP_SEQ, seq, wait_ns, wait_floor);
             let timed_out: bool = std.rt.atomic_load_at<u32>(sched + GSCHED_SLEEP_SEQ, std.sync.Ordering.Acquire) == seq;
             let _ = green_sched_clock_step(sched, if timed_out { wait_ns } else { 0u64 });
-            if slice != 0u64 && timed_out {
+            if slice != 0u64 && timed_out && !green_page_from_parent(page) {
                 pool_block_hint()
             }
         }
