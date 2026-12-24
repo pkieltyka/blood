@@ -269,6 +269,9 @@ pub struct ScopeFrame {
     /// On a green carrier, a forked child runs at once and its forker directly after it, ahead of
     /// every other ready task ([[spawn_each_scoped]]). No other layer reads it.
     priv fork_first: bool = false
+    /// On a green carrier, a non-zero value routes the next `Tasks.fork` to helper carrier
+    /// `fork_on - 1`. Only [[spawn_each_spread]] writes it; no other layer reads it.
+    priv fork_on: ScopeCell = ScopeCell { cell: 0u64 }
     priv _pin: std.Pinned
 }
 /// `{ prev, cancel cell, live cell }`, written only through its address; `@interior_mut` so a
@@ -2380,15 +2383,13 @@ priv fn green_take_slot(frame: ScopeFrame, cap: u64) {
     }
 }
 
-/// Spawns `job` onto `frame`'s green carrier scheduler and returns `live_addr | TASK_ID_SCHED_GREEN`.
-/// Traps if `frame.sched` is not this thread's active carrier or if no guarded stack/record can be
-/// allocated (never runs inline).
-priv fn green_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
+/// Checks that `frame.sched` is this thread's active green carrier and reserves one child place
+/// on `frame.live`, returning `live`'s address.
+priv fn green_fork_reserve(frame: ScopeFrame) -> u64 {
     let active = std.rt.green_active_sched()
     det_owner_check(active != 0u64 && frame.sched == active)
     let live_addr = cell_addr(frame.live)
     task_box_check((live_addr & std.rt.TASK_ID_SCHED_MASK) == 0u64)
-    let (code, env, pay) = job_parts(job)
     let cap: u64 = frame.max_concurrency ?? 0u64
     if cap > 0u64 {
         green_take_slot(frame, cap)
@@ -2397,12 +2398,47 @@ priv fn green_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     } else {
         let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
     }
-    if !std.rt.green_sched_spawn_parts(frame.sched, live_addr, code, env, pay, frame.fork_first) {
-        let _ = cell_add(frame.live, std.rt.LIVE_DONE, std.sync.Ordering.AcqRel)
-        std.rt.scope_oom_trap()
+    live_addr
+}
+
+/// Rolls back one reserved child place on `frame.live` and traps out of memory.
+priv fn green_fork_failed(frame: ScopeFrame) {
+    let _ = cell_add(frame.live, std.rt.LIVE_DONE, std.sync.Ordering.AcqRel)
+    std.rt.scope_oom_trap()
+}
+
+/// Starts `job` as a task of `frame` on the running carrier, first in its ready queue, and yields
+/// to it. Called only from [[spawn_each_local]], whose closures already crossed a checked
+/// `Tasks.fork` in [[spawn_each_spread]].
+priv fn green_fork_local(frame: ScopeFrame, job: || -> ()) {
+    let active = std.rt.green_active_sched()
+    det_owner_check(green_owner_tid() == frame.owner)
+    det_owner_check(active != 0u64 && frame.sched == active)
+    det_owner_check(cell_load(frame.fork_on, std.sync.Ordering.Relaxed) == 0u64)
+    let live_addr = green_fork_reserve(frame)
+    let (code, env, pay) = job_parts(job)
+    if !std.rt.green_spawn_local(live_addr, code, env, pay) {
+        green_fork_failed(frame)
     }
     let _ = std.u64.black_box(env)
-    if frame.fork_first { std.rt.green_yield_second() }
+}
+
+/// Spawns `job` onto `frame`'s green carrier scheduler (or helper `fork_on - 1` when `fork_on`
+/// is non-zero) and returns `live_addr | TASK_ID_SCHED_GREEN`.
+/// Traps if `frame.sched` is not this thread's active carrier or if no guarded stack/record can be
+/// allocated (never runs inline).
+priv fn green_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
+    let live_addr = green_fork_reserve(frame)
+    let (code, env, pay) = job_parts(job)
+    let target: u64 = cell_load(frame.fork_on, std.sync.Ordering.Relaxed)
+    let ok = if target != 0u64 {
+        std.rt.green_helper_spawn(target - 1u64, live_addr, code, env, pay)
+    } else {
+        std.rt.green_sched_spawn_parts(frame.sched, live_addr, code, env, pay, frame.fork_first)
+    }
+    if !ok { green_fork_failed(frame) }
+    let _ = std.u64.black_box(env)
+    if target == 0u64 && frame.fork_first { std.rt.green_yield_second() }
     live_addr | std.rt.TASK_ID_SCHED_GREEN
 }
 
@@ -3703,6 +3739,133 @@ pub fn std.rt.spawn_each_in<T: ?Discard + std.Portable>(handlers: CancelToken, m
     spawn_each_scoped<T>(handlers, max_concurrency, next, finish, run)
 }
 
+/// How many carriers [[std.rt.spawn_each_on]] may use from here: the helper carriers plus one
+/// under [[GreenTasks]] on green threads, `1` under every other provider and for a task that
+/// already runs under such a call. The first call starts the helpers.
+pub fn std.rt.carriers() -> u64 needs { Tasks } {
+    carriers_here()
+}
+
+/// Body of [[std.rt.carriers]]. Only a function of `std.tasks` may call the scope operations of `Tasks`.
+priv fn carriers_here() -> u64 needs { Tasks } {
+    let frame = Tasks.scope_enter(Tasks.scope_context(.None), .None)
+    frame.on_exit = .Drain
+    let n = if frame.sched != 0u64 { std.rt.green_carriers() } else { 1u64 }
+    par_scope_exit(frame)
+    n
+}
+
+/// The index of the loop of [[std.rt.spawn_each_on]] that the running task belongs to; `0` outside one.
+pub fn std.rt.carrier_slot() -> u64 {
+    let m = std.rt.green_spread()
+    if m > 0u64 { m - 1u64 } else { 0u64 }
+}
+
+/// The loop of [[std.rt.spawn_each_in]] on `count` carriers at once: on the caller and on
+/// `count - 1` helper carriers, all calling the one `next`, which must allow concurrent calls.
+/// Carrier `k` gets `max_concurrency / count` places, and the first `max_concurrency % count`
+/// carriers one more. Returns when every loop and every task has ended. Traps when `count` is
+/// above [[std.rt.carriers]].
+pub fn std.rt.spawn_each_on<T: ?Discard + std.Portable>(count: u64, handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires count > 0u64 && count <= max_concurrency {
+    if count == 1u64 {
+        spawn_each_single<T>(handlers, max_concurrency, next, finish, run)
+    } else {
+        spawn_each_spread<T>(count, handlers, max_concurrency, next, finish, run)
+    }
+}
+
+/// [[std.rt.spawn_each_on]] for one carrier: keeps today's checked [[spawn_each_scoped]] path
+/// under every provider while holding the spread mark (`1`) for the duration of the call.
+priv fn spawn_each_single<T: ?Discard + std.Portable>(handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
+    let frame = Tasks.scope_enter(Tasks.scope_context(.None), .None)
+    frame.on_exit = .Drain
+    let displaced = Tasks.scope_context(.Some(Tasks.token(frame)))
+    let green = frame.sched != 0u64
+    let was = if green { std.rt.green_spread_set(1u64) } else { 0u64 }
+    defer {
+        if green { let _ = std.rt.green_spread_set(was) }
+        let _ = Tasks.scope_context(.Some(displaced))
+        par_scope_exit(frame)
+    }
+    spawn_each_scoped<T>(handlers, max_concurrency, next, finish, run)
+}
+
+/// [[std.rt.spawn_each_on]] for two or more carriers: starts one checked `Tasks.fork` per carrier
+/// (`k = 0` on the caller's carrier, `k = 1..count` on helper `k - 1`) and joins them all.
+priv fn spawn_each_spread<T: ?Discard + std.Portable>(count: u64, handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires count > 0u64 && count <= max_concurrency {
+    let frame = Tasks.scope_enter(Tasks.scope_context(.None), .None)
+    frame.on_exit = .Drain
+    let dispatch = Tasks.token(frame)
+    task_box_check(frame.sched != 0u64 && count <= std.rt.green_carriers())
+    let was = std.rt.green_spread_set(1u64)
+    let base = max_concurrency / count
+    let rem = max_concurrency % count
+    for k in 0u64..count {
+        let share = base + if k < rem { 1u64 } else { 0u64 }
+        cell_store(frame.fork_on, k, std.sync.Ordering.Relaxed)
+        task_forget(Tasks.fork(frame, || -> () {
+            let local = Tasks.scope_enter(dispatch, .None)
+            defer par_scope_exit(local)
+            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+            defer { let _ = Tasks.scope_context(.Some(displaced)) }
+            spawn_each_local<T>(handlers, share, next, finish, run)
+        }))
+    }
+    cell_store(frame.fork_on, 0u64, std.sync.Ordering.Relaxed)
+    let _ = std.rt.green_spread_set(was)
+    par_scope_exit(frame)
+}
+
+/// What one task of either [[spawn_each_scoped]] or [[spawn_each_local]] executes.
+priv fn spawn_each_item<T: ?Discard + std.Portable>(accepting: CancelToken, dispatch: CancelToken, more: std.sync.Channel<bool>, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } {
+    if Tasks.is_cancelled(accepting) || Tasks.is_cancelled(dispatch) {
+        let _ = more.send(false)
+        return
+    }
+    let local = Tasks.scope_enter(dispatch, .None)
+    defer par_scope_exit(local)
+    let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+    defer { let _ = Tasks.scope_context(.Some(displaced)) }
+    let .Some(item) = spawn_each_next<T>(accepting, next) else {
+        let _ = more.send(false)
+        return
+    }
+    let _ = more.send(true)
+    run(item)
+    finish(move item)
+}
+
+/// The loop of [[spawn_each_scoped]] for a green carrier: each item's task starts on this carrier
+/// via [[green_fork_local]], not `Tasks.fork`. Called only from [[spawn_each_spread]].
+priv fn spawn_each_local<T: ?Discard + std.Portable>(handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
+    let caller = Tasks.scope_context(.None)
+    if Tasks.is_cancelled(caller) || Tasks.is_cancelled(handlers) { return }
+    let more = std.sync.Channel.new<bool>(1u64)
+    let accept = Tasks.scope_enter(caller, .None)
+    let accepting = Tasks.token(accept)
+    let frame = Tasks.scope_enter(handlers, .Some(max_concurrency))
+    frame.on_exit = .Drain
+    frame.fork_first = true
+    let dispatch = Tasks.token(frame)
+    let at_once = 0u64
+    loop {
+        green_fork_local(frame, || -> () {
+            spawn_each_item<T>(accepting, dispatch, more, next, finish, run)
+        })
+        at_once = if frame.sched != 0u64 && more.len() > 0u64 { at_once + 1u64 } else { 0u64 }
+        if at_once == SPAWN_EACH_BURST {
+            at_once = 0u64
+            let _ = Tasks.yield_now(frame)
+        }
+        let got = try { more.recv()? } catch { std.sync.ChannelClosed {} => false }
+        if !got { break }
+    }
+    let quiet = par_scope_exit_quiet(frame)
+    par_scope_exit(accept)
+    std.sync.Channel.release(move more)
+    task_box_check(quiet)
+}
+
 /// The loop of [[spawn_each]] and [[std.rt.spawn_each_in]]. Only a function of `std.tasks` may call the scope operations of `Tasks`.
 priv fn spawn_each_scoped<T: ?Discard + std.Portable>(handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
     let caller = Tasks.scope_context(.None)
@@ -3739,21 +3902,7 @@ priv fn spawn_each_scoped<T: ?Discard + std.Portable>(handlers: CancelToken, max
     let at_once = 0u64
     loop {
         task_forget(Tasks.fork(frame, || -> () {
-            if Tasks.is_cancelled(accepting) || Tasks.is_cancelled(dispatch) {
-                let _ = more.send(false)
-                return
-            }
-            let local = Tasks.scope_enter(dispatch, .None)
-            defer par_scope_exit(local)
-            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-            defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            let .Some(item) = spawn_each_next<T>(accepting, next) else {
-                let _ = more.send(false)
-                return
-            }
-            let _ = more.send(true)
-            run(item)
-            finish(move item)
+            spawn_each_item<T>(accepting, dispatch, more, next, finish, run)
         }))
         // On a carrier an answer is here already when `next` did not wait.
         at_once = if frame.sched != 0u64 && more.len() > 0u64 { at_once + 1u64 } else { 0u64 }

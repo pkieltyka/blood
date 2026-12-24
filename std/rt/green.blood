@@ -249,6 +249,10 @@ priv const GREEN_FAULT_HELPER_ALLOC_OFF: u64 = GREEN_LINE_OFF + 224u64;
 priv const GREEN_FAULT_HELPER_INIT_HOOK_OFF: u64 = GREEN_LINE_OFF + 232u64;
 priv const GREEN_FAULT_HELPER_SCHED_OFF: u64 = GREEN_LINE_OFF + 240u64;
 priv const GREEN_FAULT_SPAWN_HOOK_OFF: u64 = GREEN_LINE_OFF + 248u64;
+/// Sticky test fault switch: while non-zero, [[green_slab_unmap]] fails as if `munmap` failed
+/// and increments `GREEN_FAULT_MUNMAP_FAILS_OFF`.
+priv const GREEN_FAULT_MUNMAP_OFF: u64 = GREEN_LINE_OFF + 256u64;
+priv const GREEN_FAULT_MUNMAP_FAILS_OFF: u64 = GREEN_LINE_OFF + 264u64;
 
 /// Decrements the test-only `GREEN_FAULT_HELPER_ALLOC_OFF` countdown and returns `true` when it
 /// reaches `1 -> 0` (plain `Relaxed` zero check on the normal path).
@@ -407,9 +411,13 @@ priv const GTASK_IS_ROOT: u64 = 584u64;
 priv const GTASK_TIMED_OUT: u64 = 592u64;
 /// Enclosing `GreenTasks` scope's `live` word address (`0` for raw `green_sched_spawn` tasks).
 priv const GTASK_LIVE: u64 = 600u64;
+/// `GTASK_IS_ROOT` marker for a helper carrier's root record (`!= 0`, so every root check still matches).
+priv const GREEN_ROOT_HELPER: u64 = 2u64;
 /// Process epoch stamped in `green_park_link_deadline` under the bucket lock so
 /// `green_timers_fire_due` never touches a wiped bucket for a waiter copied across `fork()`.
 priv const GTASK_WAIT_EPOCH: u64 = 608u64;
+/// Spread loop mark (`0` = unmarked, `k + 1` = running under loop `k` of `spawn_each_on`).
+priv const GTASK_SPREAD: u64 = 616u64;
 priv const GTASK_BYTES: u64 = 624u64;
 
 /// `GreenSched` byte layout (16-byte aligned; scheduler `jmp_buf` sits at offset 0).
@@ -2200,6 +2208,111 @@ priv fn green_slab_alloc(sched: u64) -> bool {
     true
 }
 
+/// Unmaps one stack slab's backing memory (`base`), returning `true` when unmapped (or nothing to
+/// unmap) and `false` when `munmap` fails (or the test fault switch fires).
+@overflow(trap)
+priv fn green_slab_unmap(page: u64, base: u64) -> bool {
+    if base == 0u64 || !std.os.linux() { return true }
+    if page != 0u64 && std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MUNMAP_OFF, std.sync.Ordering.Acquire) != 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(page + GREEN_FAULT_MUNMAP_FAILS_OFF, 1u64, std.sync.Ordering.AcqRel);
+        return false
+    }
+    let rc: i32 = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) };
+    rc == 0i32
+}
+
+/// Unmaps one stack slab, refunds its VMA mapping budget on success, and frees its metadata record.
+@overflow(trap)
+priv fn green_slab_free(page: u64, slab: u64) {
+    if slab == 0u64 { return () }
+    let base: u64 = rt_load_u64(slab, GSLAB_BASE);
+    let cost: u64 = rt_load_u64(slab, GSLAB_COST);
+    let unmapped: bool = green_slab_unmap(page, base);
+    if unmapped && page != 0u64 && cost != 0u64 {
+        green_budget_release(page, cost)
+    }
+    rt_free(slab)
+}
+
+/// Filters a singly-linked stack slot list (`GSSLOT_NEXT`), keeping only slots whose backing stack
+/// address (`GSSLOT_BASE`) is non-zero, and returns `(kept_head, kept_count)`.
+@overflow(trap)
+priv fn green_slots_keep_live(head: u64) -> (u64, u64) {
+    let kept: u64 = 0u64;
+    let count: u64 = 0u64;
+    let cur: u64 = head;
+    while cur != 0u64 {
+        let next: u64 = rt_load_u64(cur, GSSLOT_NEXT);
+        if rt_load_u64(cur, GSSLOT_BASE) != 0u64 {
+            rt_store_u64(cur, GSSLOT_NEXT, kept);
+            kept = cur;
+            count = count + 1u64
+        }
+        cur = next
+    }
+    (kept, count)
+}
+
+/// Releases excess stack slabs on an idle helper carrier when every allocated stack slot is free,
+/// retaining the head slab (`GSCHED_SLABS_HEAD`). Any slab whose `munmap` fails stays in the slab
+/// list with its slots usable and its VMA budget charge intact, to be retried on the next trim.
+@overflow(trap)
+priv fn green_slabs_trim(sched: u64) {
+    if !std.os.linux() { return () }
+    let slabs: u64 = rt_load_u64(sched, GSCHED_SLAB_COUNT);
+    if slabs <= 1u64 { return () }
+    if rt_load_u64(sched, GSCHED_FREE_COUNT) != slabs * GREEN_SLAB_STACKS { return () }
+    let head: u64 = rt_load_u64(sched, GSCHED_SLABS_HEAD);
+    if head == 0u64 { return () }
+    let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+    let kept_tail: u64 = 0u64;
+    let kept_count: u64 = 1u64;
+    let unmapped_list: u64 = 0u64;
+    let cur: u64 = rt_load_u64(head, GSLAB_NEXT);
+    while cur != 0u64 {
+        let next: u64 = rt_load_u64(cur, GSLAB_NEXT);
+        let base: u64 = rt_load_u64(cur, GSLAB_BASE);
+        if green_slab_unmap(page, base) {
+            rt_store_u64(cur, GSLAB_BASE, 0u64);
+            let j: u64 = 0u64;
+            while j < GREEN_SLAB_STACKS {
+                let slot: u64 = cur + GSLAB_HDR_BYTES + j * GSSLOT_BYTES;
+                rt_store_u64(slot, GSSLOT_BASE, 0u64);
+                j = j + 1u64
+            }
+            rt_store_u64(cur, GSLAB_NEXT, unmapped_list);
+            unmapped_list = cur
+        } else {
+            rt_store_u64(cur, GSLAB_NEXT, kept_tail);
+            kept_tail = cur;
+            kept_count = kept_count + 1u64
+        }
+        cur = next
+    }
+    rt_store_u64(head, GSLAB_NEXT, kept_tail);
+    if unmapped_list == 0u64 { return () }
+    let (warm_kept, warm_n) = green_slots_keep_live(rt_load_u64(sched, GSCHED_FREE_STACKS));
+    let (cold_kept, cold_n) = green_slots_keep_live(rt_load_u64(sched, GSCHED_COLD_STACKS));
+    if warm_n + cold_n != kept_count * GREEN_SLAB_STACKS {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    rt_store_u64(sched, GSCHED_FREE_STACKS, warm_kept);
+    rt_store_u64(sched, GSCHED_COLD_STACKS, cold_kept);
+    rt_store_u64(sched, GSCHED_WARM_COUNT, warm_n);
+    rt_store_u64(sched, GSCHED_FREE_COUNT, kept_count * GREEN_SLAB_STACKS);
+    rt_store_u64(sched, GSCHED_SLAB_COUNT, kept_count);
+    let slab: u64 = unmapped_list;
+    while slab != 0u64 {
+        let next: u64 = rt_load_u64(slab, GSLAB_NEXT);
+        let cost: u64 = rt_load_u64(slab, GSLAB_COST);
+        if page != 0u64 && cost != 0u64 {
+            green_budget_release(page, cost)
+        }
+        rt_free(slab);
+        slab = next
+    }
+}
+
 /// Pops one guarded stack slot from `sched`'s free lists, always preferring warm (resident) slots
 /// over cold/purged slots, and mapping a fresh 64-stack slab when both lists are empty.
 /// Returns `0` on allocation, guard, or VMA-budget failure.
@@ -2534,6 +2647,9 @@ priv fn green_sched_loop(sched: u64, wait_target: u64) -> (bool, u64) {
                 || rt_load_u64(sched, GSCHED_READY_HEAD) != 0u64
             {
                 continue
+            }
+            if wait_target != 0u64 && rt_load_u64(wait_target, GTASK_IS_ROOT) == GREEN_ROOT_HELPER {
+                green_slabs_trim(sched)
             }
             green_sched_idle_wait(sched, page, seq);
             since_poll = 0u64;
@@ -3132,6 +3248,54 @@ priv fn green_offload_hook(req_a: u64) {
     rt_store_u64(req_a, 24u64, if ran { 1u64 } else { 0u64 })
 }
 
+/// Dispatches `GREEN_OP_CARRIERS`: returns `1` for a task with a spread mark, else `helpers + 1`.
+@overflow(trap)
+priv fn green_carriers_hook() -> u64 {
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let w: u64 = green_current_waiter(sched);
+    if w != 0u64 && rt_load_u64(w, GTASK_SPREAD) != 0u64 { return 1u64 }
+    green_helpers_ensure() + 1u64
+}
+
+/// Dispatches `GREEN_OP_SPREAD_SET`: stores `mark` on the running task (or root) and returns its old mark.
+priv fn green_spread_set_hook(mark: u64) -> u64 {
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let w: u64 = green_current_waiter(sched);
+    if w == 0u64 { return 0u64 }
+    let prev: u64 = rt_load_u64(w, GTASK_SPREAD);
+    rt_store_u64(w, GTASK_SPREAD, mark);
+    prev
+}
+
+/// Dispatches `GREEN_OP_SPREAD`: returns the running task's (or root's) spread mark.
+priv fn green_spread_hook() -> u64 {
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let w: u64 = green_current_waiter(sched);
+    if w == 0u64 { return 0u64 }
+    rt_load_u64(w, GTASK_SPREAD)
+}
+
+/// Dispatches `GREEN_OP_SPAWN_LOCAL`: spawns `(live, code, env, pay)` onto the running carrier's
+/// front ready slot, yields to it on success, and stores `1` or `0` into `req.ok` after resuming.
+@overflow(trap)
+priv fn green_spawn_local_hook(req_a: u64) {
+    if req_a == 0u64 { return () }
+    let sched: u64 = tls_get(TLS_GREEN_SCHED);
+    if sched == 0u64 || (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 {
+        rt_store_u64(req_a, 32u64, 0u64);
+        return ()
+    }
+    let live: u64 = rt_load_u64(req_a, 0u64);
+    let code: u64 = rt_load_u64(req_a, 8u64);
+    let env: u64 = rt_load_u64(req_a, 16u64);
+    let pay: u64 = rt_load_u64(req_a, 24u64);
+    let ok: bool = green_sched_spawn_parts(sched, live, code, env, pay, true);
+    if ok {
+        green_yield_second_current()
+    }
+    rt_store_u64(req_a, 32u64, if ok { 1u64 } else { 0u64 })
+}
+
 /// Shared hook job invoked through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, arg)`.
 priv fn green_hook_run() {
     let op: u64 = tls_get(TLS_GREEN_ARG0);
@@ -3172,6 +3336,15 @@ priv fn green_hook_run() {
         1u64
     } else if op == GREEN_OP_OFFLOAD {
         green_offload_hook(arg);
+        1u64
+    } else if op == GREEN_OP_CARRIERS {
+        green_carriers_hook()
+    } else if op == GREEN_OP_SPREAD_SET {
+        green_spread_set_hook(arg)
+    } else if op == GREEN_OP_SPREAD {
+        green_spread_hook()
+    } else if op == GREEN_OP_SPAWN_LOCAL {
+        green_spawn_local_hook(arg);
         1u64
     } else {
         0u64
@@ -3393,6 +3566,7 @@ pub fn green_sched_new() -> u64 {
     rt_store_u64(root_task, GTASK_TIMED_OUT, 0u64);
     rt_store_u64(root_task, GTASK_LIVE, 0u64);
     rt_store_u64(root_task, GTASK_WAIT_EPOCH, 0u64);
+    rt_store_u64(root_task, GTASK_SPREAD, 0u64);
     sched
 }
 
@@ -3484,6 +3658,7 @@ priv fn green_task_init(task: u64, sched: u64, live: u64, code: u64, env: u64, p
     rt_store_u64(task, GTASK_TIMED_OUT, 0u64);
     rt_store_u64(task, GTASK_LIVE, live);
     rt_store_u64(task, GTASK_WAIT_EPOCH, 0u64);
+    rt_store_u64(task, GTASK_SPREAD, 0u64);
     green_state_init_fresh(task + GTASK_SAVED)
 }
 
@@ -3519,6 +3694,10 @@ pub fn green_sched_spawn_parts(sched: u64, live: u64, code: u64, raw_env: u64, p
         0u64
     };
     green_task_init(task, sched, live, code, env, pay);
+    let cur_w: u64 = if tls_get(TLS_GREEN_SCHED) == sched { green_current_waiter(sched) } else { 0u64 };
+    if cur_w != 0u64 {
+        rt_store_u64(task, GTASK_SPREAD, rt_load_u64(cur_w, GTASK_SPREAD))
+    }
     rt_store_u64(task, GTASK_STACK_SLOT, slot);
     rt_store_u64(task, GTASK_STACK_BASE, stack_base);
     rt_store_u64(task, GTASK_STACK_TOP, stack_base + GREEN_STACK_BYTES);
@@ -3651,15 +3830,7 @@ pub fn green_sched_destroy(sched: u64) {
     rt_store_u64(sched, GSCHED_WARM_COUNT, 0u64);
     while slab != 0u64 {
         let next: u64 = rt_load_u64(slab, GSLAB_NEXT);
-        let base: u64 = rt_load_u64(slab, GSLAB_BASE);
-        let cost: u64 = rt_load_u64(slab, GSLAB_COST);
-        if base != 0u64 && std.os.linux() {
-            let _ = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) }
-        }
-        if page != 0u64 && cost != 0u64 {
-            green_budget_release(page, cost)
-        }
-        rt_free(slab);
+        green_slab_free(page, slab);
         slab = next
     }
     rt_store_u64(sched, GSCHED_OWNER_TID, 0u64);
@@ -3743,7 +3914,7 @@ priv fn green_helper_report_boot(table: u64) {
 /// scheduler loop forever. Returns only if `green_sched_new()` fails (after reporting boot).
 @overflow(trap)
 priv fn green_helper_main(page: u64) {
-    if page == 0u64 { return () }
+    if !std.os.linux() || page == 0u64 { return () }
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     if table == 0u64 { return () }
     let sched: u64 = if green_fault_take(page, GREEN_FAULT_HELPER_SCHED_OFF) != 0u64 {
@@ -3755,6 +3926,8 @@ priv fn green_helper_main(page: u64) {
         green_helper_report_boot(table);
         return ()
     }
+    let root_task: u64 = sched + GSCHED_ROOT_TASK;
+    rt_store_u64(root_task, GTASK_IS_ROOT, GREEN_ROOT_HELPER);
     let _ = green_carrier_enter(sched);
     let spin_a: u64 = table + GTBL_HELPERS_SPIN_OFF;
     green_spin_lock(spin_a);
@@ -3764,16 +3937,24 @@ priv fn green_helper_main(page: u64) {
     std.rt.atomic_store_at<u64>(table + GTBL_HELPERS_COUNT_OFF, idx + 1u64, std.sync.Ordering.Release);
     green_spin_unlock(spin_a);
     green_helper_report_boot(table);
-    let root_task: u64 = sched + GSCHED_ROOT_TASK;
     while true {
         green_root_wait_until_consumed(sched, root_task)
     }
 }
 
 /// Starts the helper carriers once per process and returns how many are published
-/// (`0` to the configured width `- 1`). Later calls return the same number.
+/// (`0` to the configured width `- 1`). Later calls return the published count without re-probing
+/// `/proc` (`green_platform_ok`).
 @overflow(trap)
 pub fn green_helpers_ensure() -> u64 {
+    if !std.os.linux() { return 0u64 }
+    let fast_page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if fast_page != 0u64 {
+        let fast_table: u64 = std.rt.atomic_load_at<u64>(fast_page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+        if fast_table != 0u64 && std.rt.atomic_load_at<u32>(fast_table + GTBL_HELPERS_STATE_OFF, std.sync.Ordering.Acquire) == 2u32 {
+            return std.rt.atomic_load_at<u64>(fast_table + GTBL_HELPERS_COUNT_OFF, std.sync.Ordering.Acquire)
+        }
+    }
     if !green_platform_ok() { return 0u64 }
     let page: u64 = pool_page();
     if page == 0u64 || !green_publish(page) { return 0u64 }
@@ -3855,6 +4036,7 @@ pub fn green_helpers_ensure() -> u64 {
 /// copy cannot be allocated. Traps when `k` is not below [[green_helpers_ensure]].
 @overflow(trap)
 pub fn green_helper_spawn(k: u64, live: u64, code: u64, raw_env: u64, pay: u64) -> bool {
+    if !std.os.linux() { return false }
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
     let table: u64 = if page != 0u64 {
         std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire)
@@ -3890,6 +4072,7 @@ pub fn green_helper_spawn(k: u64, live: u64, code: u64, raw_env: u64, pay: u64) 
         0u64
     };
     green_task_init(task, target, live, code, env, pay);
+    rt_store_u64(task, GTASK_SPREAD, k + 2u64);
     let spawn_hook_raw: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_SPAWN_HOOK_OFF, std.sync.Ordering.Relaxed);
     let spawn_hook: u64 = if spawn_hook_raw != 0u64 {
         std.rt.atomic_load_at<u64>(page + GREEN_FAULT_SPAWN_HOOK_OFF, std.sync.Ordering.Acquire)
