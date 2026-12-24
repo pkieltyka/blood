@@ -195,13 +195,15 @@ points (5 runs for one-core `echo-1000` and `new`, 3 runs for all others). Media
 Every reply was checked; none was wrong or missing.
 
 In the older sections above, `green` ran `Net.serve_each`; here and in the current runner, `green`
-runs `Net.serve` and `green-each` keeps `Net.serve_each`. Unlike the earlier sections (which ran
-without connection tracking, `conntrack=0`), this host network namespace has active `nf_conntrack`
-(`conntrack=20,000–72,000`), lowering both Blood and Go by about 11–13 %; compare figures only
-within this table (a 5-round paired check of `green-each` on `790af5dc` vs `c1f3f25c` gave 118.0k
-vs 118.2k replies/s at 5.49 GHz, confirming no regression in `std`). One-core points use 4 client
-workers and 2-, 4- and 8-core points use 8 for `echo-1000` and `wait-open` (`jobs_of` in
-`run.blood`); `short` and `new` always use 4 echo/short workers (plus 1 burst worker for `new`).
+runs `Net.serve` and `green-each` keeps `Net.serve_each`. This host network namespace has active
+`nf_conntrack` (`conntrack=20,000–72,000`); the earlier sections ran without it. One-core
+`echo-1000` is about 11 % lower here than there, for Go (137k, was 154k) and for Blood (118k, was
+133k after step A). Connection tracking is the likely cause, but it was not measured on its own.
+Compare figures only within this table. In a paired check of five rounds on this host, `green-each`
+gave 118.0k replies/s with `790af5dc` and 118.2k with `c1f3f25c` (both at 5.49 GHz), so the commits
+between those two did not slow it down. One-core points use 4 client workers and 2-, 4- and 8-core
+points use 8 for `echo-1000` and `wait-open` (`jobs_of` in `run.blood`); `short` and `new` always
+use 4 echo/short workers (plus 1 burst worker for `new`).
 
 ### `echo-1000` (thousand replies/s; `p99` ms; `client_idle_pct`)
 
