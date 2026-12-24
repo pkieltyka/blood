@@ -95,19 +95,22 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 ///   `count = min(carriers, max_connections)` blocking listeners on `addr` and accepts on each
 ///   carrier's listener through [[std.rt.spawn_each_on]]. Each carrier gets
 ///   `max_connections / count` connection places, and the first `max_connections % count` get one
-///   more. The kernel routes each connection to one listener, so one carrier can fill while another
-///   still has room; further clients wait in that listener's backlog. If `addr` uses port `0`, the
-///   first listener picks a free port and the rest bind it.
+///   more. Choose `max_connections` well above the number of carriers: the kernel routes each
+///   connection to one listener, so one carrier can fill while others still have room (for example,
+///   with 100 places on 16 carriers a seventh or eighth long connection on one carrier waits in its
+///   backlog while others are free). If `addr` uses port `0`, the first listener picks a free port
+///   and the rest bind it.
 /// - **`reuse_port`.** When `serve` opens more than one listener, it enables `reuse_port` on every
-///   listener regardless of `options`, so another process of the same user can bind the same port
-///   and receive part of the traffic. With one listener (`BLOOD_THREADS=1`, one CPU, `max_connections == 1`,
-///   inside another server's handler, or outside green carriers), `options` is used as given.
+///   listener regardless of `options`, so another server of the same user, in this program or
+///   another, can bind the same port without an error and take part of the clients. With one
+///   listener (`BLOOD_THREADS=1`, one CPU, `max_connections == 1`, inside another server's handler,
+///   or outside green carriers), `options` is used as given.
 /// - **Stop.** Cancelling the calling scope's [[std.tasks.scope_token]] closes every listener
 ///   (resetting connections still queued in their backlogs). Running handlers keep `grace` time
 ///   counted from when the stop is seen, then are cancelled too; a zero or negative `grace` cancels
-///   them at once. `serve` returns when the last handler has ended. A non-yielding handler on the
-///   caller's carrier holds that carrier's helper task too, delaying the listener sweep and grace
-///   timer.
+///   them at once. `serve` returns when the last handler has ended. A handler that never waits
+///   holds its carrier: clients routed there wait, and after a stop that listener can stay open
+///   until the handler waits or ends. On the caller's carrier it also delays the grace timer.
 /// - **Errors.** Transient accept errors follow [[std.sys.Net.serve_each]]. A fatal accept error on
 ///   any carrier stops the whole server like a cancel: every listener closes, running handlers keep
 ///   their `grace` time before cancellation, and the first fatal error is raised after the last
