@@ -31,6 +31,7 @@ priv shareable extern service GioSys {
     fn send(fd: i32, buf: u64, len: u64, flags: i32) -> i64 = "send";
     fn close_raw(fd: i32) -> i32 = "close";
     fn dup2(oldfd: i32, newfd: i32) -> i32 = "dup2";
+    fn dup(fd: i32) -> i32 = "dup";
     fn open_ro(path: str, flags: i32, ...mode: u32) -> i32 = "open";
 }
 
@@ -254,6 +255,78 @@ priv fn gio_test_child_other_carrier_entry(ctx: u64) -> u64 {
     gio_close_std(b);
     std.rt.atomic_store_at<u64>(ctx, std.rt.atomic_load_at<u64>(ok_a, std.sync.Ordering.Acquire), std.sync.Ordering.Release);
     0u64
+}
+
+/// The table entry of descriptor number `fd`, or `0`.
+priv fn gio_entry(fd: i32) -> u64 {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return 0u64 }
+    green_fd_entry_find(std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire), fd)
+}
+
+priv fn gio_armed(entry: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(entry + GFD_ARMED, std.sync.Ordering.Relaxed)
+}
+
+/// Asserts that `fd` has no waiter and a disarmed registration in `sched`'s epoll.
+priv fn gio_assert_kept(sched: u64, fd: i32) {
+    let entry: u64 = gio_entry(fd);
+    assert entry != 0u64
+    assert rt_load_u64(entry, GFD_HOLDER) == sched
+    assert gio_armed(entry) == 0u32
+    assert rt_load_u64(entry, GFD_OWNER) == 0u64
+    assert rt_load_u64(entry, GFD_READ_HEAD) == 0u64 && rt_load_u64(entry, GFD_WRITE_HEAD) == 0u64
+}
+
+/// Runs one task on `sched` that waits to read `fd`, and returns what the wait answered.
+priv fn gio_wait_read(sched: u64, fd: i32, timeout_ns: u64) -> i64 {
+    let res = GioWord {};
+    let res_a: u64 = gio_word_addr(res);
+    assert green_sched_spawn(sched, || -> () {
+        let r: i64 = green_io_wait(fd, GREEN_IO_READ, green_io_deadline(.Some(timeout_ns)));
+        std.rt.atomic_store_at<u64>(res_a, r.to_u64(), std.sync.Ordering.Release)
+    })
+    let (ok, _) = green_sched_run_all(sched);
+    assert ok
+    std.rt.atomic_load_at<u64>(res_a, std.sync.Ordering.Acquire).to_i64()
+}
+
+priv fn gio_expect_byte(fd: i32, byte: u8) {
+    let (n, got) = gio_try_recv_byte(fd);
+    assert n == 1i64 && got == byte
+}
+
+/// Sends `byte` from `peer` and reads it from `fd` after a wait on `sched`.
+priv fn gio_round(sched: u64, fd: i32, peer: i32, byte: u8) {
+    assert gio_try_send_byte(peer, byte) == 1i64
+    assert gio_wait_read(sched, fd, 2_000_000_000u64) == GREEN_IO_READY
+    gio_expect_byte(fd, byte)
+}
+
+/// Opens a new socket pair with one end on the free number `fd`, and returns the other end.
+priv fn gio_pair_on(fd: i32) -> i32 {
+    let (na, nb) = gio_socketpair();
+    if nb == fd { return na }
+    if na != fd {
+        assert provide { GioSys } { GioSys.dup2(na, fd) } == fd
+        gio_close_raw(na)
+    }
+    nb
+}
+
+/// Runs `gio_test_second_carrier_entry` on a new thread and returns what its wait to read `fd` answered.
+priv fn gio_wait_read_elsewhere(fd: i32) -> i64 {
+    let ctx: u64 = rt_alloc(48u64);
+    assert ctx != 0u64
+    defer rt_free(ctx)
+    std.rt.atomic_store_at<u64>(ctx, fd.to_u64(), std.sync.Ordering.Release);
+    std.rt.atomic_store_at<u64>(ctx + 8u64, 2_000_000_000u64, std.sync.Ordering.Release);
+    std.rt.atomic_store_at<u64>(ctx + 16u64, 0u64, std.sync.Ordering.Release);
+    let fp: u64 = provide { GioThreadSym } { std.ffi.CFn.raw(GioThreadSym.second_carrier_entry()) };
+    let tid: u64 = 0u64;
+    assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(fp), thread_ptr(ctx)) } == 0i32
+    assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+    std.rt.atomic_load_at<u64>(ctx + 16u64, std.sync.Ordering.Acquire).to_i64()
 }
 
 test "green io: off-carrier wait and deadline return GREEN_IO_OFF and 0" {
@@ -544,7 +617,7 @@ test "green io: scope cancelled before call, between arming and park, and after 
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     let entry: u64 = green_fd_entry_find(table, a);
     if entry != 0u64 {
-        assert rt_load_u64(entry, GFD_IN_EPOLL) == 0u64
+        assert rt_load_u64(entry, GFD_HOLDER) == 0u64
         assert rt_load_u64(entry, GFD_OWNER) == 0u64
         assert rt_load_u64(entry, GFD_READ_HEAD) == 0u64
     }
@@ -645,7 +718,7 @@ test "green io: same-thread close with parked and already-ready waiters, reuse, 
             assert std.rt.atomic_load_at<u64>(t3s_a, std.sync.Ordering.Acquire) == 1u64
             let ent: u64 = green_fd_entry_find(table, reuse_fd);
             assert ent != 0u64
-            assert rt_load_u64(ent, GFD_IN_EPOLL) == 1u64
+            assert rt_load_u64(ent, GFD_HOLDER) == sched
             assert rt_load_u64(ent, GFD_READ_HEAD) != 0u64
             let p: i32 = std.rt.atomic_load_at<u64>(np_a, std.sync.Ordering.Acquire).to_i32();
             assert gio_try_send_byte(p, 0x88u8) == 1i64
@@ -769,13 +842,13 @@ test "green io: wait between close_begin and close_end does not attach; reused f
             let nap = GioWord {};
             // While closing == 2: waiter must NOT attach or return prematurely.
             std.rt.park_point(gio_word_addr(nap), 0u32, .Some(5_000_000u64));
-            assert rt_load_u64(entry, GFD_IN_EPOLL) == 0u64
+            assert rt_load_u64(entry, GFD_HOLDER) == 0u64
             assert rt_load_u64(entry, GFD_OWNER) == 0u64
             assert std.rt.atomic_load_at<u64>(res_a, std.sync.Ordering.Acquire) == 0u64
             // First close_end drops closing 2 -> 1: still must NOT attach!
             green_io_close_end(fd_num);
             std.rt.park_point(gio_word_addr(nap), 0u32, .Some(5_000_000u64));
-            assert rt_load_u64(entry, GFD_IN_EPOLL) == 0u64
+            assert rt_load_u64(entry, GFD_HOLDER) == 0u64
             assert std.rt.atomic_load_at<u64>(res_a, std.sync.Ordering.Acquire) == 0u64
             // Second close_end drops closing 1 -> 0: waiter now attaches to the reused fd and succeeds!
             green_io_close_end(fd_num)
@@ -787,6 +860,332 @@ test "green io: wait between close_begin and close_end does not attach; reused f
         assert gn == 1i64 && gb == 0xABu8
         gio_close_std(fd_num);
         gio_close_std(nb)
+    });
+    assert st == 0i32
+}
+
+test "green io: a registration stays after a wait that ended with an event" {
+    if !gio_supported() { return () }
+    let sched: u64 = green_sched_new();
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    let (a, b) = gio_socketpair();
+    defer { gio_close_std(a); gio_close_std(b) }
+    for k in 0u8..3u8 {
+        gio_round(sched, a, b, k);
+        gio_assert_kept(sched, a)
+    }
+}
+
+test "green io: a timeout and a cancel remove the registration, and the next wait works" {
+    if !gio_supported() { return () }
+    let sched: u64 = green_sched_new();
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    let (a, b) = gio_socketpair();
+    defer { gio_close_std(a); gio_close_std(b) }
+    gio_round(sched, a, b, 0x01u8);
+    gio_assert_kept(sched, a);
+    assert gio_wait_read(sched, a, 5_000_000u64) == GREEN_IO_TIMED_OUT
+    assert rt_load_u64(gio_entry(a), GFD_HOLDER) == 0u64
+    assert gio_armed(gio_entry(a)) == 0u32
+    gio_round(sched, a, b, 0x02u8);
+    gio_assert_kept(sched, a);
+
+    let src = std.tasks.CancelSource.new();
+    let tok = src.token();
+    let res = GioWord {};
+    let res_a: u64 = gio_word_addr(res);
+    assert green_sched_spawn(sched, || -> () {
+        let prev = std.rt.exchange_scope(.Some(tok));
+        defer { let _ = std.rt.exchange_scope(.Some(prev)) }
+        let r: i64 = green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(5_000_000_000u64)));
+        std.rt.atomic_store_at<u64>(res_a, r.to_u64(), std.sync.Ordering.Release)
+    })
+    assert green_sched_spawn(sched, || -> () {
+        let nap = GioWord {};
+        std.rt.park_point(gio_word_addr(nap), 0u32, .Some(5_000_000u64));
+        src.cancel()
+    })
+    let (ok, _) = green_sched_run_all(sched);
+    assert ok
+    assert std.rt.atomic_load_at<u64>(res_a, std.sync.Ordering.Acquire) == GREEN_IO_CANCELLED.to_u64()
+    std.tasks.CancelSource.close(move src);
+    assert rt_load_u64(gio_entry(a), GFD_HOLDER) == 0u64
+    gio_round(sched, a, b, 0x03u8);
+    gio_assert_kept(sched, a)
+}
+
+test "green io: waking the reader arms the registration again for the writer" {
+    if !gio_supported() { return () }
+    let sched: u64 = green_sched_new();
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    let (a, b) = gio_socketpair();
+    defer { gio_close_std(a); gio_close_std(b) }
+    gio_round(sched, a, b, 0x01u8);
+    assert gio_fill_send_buf(a) > 0u64
+    let wrote = GioWord {};
+    let wrote_a: u64 = gio_word_addr(wrote);
+    assert green_sched_spawn(sched, || -> () {
+        let r: i64 = green_io_wait(a, GREEN_IO_WRITE, green_io_deadline(.Some(3_000_000_000u64)));
+        std.rt.atomic_store_at<u64>(wrote_a, r.to_u64(), std.sync.Ordering.Release)
+    })
+    assert green_sched_spawn(sched, || -> () {
+        assert green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(3_000_000_000u64))) == GREEN_IO_READY
+        gio_expect_byte(a, 0x02u8);
+        let entry: u64 = gio_entry(a);
+        assert rt_load_u64(entry, GFD_HOLDER) == sched && rt_load_u64(entry, GFD_OWNER) == sched
+        assert gio_armed(entry) == GREEN_EPOLLOUT
+        assert std.rt.atomic_load_at<u64>(wrote_a, std.sync.Ordering.Acquire) == 0u64
+        assert gio_drain_fd(b) > 0u64
+    })
+    assert green_sched_spawn(sched, || -> () {
+        let _ = green_yield();
+        assert gio_try_send_byte(b, 0x02u8) == 1i64
+    })
+    let (ok, _) = green_sched_run_all(sched);
+    assert ok
+    assert std.rt.atomic_load_at<u64>(wrote_a, std.sync.Ordering.Acquire) == GREEN_IO_READY.to_u64()
+    gio_assert_kept(sched, a)
+}
+
+test "green io: close through std removes a staying registration, from this thread and from another" {
+    if !gio_supported() { return () }
+    let (st, _) = gio_child(|| -> () {
+        let sched: u64 = green_sched_new();
+        assert sched != 0u64
+        defer green_sched_destroy(sched)
+        let (a, b) = gio_socketpair();
+        for other in [false, true] {
+            gio_round(sched, a, b, 0x01u8);
+            gio_assert_kept(sched, a);
+            // A duplicate keeps the old socket open, so only the close's own DEL removes the registration.
+            let old: i32 = provide { GioSys } { GioSys.dup(a) };
+            assert old >= 0i32
+            if other {
+                let ctx: u64 = rt_alloc(24u64);
+                assert ctx != 0u64
+                std.rt.atomic_store_at<u64>(ctx, a.to_u64(), std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(ctx + 8u64, 0u64, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(ctx + 16u64, 0u64, std.sync.Ordering.Release);
+                let fp: u64 = provide { GioThreadSym } { std.ffi.CFn.raw(GioThreadSym.close_thread_entry()) };
+                let tid: u64 = 0u64;
+                assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(fp), thread_ptr(ctx)) } == 0i32
+                assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+                assert std.rt.atomic_load_at<u64>(ctx + 16u64, std.sync.Ordering.Acquire) == 1u64
+                rt_free(ctx)
+            } else {
+                gio_close_std(a)
+            }
+            assert rt_load_u64(gio_entry(a), GFD_HOLDER) == 0u64
+
+            // The old socket's peer does not wake a waiter on the new socket.
+            let peer: i32 = gio_pair_on(a);
+            assert gio_try_send_byte(b, 0x02u8) == 1i64
+            assert gio_wait_read(sched, a, 20_000_000u64) == GREEN_IO_TIMED_OUT
+            gio_round(sched, a, peer, 0x03u8);
+            gio_expect_byte(old, 0x02u8);
+            gio_close_std(old);
+            gio_close_std(b);
+            b = peer
+        }
+        gio_close_std(a);
+        gio_close_std(b)
+    });
+    assert st == 0i32
+}
+
+test "green io: a number closed without std and reused is registered again" {
+    if !gio_supported() { return () }
+    let (st, _) = gio_child(|| -> () {
+        let sched: u64 = green_sched_new();
+        assert sched != 0u64
+        defer green_sched_destroy(sched)
+        let (a, b) = gio_socketpair();
+        gio_round(sched, a, b, 0x01u8);
+        gio_assert_kept(sched, a);
+        gio_close_raw(a);
+        gio_close_std(b);
+        let peer: i32 = gio_pair_on(a);
+        gio_round(sched, a, peer, 0x02u8);
+        gio_assert_kept(sched, a);
+        gio_close_std(a);
+        gio_close_std(peer)
+    });
+    assert st == 0i32
+}
+
+test "green io: an old socket that lives on wakes no waiter of its former number, and works again when put back" {
+    if !gio_supported() { return () }
+    let (st, _) = gio_child(|| -> () {
+        let sched: u64 = green_sched_new();
+        assert sched != 0u64
+        defer green_sched_destroy(sched)
+        let (a, b) = gio_socketpair();
+        gio_round(sched, a, b, 0x01u8);
+        gio_assert_kept(sched, a);
+        let old: i32 = provide { GioSys } { GioSys.dup(a) };
+        assert old >= 0i32
+        gio_close_raw(a);
+        let peer: i32 = gio_pair_on(a);
+        assert gio_try_send_byte(b, 0x02u8) == 1i64
+        assert gio_wait_read(sched, a, 20_000_000u64) == GREEN_IO_TIMED_OUT
+        gio_round(sched, a, peer, 0x03u8);
+
+        // The timeout below leaves no holder, but the kernel still has the old socket's registration.
+        assert gio_wait_read(sched, a, 5_000_000u64) == GREEN_IO_TIMED_OUT
+        assert rt_load_u64(gio_entry(a), GFD_HOLDER) == 0u64
+        assert provide { GioSys } { GioSys.dup2(old, a) } == a
+        assert gio_wait_read(sched, a, 2_000_000_000u64) == GREEN_IO_READY
+        gio_expect_byte(a, 0x02u8);
+        gio_assert_kept(sched, a);
+        gio_close_std(old);
+        gio_close_std(a);
+        gio_close_std(b);
+        gio_close_std(peer)
+    });
+    assert st == 0i32
+}
+
+test "green io: a second carrier takes over a staying registration, and the first takes it back" {
+    if !gio_supported() { return () }
+    let sched: u64 = green_sched_new();
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    let (a, b) = gio_socketpair();
+    defer { gio_close_std(a); gio_close_std(b) }
+    gio_round(sched, a, b, 0x01u8);
+    gio_assert_kept(sched, a);
+    assert gio_try_send_byte(b, 0x02u8) == 1i64
+    assert gio_wait_read_elsewhere(a) == GREEN_IO_READY
+    gio_expect_byte(a, 0x02u8);
+    let holder: u64 = rt_load_u64(gio_entry(a), GFD_HOLDER);
+    assert holder != 0u64 && holder != sched
+    // The first carrier's epoll no longer knows the number: there is nothing left to remove.
+    let ep: i32 = (std.rt.atomic_load_at<u64>(sched + GSCHED_EPOLL_FD, std.sync.Ordering.Acquire) - 1u64).to_i32();
+    assert green_epoll_ctl(ep, GREEN_EPOLL_CTL_DEL, a, 0u64) == 0i32 - GREEN_ENOENT
+    gio_round(sched, a, b, 0x03u8);
+    gio_assert_kept(sched, a)
+}
+
+test "green io: a registration outlives its scheduler for the next one, on this thread and on another" {
+    if !gio_supported() { return () }
+    let (a, b) = gio_socketpair();
+    defer { gio_close_std(a); gio_close_std(b) }
+    for k in 0u8..3u8 {
+        let sched: u64 = green_sched_new();
+        assert sched != 0u64
+        gio_round(sched, a, b, k);
+        gio_assert_kept(sched, a);
+        green_sched_destroy(sched)
+    }
+    assert gio_try_send_byte(b, 0x09u8) == 1i64
+    assert gio_wait_read_elsewhere(a) == GREEN_IO_READY
+    gio_expect_byte(a, 0x09u8)
+}
+
+test "green io: a hangup or a reset with no waiter reports nothing until the next wait" {
+    if !gio_supported() { return () }
+    let sched: u64 = green_sched_new();
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    for reset in [false, true] {
+        let (a, b) = gio_socketpair();
+        let (c, d) = gio_socketpair();
+        // Parked for the whole test, so that the carrier sleeps in its epoll.
+        assert green_sched_spawn(sched, || -> () {
+            assert green_io_wait(c, GREEN_IO_READ, green_io_deadline(.Some(5_000_000_000u64))) == GREEN_IO_READY
+        })
+        assert green_sched_spawn(sched, || -> () {
+            assert gio_try_send_byte(b, 0x01u8) == 1i64
+            assert green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(2_000_000_000u64))) == GREEN_IO_READY
+            gio_expect_byte(a, 0x01u8);
+            gio_assert_kept(sched, a);
+            // Closing a Unix socket with unread bytes resets its peer.
+            if reset { assert gio_try_send_byte(a, 0x02u8) == 1i64 }
+            gio_close_std(b);
+            let nap = GioWord {};
+            std.rt.park_point(gio_word_addr(nap), 0u32, .Some(5_000_000u64));
+            let ep: i32 = (std.rt.atomic_load_at<u64>(sched + GSCHED_EPOLL_FD, std.sync.Ordering.Acquire) - 1u64).to_i32();
+            let batch = GreenEpollBatch {};
+            assert green_epoll_wait_raw(sched, ep, green_epoll_batch_addr(batch), 0u64, false) == 0i32
+            let t0: u64 = std.rt.monotonic_ns();
+            assert green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(2_000_000_000u64))) == GREEN_IO_READY
+            assert std.rt.monotonic_ns() - t0 < 1_000_000_000u64
+            let (n, _) = gio_try_recv_byte(a);
+            assert n == (if reset { -1i64 } else { 0i64 })
+            assert gio_try_send_byte(d, 0x03u8) == 1i64
+        })
+        let (ok, _) = green_sched_run_all(sched);
+        assert ok
+        gio_close_std(a);
+        gio_close_std(c);
+        gio_close_std(d)
+    }
+}
+
+test "green io: a forked child waits on a descriptor whose registration stays in the parent" {
+    if !gio_supported() { return () }
+    let (st, _) = gio_child(|| -> () {
+        let (pa, pb) = gio_socketpair();
+        defer { gio_close_std(pa); gio_close_std(pb) }
+        let sched: u64 = green_sched_new();
+        assert sched != 0u64
+        defer green_sched_destroy(sched)
+        let (pf, ps, pt) = green_carrier_enter(sched);
+        defer green_carrier_exit(sched, pf, ps, pt)
+        let dl: u64 = 2_000_000_000u64;
+        assert gio_try_send_byte(pb, 0x01u8) == 1i64
+        assert green_io_wait(pa, GREEN_IO_READ, green_io_deadline(.Some(dl))) == GREEN_IO_READY
+        gio_expect_byte(pa, 0x01u8);
+        gio_assert_kept(sched, pa);
+        let cst: i32 = provide { std.test.TrapChild } {
+            try { std.test.run_child(|| -> () {
+                let _ = std.test.TrapChild.alarm(5u32);
+                for k in 0x10u8..0x13u8 {
+                    assert gio_try_send_byte(pb, k) == 1i64
+                    assert green_io_wait(pa, GREEN_IO_READ, green_io_deadline(.Some(dl))) == GREEN_IO_READY
+                    gio_expect_byte(pa, k);
+                    gio_assert_kept(sched, pa)
+                }
+                gio_close_std(pa)
+            })? } catch { std.os.Errno { .. } => -1i32 }
+        };
+        assert cst == 0i32
+        gio_assert_kept(sched, pa);
+        assert gio_try_send_byte(pb, 0x02u8) == 1i64
+        assert green_io_wait(pa, GREEN_IO_READ, green_io_deadline(.Some(dl))) == GREEN_IO_READY
+        gio_expect_byte(pa, 0x02u8)
+    });
+    assert st == 0i32
+}
+
+test "green io: a carrier finds its old registration after another carrier used the number for another socket" {
+    if !gio_supported() { return () }
+    let (st, _) = gio_child(|| -> () {
+        let sched: u64 = green_sched_new();
+        assert sched != 0u64
+        defer green_sched_destroy(sched)
+        let (a, b) = gio_socketpair();
+        gio_round(sched, a, b, 0x01u8);
+        gio_assert_kept(sched, a);
+        let old: i32 = provide { GioSys } { GioSys.dup(a) };
+        assert old >= 0i32
+        gio_close_raw(a);
+        let peer: i32 = gio_pair_on(a);
+        // The other carrier's DEL on this epoll looks for the new socket, so the old registration stays.
+        assert gio_try_send_byte(peer, 0x02u8) == 1i64
+        assert gio_wait_read_elsewhere(a) == GREEN_IO_READY
+        gio_expect_byte(a, 0x02u8);
+        assert rt_load_u64(gio_entry(a), GFD_HOLDER) != sched
+        assert provide { GioSys } { GioSys.dup2(old, a) } == a
+        gio_round(sched, a, b, 0x03u8);
+        gio_assert_kept(sched, a);
+        gio_close_std(old);
+        gio_close_std(a);
+        gio_close_std(b);
+        gio_close_std(peer)
     });
     assert st == 0i32
 }
@@ -895,11 +1294,11 @@ test "green io: retired slot and out-of-range fd poll with poll(0) and honour de
             let r_to: i64 = green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(25_000_000u64)));
             let dt: u64 = std.rt.monotonic_ns() - t0;
             assert r_to == GREEN_IO_TIMED_OUT && dt >= 20_000_000u64
-            assert rt_load_u64(entry, GFD_IN_EPOLL) == 0u64
+            assert rt_load_u64(entry, GFD_HOLDER) == 0u64
             assert gio_try_send_byte(b, 0x67u8) == 1i64
             let r_ok: i64 = green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(2_000_000_000u64)));
             assert r_ok == GREEN_IO_READY
-            assert rt_load_u64(entry, GFD_IN_EPOLL) == 0u64
+            assert rt_load_u64(entry, GFD_HOLDER) == 0u64
             std.rt.atomic_store_at<u64>(ok2_a, 1u64, std.sync.Ordering.Release)
         })
         let (run2, _) = green_sched_run_all(sched);

@@ -214,6 +214,30 @@ priv fn ng_echo_handler(move conn: std.os.Fd, expected_tid: i64) -> bool needs {
     ok && done
 }
 
+/// Runs `rounds` echoes of eight bytes on `fd`, as the side that `asks` or the one that answers, and
+/// returns how many carried the expected round number, `0` after an error.
+priv fn ng_echo_rounds(fd: std.os.Fd, rounds: u64, asks: bool) -> u64 needs { std.sys.Net } {
+    let want = std.bytes.Bytes.with_capacity(8u64);
+    let got = std.bytes.Bytes.with_capacity(8u64);
+    try {
+        let good: u64 = 0u64;
+        for k in 0u64..rounds {
+            want.clear();
+            want.push_u64_le(k);
+            got.clear();
+            if asks { std.sys.Net.send(fd, want.view_of())? }
+            while got.len() < 8u64 {
+                if std.sys.Net.recv_upto(fd, mut got, 8u64 - got.len())? == 0u64 { return good }
+            }
+            if got.view_of().eq(want.view_of()) { good += 1u64 }
+            if !asks { std.sys.Net.send(fd, got.view_of())? }
+        }
+        good
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+}
+
 test "net green: blocking-style echo server serves 100 concurrent clients on one OS thread" {
     if !ng_green_ready("echo-100") { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live } {
@@ -316,6 +340,22 @@ test "net green: blocking-style echo server serves 100 concurrent clients on one
         let _ = std.sync.Atomic.into_inner(move connected);
         let _ = std.sync.Atomic.into_inner(move server_ok);
         let _ = std.sync.Atomic.into_inner(move client_ok);
+    }
+}
+
+test "net green: 1,000 echoes on one connection, each after a wait on both sides" {
+    if !ng_green_ready("echo-1000-one") { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net = std.sys.Net.Live } {
+        let (srv, cli) = ng_tcp_pair_default()?;
+        defer std.sys.Net.close_quiet(move srv)
+        defer std.sys.Net.close_quiet(move cli)
+        let (served, matched): (u64, u64) = scope {
+            let server = fork { ng_echo_rounds(srv, 1_000u64, false) };
+            let client = fork { ng_echo_rounds(cli, 1_000u64, true) };
+            let matched = client.join_ok();
+            (server.join_ok(), matched)
+        };
+        assert served == 1_000u64 && matched == 1_000u64
     }
 }
 
