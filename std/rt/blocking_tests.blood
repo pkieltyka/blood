@@ -1223,11 +1223,13 @@ test "green_offload 5: refuses immediately without queueing when all workers are
                 while entered.load(std.sync.Ordering.Acquire) < 2u64 {
                     let _ = try std.tasks.sleep(std.time.millis(1))
                 }
+                let gen_before: u64 = std.rt.atomic_load_at<u64>(page + BLK_GEN_OFF, std.sync.Ordering.Acquire);
                 let ran3 = std.sync.Atomic.new<u64>(0u64);
                 let ok3: bool = green_offload(|| -> () {
                     ran3.store(1u64, std.sync.Ordering.Release)
                 });
                 assert !ok3 && std.sync.Atomic.into_inner<u64>(move ran3) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_GEN_OFF, std.sync.Ordering.Acquire) == gen_before
                 assert blocking_counts() == (2u64, 0u64, 0u64)
                 assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.Acquire) == 0u64
                 gate.store(1u64, std.sync.Ordering.Release);
