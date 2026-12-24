@@ -1336,10 +1336,58 @@ test "green io: Net program without GreenTasks emits zero green runtime definiti
                 assert !ir.contains("green_helper_main")
                 assert !ir.contains("green_width")
                 assert !ir.contains("green_task_adopt")
+                assert !ir.contains("green_offload_hook")
                 checked_files = checked_files + 1u64
             }
         }
         assert checked_files > 0u64
+
+        // Standalone DNS-only program (no PoolTasks, no GreenTasks): must link neither green.blood
+        // nor the blocking worker pool (`blocking.blood` / `pool_page`).
+        let dns_src: str = std.text.join([
+            "namespace app;",
+            "pub fn main() {",
+            "    provide { std.sys.Dns.Live } {",
+            "        let _ = try { let xs = std.sys.Dns.resolve(\"127.0.0.1\")?; let _ = xs.len() }",
+            "    }",
+            "}",
+        ], "\n");
+        std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(dns_src))?;
+        let dns_ir_dir: str = "$root/dns_ir";
+        let dns_args: Vec<str> = ["--release", "--emit-ir", "-o", dns_ir_dir.clone(), "app.main"];
+        let dns_built = gio_isolated_cmd(compiler, db, ws, "build", dns_args.view_of())?;
+        if !(dns_built.status is std.sys.Exit.Code { code: 0 }) {
+            let _ = try std.os.eprint("${dns_built.stdout}${dns_built.stderr}")
+        }
+        assert dns_built.status is std.sys.Exit.Code { code: 0 }
+        let dns_manifest_bytes = std.sys.Fs.read("$dns_ir_dir/MANIFEST.txt")?;
+        let dns_manifest: str = std.text.from_utf8_lossy(dns_manifest_bytes.view_of());
+        let dns_checked: u64 = 0u64;
+        for line in dns_manifest.split("\n") {
+            let trimmed: str = line.trim();
+            if trimmed.len() == 0u64 { continue }
+            let fname: str = "";
+            for tok in trimmed.split(" ") {
+                fname = tok;
+                break
+            }
+            if fname.ends_with(".ll") {
+                let ir_bytes = std.sys.Fs.read("$dns_ir_dir/$fname")?;
+                let ir: str = std.text.from_utf8_lossy(ir_bytes.view_of());
+                assert !ir.contains("green_sched_new")
+                assert !ir.contains("green_poller_ensure")
+                assert !ir.contains("green_helpers_ensure")
+                assert !ir.contains("green_offload_hook")
+                assert !ir.contains("green_offload_parts")
+                assert !ir.contains("blocking_admit_green")
+                assert !ir.contains("blocking_worker_main_on")
+                assert !ir.contains("blocking_fork")
+                assert !ir.contains("blocking_wake_capacity_with")
+                assert !ir.contains("pool_page")
+                dns_checked = dns_checked + 1u64
+            }
+        }
+        assert dns_checked > 0u64
     }
 }
 

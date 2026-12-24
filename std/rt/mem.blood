@@ -905,6 +905,7 @@ pub const GREEN_OP_IO_CLOSE_END: u64 = 9u64;
 pub const GREEN_OP_IO_TICK: u64 = 10u64;
 pub const GREEN_OP_YIELD_SECOND: u64 = 11u64;
 pub const GREEN_OP_HELPER_MAIN: u64 = 12u64;
+pub const GREEN_OP_OFFLOAD: u64 = 13u64;
 
 /// Direction flags and result codes for [[green_io_wait]].
 pub const GREEN_IO_READ: u32 = 1u32;
@@ -926,6 +927,45 @@ pub struct GreenIoWaitReq {
 
 /// Raw address of a stack-allocated [[GreenIoWaitReq]].
 pub fn green_io_wait_req_addr(r: GreenIoWaitReq) -> u64 = @intrinsic("atomic_addr");
+
+/// Stack-allocated request/response payload for `GREEN_OP_OFFLOAD`.
+@repr(C) @interior_mut
+pub struct GreenOffloadReq {
+    pub code: u64 = 0u64,
+    pub env: u64 = 0u64,
+    pub pay: u64 = 0u64,
+    pub ran: u64 = 0u64,
+}
+
+/// Raw address of a stack-allocated [[GreenOffloadReq]].
+pub fn green_offload_req_addr(r: GreenOffloadReq) -> u64 = @intrinsic("atomic_addr");
+
+/// Runs `job` on a blocking worker and parks the calling green task until it has returned. Other
+/// tasks of the carrier run meanwhile. Returns `false`, with `job` not run, when the caller is
+/// not on a `GreenTasks` carrier, no green hook is published, or no worker is there for the job;
+/// the caller then makes the call itself. The job may borrow from the caller's frame: the caller
+/// does not return before the job has.
+///
+/// Private to `std` only and trusted: nothing checks that the job's captures may cross threads.
+/// Dispatches through `POOL_HOOK_GREEN` (`GREEN_OP_OFFLOAD`) so programs without `GreenTasks`
+/// link neither `std/rt/green.blood` nor the blocking worker pool.
+@overflow(trap)
+pub fn green_offload(job: || -> ()) -> bool {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return false }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return false }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return false }
+    let hook_code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if hook_code == 0u64 { return false }
+    let (job_code, raw_env, pay) = rt_job_parts_fn(job);
+    let req = GreenOffloadReq { code: job_code, env: raw_env, pay, ran: 0u64 };
+    let req_a: u64 = green_offload_req_addr(req);
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, hook_code, GREEN_OP_OFFLOAD, req_a);
+    let ran: bool = req.ran != 0u64;
+    let _ = std.u64.black_box(raw_env);
+    let _ = std.u64.black_box(req_a);
+    ran
+}
 
 /// Notifies the green-thread parking table on `addr` if green scheduling has published its hook on
 /// the pool page. Returns before reading `RtRoot` under the BIR VM and on WebAssembly so VM fiber

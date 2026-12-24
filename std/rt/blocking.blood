@@ -1517,14 +1517,11 @@ priv fn green_offload_wait_and_check(page: u64, live_a: u64, node: u64, gen: u64
     true
 }
 
-/// Runs `job` on a blocking worker and parks the calling green task until it has returned. Other
-/// tasks of the carrier run meanwhile. Returns `false`, with `job` not run, when the caller is
-/// not on a `GreenTasks` carrier or no worker is there for the job; the caller then makes the
-/// call itself. The job may borrow from the caller's frame: the caller does not return before
-/// the job has. Trusted: nothing checks that the job's captures may cross threads.
+/// Hook-dispatched body of [[green_offload]]: runs `(code, raw_env, pay)` on a blocking worker
+/// and parks the calling green task until it has returned. Called only from `green_hook_run`
+/// (`GREEN_OP_OFFLOAD`) while `TLS_FLAG_GREEN` is set and the green hook is published.
 @overflow(trap)
-pub fn green_offload(job: || -> ()) -> bool {
-    if !green_on_carrier() { return false }
+priv fn green_offload_parts(code: u64, raw_env: u64, pay: u64) -> bool {
     let live = GreenOffloadLive { val: 1u64 };
     let live_a: u64 = green_offload_live_addr(live);
     let page0: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
@@ -1533,16 +1530,13 @@ pub fn green_offload(job: || -> ()) -> bool {
         let _ = std.u64.black_box(live_a);
         return false
     }
-    let (code, raw_env, pay) = rt_job_parts_fn(job);
     let (node, gen) = blocking_admit_green(live_a, code, raw_env, pay);
     if node == 0u64 {
         let _ = std.rt.atomic_fetch_add_at<u64>(live_a, LIVE_DONE, std.sync.Ordering.SeqCst);
-        let _ = std.u64.black_box(raw_env);
         let _ = std.u64.black_box(live_a);
         return false
     }
     let ran: bool = green_offload_wait_and_check(page0, live_a, node, gen, false);
-    let _ = std.u64.black_box(raw_env);
     let _ = std.u64.black_box(live_a);
     ran
 }

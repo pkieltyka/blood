@@ -3043,6 +3043,18 @@ priv fn green_io_tick_hook() {
     green_yield_current()
 }
 
+/// Dispatches `GREEN_OP_OFFLOAD`: copies the three job words from `req_a` before parking, runs
+/// [[green_offload_parts]], and writes the boolean outcome back after the task resumes.
+@overflow(trap)
+priv fn green_offload_hook(req_a: u64) {
+    if req_a == 0u64 { return () }
+    let code: u64 = rt_load_u64(req_a, 0u64);
+    let env: u64 = rt_load_u64(req_a, 8u64);
+    let pay: u64 = rt_load_u64(req_a, 16u64);
+    let ran: bool = green_offload_parts(code, env, pay);
+    rt_store_u64(req_a, 24u64, if ran { 1u64 } else { 0u64 })
+}
+
 /// Shared hook job invoked through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, arg)`.
 priv fn green_hook_run() {
     let op: u64 = tls_get(TLS_GREEN_ARG0);
@@ -3080,6 +3092,9 @@ priv fn green_hook_run() {
         1u64
     } else if op == GREEN_OP_HELPER_MAIN {
         green_helper_main(arg);
+        1u64
+    } else if op == GREEN_OP_OFFLOAD {
+        green_offload_hook(arg);
         1u64
     } else {
         0u64
