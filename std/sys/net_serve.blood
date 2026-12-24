@@ -546,8 +546,8 @@ priv fn serve_stop(
 ///   `with_timeout(std.time.seconds(30)) { ... }` on green threads.
 /// - **Order on `GreenTasks`.** A new connection is accepted, and its handler runs to its first wait,
 ///   before tasks that are ready already. While more connections are waiting, that is up to 64 in a
-///   row, so do not compute long before the first `recv`. A single new client costs the others one
-///   accept and its first request.
+///   row, then 64 ready tasks get one turn each. So do not compute long before the first `recv`. A
+///   single new client costs the others one accept and its first request.
 /// - **Errors.** `handle` cannot fail and handles its own errors. An accept that fails because the
 ///   client is already gone is skipped. When descriptors or memory run out, the loop silently tries
 ///   again every 10 ms: running handlers go on, and new clients wait in the backlog or time out.

@@ -126,6 +126,47 @@ test "spawn_each: on a carrier an item runs at once, and ready tasks get their t
     }
 }
 
+/// The next of 192 items that never wait. With `spread` only the loop of a helper carrier gets them.
+priv fn si_turn_next(at: std.sync.Atomic<u64>, spread: bool) -> Option<u64> {
+    if spread && std.rt.carrier_slot() == 0u64 { return .None }
+    let id = se_add(at, 1u64)
+    if id < 192u64 { .Some(id) } else { .None }
+}
+/// Three turns of item `id`: it notes `id`, then `1000 + id`, then `2000 + id`.
+priv fn si_turn_run(order: std.sync.Mutex<std.Vec<u64>>, id: u64) {
+    si_note(order, id)
+    let _ = std.rt.green_yield()
+    si_note(order, 1000u64 + id)
+    let _ = std.rt.green_yield()
+    si_note(order, 2000u64 + id)
+}
+/// Answers the order of all turns.
+priv fn si_turns(spread: bool) -> std.Vec<u64> needs { Tasks } {
+    let order = std.sync.Mutex.new<std.Vec<u64>>(std.Vec.new())
+    let at = std.sync.Atomic.new<u64>(0u64)
+    if spread {
+        scope {
+            let all = scope_token()
+            std.rt.spawn_each_on<u64>(2u64, all, 800u64, || -> Option<u64> { si_turn_next(at, true) }, |move _id: u64| -> () {}, |id: u64| -> () { si_turn_run(order, id) })
+        }
+    } else {
+        spawn_each<u64>(400u64, || -> Option<u64> { si_turn_next(at, false) }, |move _id: u64| -> () {}, |id: u64| -> () { si_turn_run(order, id) })
+    }
+    std.sync.Mutex.into_inner(move order)
+}
+test "spawn_each: on a carrier 64 new items and 64 turns of ready tasks take turns" {
+    if !std.rt.green_platform_ok() { return }
+    provide { GreenTasks } {
+        // The second and the third 64 items start although more than 64 tasks are ready.
+        let want: std.Vec<u64> = []
+        for from in [0u64, 1000u64, 64u64, 2000u64, 128u64, 1064u64, 1128u64, 2064u64, 2128u64] {
+            for i in 0u64..64u64 { want.push(from + i) }
+        }
+        assert si_turns(false) == want
+        if std.rt.carriers() >= 2u64 { assert si_turns(true) == want }
+    }
+}
+
 /// The example in the doc comment of `spawn_each`, with a sum as the work.
 priv fn si_documented() -> u64 needs { Tasks } {
     let jobs = std.sync.Channel.new<u64>(4u64)
