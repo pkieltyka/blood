@@ -234,9 +234,10 @@ bound).
 `GreenTasks` has lower medians than Go at every core count, though on 1 core the ranges overlap
 (27.2–30.4 vs 29.6–30.4 µs) and on 8 cores they meet at 32.8 µs (one 10 ms clock tick is 0.4 µs per
 connection here, so 31.6 against 32.8 µs is three ticks). `GreenTasks`'s median rises by 4.4 µs
-(+16 %) from 1 to 8 cores (above the single-core spread); profile before changing the shared cancel
-hub or slots vector. One `green` run saw a brief foreign-CPU burst (`foreign_pct=378`), giving the
-30.4 µs high end.
+(+16 %) from 1 to 8 cores (above the single-core spread); the profile below points mainly to sparse
+per-core load at 2,500 connections/s, leaving a smaller gap at higher rate open (profile the shared
+cancel hub or slots vector before changing them). One `green` run saw a brief foreign-CPU burst
+(`foreign_pct=378`), giving the 30.4 µs high end.
 
 ### `new` (1,000 new clients onto `echo-1000`; last first reply `first_max`, ms)
 
@@ -272,3 +273,42 @@ return it answers more requests on 1, 2 and 4 cores, with a lower p99 at every c
   connections, ~50 MiB total RSS).
 - **Idle non-polling:** verified on 1 and 4 carriers (`serve: a call at the top of a program, with
   no scope around it, does not poll (GreenTasks)` passed on PR #50).
+
+### Profile of `short` (1 vs 8 cores)
+
+Measured on `92e37fcbc63bc8441b8a40626883ff6c9a569c11` (`blood` 0.0.19 `#80086cc5`, `ulimit -n 65536`,
+2 s warm-up):
+
+- **Shared completion word has no measurable effect at 2,500/s:** five paired rounds in turns (10 s
+  window) comparing `std/rt/mem.blood` as-is against spreading `green_completion_word` with
+  `^ (live >> 24)` gave identical 8-core medians: `base` 32.0 [31.6–32.0] vs `xor` 32.0
+  [31.6–32.0] µs/connection (1 core: 27.6 [27.2–28.0] vs 27.2 [26.8–27.6] µs). `strace -f -c`
+  recorded 0 `eventfd` `write` calls across ~6,770 connections (zero cross-carrier wakes:
+  `spawn_each_local` waits on its per-carrier channel, not on `live`). `strace -f -e trace=futex`
+  confirmed that in `base` the 8 carriers used only 2 completion words (all 7 helper carriers hit
+  one word with 3,814 calls, carrier 0 used a second with 516 calls), whereas `xor` spread all 8
+  carriers across 8 distinct words (517–564 calls each). At 10,000/s on 8 cores, a single run of
+  each gave 28.6 µs (`xor`) vs 29.2 µs (`base`); that 0.6 µs difference was not repeated.
+- **The +4.4 µs is likely mainly sparse load per core, with a smaller remainder open:** at 2,500
+  connections/s total, 8 cores handle 312 connections/s each (about 1 % busy; a single mid-window
+  sample showed 3.31–5.12 GHz on four of the eight cores under `powersave` while 1 core read
+  5.49 GHz; deeper sleep states and colder caches are likely contributors, not measured directly).
+  Single-run rate controls: 1 core at 10,000/s (5 s window, 50,000 connections, 0.2 µs/tick) took
+  27.0 µs/connection; 1 core at 2,500/s took 27.6 µs; 8 cores at 10,000/s (1,250/s per core, 5 s
+  window, 0.2 µs/tick) dropped to 29.2 µs (`base`) / 28.6 µs (`xor`); and 1 core at 312/s (8 s
+  window, 2,496 connections, 4.0 µs/tick) rose to 36.0 µs (9 ticks vs 7 ticks for 28.0 µs). That
+  leaves 1.6 to 2.2 µs open between 8 cores and 1 core at 10,000/s: no 1-core run at 1,250/s was
+  taken, and only the completion word was tested on its own (the shared cancel hub and slots vector
+  were not isolated). Under `strace -f -c`, per-call times of every syscall—including per-thread
+  `rt_sigprocmask` and per-socket `fcntl` and `setsockopt`—were 12–21 % higher on 8 cores at
+  2,500/s than on 1 core.
+- **Per-connection syscalls under `strace -f -c` (25/connection, identical on 1 and 8 cores):**
+  10.0 `fcntl`, 2.0 waiterless `futex(FUTEX_WAKE_PRIVATE)` (99.9 % returning 0 in
+  `strace -f -e trace=futex`: 1.0 at task exit on the completion word, 1.0 on the per-carrier
+  `more` channel), 2.0 `rt_sigprocmask` (task start), 3.0 `epoll_wait`, 2.0 `accept4` (1 ok, 1
+  `EAGAIN`), 2.0 `recvfrom` (data + EOF, 0 `EAGAIN`), 1.0 `sendto`, 1.0 `close`, 1.0 `setsockopt`,
+  and 1.0 `epoll_ctl`. `strace -f -c` logged totals without per-call fd or operation arguments; by
+  code reading (`std/sys/net.blood`), with 0 `recvfrom` `EAGAIN` errors all 10 `fcntl` calls and
+  the 1 `epoll_ctl` (`EPOLL_CTL_MOD`) are on the carrier's listener. Because `strace` slows the
+  server, an untraced run may hit a wait on the client's close and add a failed `recvfrom`,
+  `fcntl`, `getsockopt`, `epoll_ctl`, and `epoll_wait`.
