@@ -83,7 +83,8 @@ leave that package out of `workspace.blood`: `serve` and `serve_each` do not exi
 net-tasks-bench run BIN_DIR FIRST_PORT WARM_S WINDOW_S green:echo-104 go1:echo-104 ...
 ```
 
-`BIN_DIR` holds `net-tasks-bench`, `netserver`, `pool-before` and `pool-now`. Each point gets a
+`BIN_DIR` holds `net-tasks-bench`, `netserver`, `pool-before` and `pool-now`. Raise `ulimit -n` to at
+least 65536 before running 10,000-connection loads (`wait-open`, `wait-50k`). Each point gets a
 fresh server and its own port. The runner keeps all points together below 100,000 new connections
 in any 120 seconds. The exit status is 1 if a reply was wrong or missing.
 
