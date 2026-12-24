@@ -590,12 +590,29 @@ priv fn green_overflow_recurse(n: u64) -> u64 {
     if n == 0u64 { v } else { v + green_overflow_recurse(n - 1u64) }
 }
 
-/// Single oversized stack frame (`[u64; 36864]` = 288 KiB > 256 KiB stack) whose 4 KiB stack probe
+/// Single oversized stack frame (`[u64; 69632]` = 544 KiB > 512 KiB stack) whose 4 KiB stack probe
 /// hits the 16 KiB guard page in one frame prologue without stepping past it.
 @cold
 priv fn green_overflow_big_frame(seed: u64) -> u64 {
-    let huge: [u64; 36864] = [seed; 36864]
-    std.u64.black_box(huge[0u64]) + std.u64.black_box(huge[36863u64])
+    let huge: [u64; 69632] = [seed; 69632]
+    std.u64.black_box(huge[0u64]) + std.u64.black_box(huge[69631u64])
+}
+
+/// Touches a 400 KiB stack frame (`[u64; 51200]`) across every 4 KiB page stride so optimized
+/// builds cannot elide the frame; succeeds on a 512 KiB (496 KiB usable) stack and hits the guard
+/// page if the stack shrinks back toward 256 KiB.
+@cold
+priv fn green_use_400k_frame(seed: u64) -> u64 {
+    let buf: [u64; 51200] = [0u64; 51200]
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 51200u64 {
+        buf[i] = seed + i
+        acc = acc + std.u64.black_box(buf[i])
+        i = i + 512u64
+    }
+    buf[51199u64] = seed + 51199u64
+    acc + std.u64.black_box(buf[51199u64])
 }
 
 /// Runtime gate for green-thread execution tests: returns `true` when [[green_platform_ok]] holds;
@@ -948,7 +965,9 @@ test "green scale: 10,000 tasks yielding concurrently on one carrier" {
     let used_before: u64 = green_map_used()
     let cost: u64 = if green_guard_uses_madv(page) { GREEN_SLAB_COST_GUARD_MADV } else { GREEN_SLAB_COST_MPROTECT }
     let lim: u64 = green_map_limit(page)
-    let avail_slabs: u64 = if lim > used_before { (lim - used_before) / cost } else { 0u64 }
+    let vma_slabs: u64 = if lim > used_before { (lim - used_before) / cost } else { 0u64 }
+    let as_slabs: u64 = green_rlimit_as_max_slabs()
+    let avail_slabs: u64 = if as_slabs < vma_slabs { as_slabs } else { vma_slabs }
     let max_tasks: u64 = avail_slabs * GREEN_SLAB_STACKS
     let n: u64 = if max_tasks < 10000u64 { max_tasks } else { 10000u64 }
     assert n >= 64u64
@@ -1008,6 +1027,19 @@ test "green reuse: 100,000 tasks in sequence keep one slab and a stable mapping 
     assert maps_after <= maps_before + 8u64
     green_sched_destroy(sched)
     assert green_map_used() == used_before
+}
+
+test "green stack: a task using 400 KiB of stack completes and returns its result" {
+    if !green_tests_ready("stack_400k") { return }
+    let out = SpikeProbe {}
+    let out_a: u64 = spike_probe_addr(out)
+    let (ok, steps) = green_spike_run_one(|| -> () {
+        let got: u64 = green_use_400k_frame(7u64)
+        rt_store_u64(out_a, 0u64, got)
+    })
+    // 100 strided writes (i = 0, 512, ..., 50688): 100*7 + 512*99*100/2 = 2,535,100; plus (7 + 51199) = 51,206.
+    assert ok && steps == 1u64
+    assert rt_load_u64(out_a, 0u64) == 2_586_306u64
 }
 
 test "green overflow: deep recursion hits guard page with SIGSEGV and stack overflow report" {
@@ -1504,7 +1536,7 @@ priv fn green_second_slab_refused_child(how: u64) {
     } else if how == 1u64 {
         std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MAP_LIMIT_OFF, used + 1u64, std.sync.Ordering.SeqCst)
     } else {
-        // RLIMIT_AS (9) at 1 MiB: kernel refuses the next 16 MiB slab mmap.
+        // RLIMIT_AS (9) at 1 MiB: kernel refuses the next 32 MiB slab mmap.
         assert provide { GreenTestLimitSys } { GreenTestLimitSys.prlimit(0i32, 9i32, 0u64, lim + 16u64) } == 0i32
         rt_store_u64(lim, 0u64, 1048576u64)
         rt_store_u64(lim, 8u64, rt_load_u64(lim, 24u64))
@@ -1560,7 +1592,7 @@ priv fn green_proc_vmsize_bytes() -> u64 {
     pages * 4096u64
 }
 
-/// Computes the maximum number of 16 MiB stack slabs allowed by the current process's `RLIMIT_AS`
+/// Computes the maximum number of 32 MiB stack slabs allowed by the current process's `RLIMIT_AS`
 /// (leaving 128 MiB of address-space headroom for runtime allocations), or `u64.MAX` when unlimited.
 priv fn green_rlimit_as_max_slabs() -> u64 {
     if !std.os.linux() { return std.u64.MAX }
@@ -6445,8 +6477,8 @@ test "green_completion_word separates parked locals across real helper carriers"
         assert w0 != 0u64 && w1 != 0u64 && w2 != 0u64
         let spread: bool = w0 != w1 || w0 != w2 || w1 != w2
         if !spread {
-            // Even if all three helper slabs happened to alias (e.g. 1 GiB spacing), three
-            // consecutive stacks on helper 0 straddle at most one 16 MiB boundary, so at least
+            // Even if all three helper slabs happened to alias (e.g. 2 GiB spacing), three
+            // consecutive stacks on helper 0 straddle at most one 32 MiB boundary, so at least
             // two of the three must land in distinct completion words.
             for extra in 3u64..5u64 {
                 assert green_test_spawn_on_helper(0u64, live_a, || -> () {

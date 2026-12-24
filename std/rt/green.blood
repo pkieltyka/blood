@@ -186,13 +186,16 @@ priv fn green_ensure_altstack() {
     provide { ThreadSys } { ThreadSys.thread_init() }
 }
 
-/// Fixed per-task stack span (256 KiB total: 16 KiB low guard + 240 KiB usable body).
-pub const GREEN_STACK_BYTES: u64 = 262144u64;
+/// Fixed per-task stack span (512 KiB total: 16 KiB low guard + 496 KiB usable body).
+/// Sized from measured TLS 1.3 HTTPS handshakes on a forked green task at `cdfd5a67`: plain
+/// `http.Client.execute` peaked at 281 KiB (`--dev`) / 207 KiB (`--release`), and the same from a
+/// TLS server handler peaked at 343 KiB (`--dev`) / 230 KiB (`--release`).
+pub const GREEN_STACK_BYTES: u64 = 524288u64;
 /// Low-end guard size per stack (16 KiB; Blood probes frames every 4 KiB).
 pub const GREEN_GUARD_BYTES: u64 = 16384u64;
-/// Number of stacks carved from one contiguous `mmap` slab (`64 * 256 KiB = 16 MiB`).
+/// Number of stacks carved from one contiguous `mmap` slab (`64 * 512 KiB = 32 MiB`).
 pub const GREEN_SLAB_STACKS: u64 = 64u64;
-/// Total virtual span of one stack slab (`16 MiB`).
+/// Total virtual span of one stack slab (`32 MiB`).
 pub const GREEN_SLAB_BYTES: u64 = GREEN_SLAB_STACKS * GREEN_STACK_BYTES;
 /// Free stacks retained hot per carrier before releasing bodies with `MADV_DONTNEED`.
 priv const GREEN_FREE_KEEP_MAX: u64 = 64u64;
@@ -2167,7 +2170,7 @@ priv fn green_wake_task(page: u64, task: u64, addr: u64, self_sched: u64) {
     if parked { green_deliver_woken(page, task, self_sched) }
 }
 
-/// Maps one 16 MiB slab of 64 stacks, installs 16 KiB low guards on every stack (via
+/// Maps one 32 MiB slab of 64 stacks, installs 16 KiB low guards on every stack (via
 /// `MADV_GUARD_INSTALL` when supported, falling back to `mprotect(PROT_NONE)` and charging 128
 /// mappings if `MADV_GUARD_INSTALL` fails on the slab, e.g. under `mlockall(MCL_FUTURE)`), and
 /// pushes all 64 slots onto `sched`'s cold free list. Unmaps and refunds the VMA budget on any
@@ -3782,7 +3785,7 @@ priv fn green_task_init(task: u64, sched: u64, live: u64, code: u64, env: u64, p
     green_state_init_fresh(task + GTASK_SAVED)
 }
 
-/// Spawns `(code, raw_env, pay)` onto `sched`'s FIFO ready queue on a 256 KiB guarded stack from
+/// Spawns `(code, raw_env, pay)` onto `sched`'s FIFO ready queue on a 512 KiB guarded stack from
 /// `sched`'s slab pool, associating it with `live` (the enclosing `GreenTasks` scope's live word,
 /// or `0` for raw scheduler tasks). Copies the `pay`-byte capture packet into heap storage owned
 /// by the task before returning. Returns `false` if no guarded stack, task record, or capture copy
@@ -3826,7 +3829,7 @@ pub fn green_sched_spawn_parts(sched: u64, live: u64, code: u64, raw_env: u64, p
     true
 }
 
-/// Spawns `job` onto `sched`'s FIFO ready queue on a 256 KiB guarded stack from `sched`'s slab
+/// Spawns `job` onto `sched`'s FIFO ready queue on a 512 KiB guarded stack from `sched`'s slab
 /// pool. Only the flat capture packet (`pay` bytes) is copied so loop-reused closure slots stay
 /// distinct; any addresses or references inside the captures are not deep-copied, so the spawning
 /// frame and everything captured must outlive the task. Returns `false` if no guarded stack or
@@ -3961,7 +3964,7 @@ pub fn green_sched_destroy(sched: u64) {
     }
 }
 
-/// Runs `job` to completion on its own 256 KiB guarded stack on the calling thread through the real
+/// Runs `job` to completion on its own 512 KiB guarded stack on the calling thread through the real
 /// `blood_rt_pool_hook` entry and `det_sched_dispatch` hook. Returns `(ok, steps)`.
 @overflow(trap)
 pub fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
@@ -4228,7 +4231,7 @@ pub fn green_current_stack_bounds() -> (u64, u64) {
     (rt_load_u64(task, GTASK_STACK_BASE), rt_load_u64(task, GTASK_STACK_TOP))
 }
 
-/// Returns the number of 16 MiB stack slabs currently mapped by `sched`.
+/// Returns the number of 32 MiB stack slabs currently mapped by `sched`.
 priv fn green_sched_slab_count(sched: u64) -> u64 {
     if sched == 0u64 { 0u64 } else { rt_load_u64(sched, GSCHED_SLAB_COUNT) }
 }

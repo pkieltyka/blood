@@ -16,7 +16,7 @@ namespace std.tasks;
 /// - On a [[GreenTasks]] carrier the job runs on a blocking worker while the task waits. When no worker
 ///   takes it (for example all 64 are busy, or none within 10 ms), it runs in a new green task on the
 ///   calling thread instead. There it holds the thread, so it must not wait for another task of that
-///   thread, and it has a stack of about 240 KiB where a worker has 8 MiB. A job must work in both places.
+///   thread, and it has a stack of about 496 KiB where a worker has 8 MiB. A job must work in both places.
 ///   Everywhere else it runs on the calling thread.
 /// - `job` may view `Shareable` values of the caller and returns a `Portable` value.
 /// - A cancel does not stop a job on a worker.
@@ -220,7 +220,9 @@ priv fn green_scope_exit(frame: ScopeFrame) {
 ///   busy, and C calls. A loop that spins on an atomic until a sibling changes it never ends.
 /// - `width()` is 1, so `par_map` and `par_for` run items one after another; items that wait for
 ///   each other hang there and need `fork`.
-/// - A task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
+/// - A task has about 496 KiB of stack. Past that the program stops with `possible stack overflow`.
+///   Under a strict address-space limit (`RLIMIT_AS`) or strict overcommit (`overcommit_memory = 2`),
+///   each 512 KiB stack counts in full, halving how many tasks fit in a fixed budget.
 /// - A `PoolTasks` or `OffPoolTasks` fork inside the scope, or a join of such a handle, traps.
 /// - Not supported, and not checked: `@budget(max_steps: ...)` across a wait; a wait, a yield or a
 ///   `Net`, `Poll` or `Channel` call inside a C callback that has captures or can fail when the C
