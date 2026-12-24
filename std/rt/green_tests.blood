@@ -1795,7 +1795,7 @@ test "green scale: live tasks with owned values keep separate state in both guar
     let tsan: bool = green_test_tsan_active()
     let target: u64 = if tsan { 2000u64 } else { 20000u64 }
     if tsan {
-        provide { std.os.Libc } { std.os.write_stderr("skip std.rt.green_tests (scale_20k_and_fallback 20k-target): capped to 2000 tasks under TSan\n") }
+        provide { std.os.Libc } { std.os.write_stderr("skip std.rt.green_tests (scale_20k_and_fallback 20k-target): capped to 2000 tasks under TSan to stay within the test timeout\n") }
     }
     // Default mode (up to 20,000 tasks) and forced mprotect fallback (clamped to host budget, e.g. 16,320 at max_map_count=65530).
     let (a, _) = green_test_child(|| -> () { green_scale_budget_child(0u64, target) })
@@ -6479,18 +6479,47 @@ test "green_completion_word separates parked locals across real helper carriers"
     assert st == 0i32
 }
 
-test "green sanitizers: recycled scheduler and live helpers with slab and timer leave no LSan leak" {
-    if !green_tests_ready("sanitizer_no_leak") { return }
-    // Run directly (no _exit child) so LeakSanitizer inspects the process on clean exit:
-    // 1. Create, use, and recycle a carrier GreenSched (lands on GTBL_RECYCLE_HEAD).
-    let (ok, steps) = green_spike_run_one(|| -> () {
-        assert green_yield() == 1u64
-    })
-    assert ok && steps == 2u64
-    // 2. Start helper carriers (allocates GTBL_HELPERS_ARR_OFF) and run a timed remote task on
-    //    helper 0 so it allocates both a retained GSLAB_META_BYTES slab and a GSCHED_TIMER_ARR.
+@target(os: "linux")
+priv shareable extern service GreenTestCExitSys {
+    fn c_exit(code: i32) = "exit";
+    @indirect fn call_lsan_do_leak_check(fp: u64);
+}
+
+priv fn green_test_lsan_check_now() {
+    if !std.os.linux() { return () }
+    let fp: u64 = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__lsan_do_leak_check")
+    if fp != 0u64 {
+        provide { GreenTestCExitSys } { GreenTestCExitSys.call_lsan_do_leak_check(fp) }
+    }
+}
+
+@cold
+priv fn green_test_alloc_and_drop_sched(depth: u64) -> u64 {
+    if depth == 0u64 {
+        let leaked: u64 = green_sched_new()
+        assert leaked != 0u64
+        return if leaked != 0u64 { 1u64 } else { 0u64 }
+    }
+    green_test_alloc_and_drop_sched(depth - 1u64) + 1u64
+}
+
+@cold
+priv fn green_test_scrub_stack(depth: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    if depth == 0u64 { return a + b + c + d }
+    green_test_scrub_stack(depth - 1u64, a ^ 1u64, b ^ 2u64, c ^ 3u64, d ^ 4u64)
+}
+
+@cold
+priv fn green_test_run_helpers_and_carrier(depth: u64) -> u64 {
+    if depth > 0u64 {
+        return green_test_run_helpers_and_carrier(depth - 1u64) + 1u64
+    }
+    // Start helper carriers FIRST (allocates GTBL_HELPERS_ARR_OFF) and run a timed remote task
+    // on helper 0 so it allocates both a retained GSLAB_META_BYTES slab and a GSCHED_TIMER_ARR.
     let n_helpers: u64 = green_helpers_ensure()
-    if n_helpers > 0u64 {
+    if n_helpers == 0u64 {
+        provide { std.os.Libc } { std.os.write_stderr("skip std.rt.green_tests (sanitizer_no_leak helpers): green_helpers_ensure returned 0\n") }
+    } else {
         let live = SpikeProbe {}
         let live_a: u64 = spike_probe_addr(live)
         let w = SpikeProbe {}
@@ -6499,5 +6528,46 @@ test "green sanitizers: recycled scheduler and live helpers with slab and timer 
             let _ = green_park_point(w_a, 0u32, std.Option.Some(1_000_000u64))
         })
         green_test_wait_live_zero(live_a)
+    }
+    // Run a carrier scope AFTER helpers have booted so its recycled GreenSched remains on
+    // GTBL_RECYCLE_HEAD (not popped by a booting helper thread).
+    let (ok, steps) = green_spike_run_one(|| -> () {
+        assert green_yield() == 1u64
+    })
+    assert ok && steps == 2u64
+    1u64
+}
+
+test "green sanitizers: recycled scheduler and live helpers with slab and timer leave no LSan leak" {
+    if !green_tests_ready("sanitizer_no_leak") { return }
+    // Run inside a forked child and invoke `__lsan_do_leak_check()` / `exit(0)` so LSan's full
+    // leak check runs in the child without leaving helper threads in the test runner process.
+    let (st_ok, msg_ok) = provide { std.os.Libc, std.test.TrapChild } {
+        std.test.child_report(|| -> () {
+            let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(10u32) }
+            assert green_test_run_helpers_and_carrier(8u64) == 9u64
+            let _ = std.u64.black_box(green_test_scrub_stack(16u64, 0u64, 0u64, 0u64, 0u64))
+            green_test_lsan_check_now()
+            provide { GreenTestCExitSys } { GreenTestCExitSys.c_exit(0i32) }
+        })?
+    }
+    if st_ok != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg_ok) } }
+    assert st_ok == 0i32
+
+    // Negative control under ASan: a `GreenSched` that is allocated and never destroyed is NOT
+    // marked ignored yet, so LSan still reports it as a 2,560-byte leak.
+    if green_test_asan_active() {
+        let (st_leak, msg_leak) = provide { std.os.Libc, std.test.TrapChild } {
+            std.test.child_report(|| -> () {
+                let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(10u32) }
+                assert green_test_alloc_and_drop_sched(8u64) == 9u64
+                let _ = std.u64.black_box(green_test_scrub_stack(16u64, 0u64, 0u64, 0u64, 0u64))
+                green_test_lsan_check_now()
+                provide { GreenTestCExitSys } { GreenTestCExitSys.c_exit(0i32) }
+            })?
+        }
+        if st_leak == 0i32 { provide { std.os.Libc } { std.os.write_stderr("neg_leak st=${st_leak} msg=${msg_leak}\n") } }
+        assert st_leak != 0i32
+        assert msg_leak.contains("Direct leak of 2560 byte")
     }
 }

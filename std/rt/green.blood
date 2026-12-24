@@ -1058,6 +1058,17 @@ priv fn green_sched_recycle_push(page: u64, sched: u64) {
         rt_free(sched);
         return ()
     }
+    // Under ASan/LSan, zero saved register slots before marking the recycled record ignored so
+    // stale pointers cannot hide real leaks; both regions are overwritten before their next use.
+    if (rt_sanitize_flags() & CACHE_NOCACHE_ON) != 0u64 {
+        for i in 0u64..32u64 {
+            rt_store_u64(sched, GSCHED_JMP + i * 8u64, 0u64)
+        }
+        for i in 0u64..(GREEN_UCONTEXT_BYTES / 8u64) {
+            rt_store_u64(sched, GSCHED_UCONTEXT + i * 8u64, 0u64)
+        }
+        green_lsan_ignore_object(sched)
+    }
     let table: u64 = lock_a - GTBL_RECYCLE_LOCK;
     green_spin_lock(lock_a);
     rt_store_u64(sched, GSCHED_RECYCLE_NEXT, rt_load_u64(table, GTBL_RECYCLE_HEAD));
@@ -3537,7 +3548,9 @@ priv fn green_sched_step_task(sched: u64, task: u64) {
 
 /// Marks a process-lifetime runtime heap allocation ignored by LeakSanitizer when ASan/LSan is
 /// loaded. Checked only when `CACHE_NOCACHE_ON` is latched (set automatically under ASan by
-/// [[asan_nocache_flag]]), so normal programs pay one flag bit test on cold allocation paths.
+/// [[asan_nocache_flag]], and also under `BLOOD_RT_NOCACHE=1` or `BLOOD_RT_GUARD=1`, where the
+/// optional lookup returns `0` cleanly when ASan is absent), so normal programs pay one flag bit
+/// test on cold paths.
 @cold
 priv fn green_lsan_ignore_object(ptr: u64) {
     if !std.os.linux() || ptr == 0u64 { return () }
@@ -3568,7 +3581,6 @@ pub fn green_sched_new() -> u64 {
     } else {
         let fresh: u64 = rt_alloc(GSCHED_BYTES);
         if fresh == 0u64 { return 0u64 }
-        green_lsan_ignore_object(fresh);
         // Only initialize immutable `GSCHED_PAGE`, monotonic sleep seq, inbox head, and poller
         // descriptors on first allocation; recycled records belong to the same page's table,
         // preserve `GSCHED_SLEEP_SEQ`, and keep any open epoll/eventfd so late notifications from
@@ -4004,6 +4016,7 @@ priv fn green_helper_main(page: u64) {
     let root_task: u64 = sched + GSCHED_ROOT_TASK;
     rt_store_u64(root_task, GTASK_IS_ROOT, GREEN_ROOT_HELPER);
     let _ = green_carrier_enter(sched);
+    green_lsan_ignore_object(sched);
     let spin_a: u64 = table + GTBL_HELPERS_SPIN_OFF;
     green_spin_lock(spin_a);
     let arr: u64 = std.rt.atomic_load_at<u64>(table + GTBL_HELPERS_ARR_OFF, std.sync.Ordering.Acquire);
@@ -4072,10 +4085,10 @@ pub fn green_helpers_ensure() -> u64 {
     if arr == 0u64 {
         return green_helpers_finish(table, 0u64)
     }
-    green_lsan_ignore_object(arr);
     for i in 0..want {
         rt_store_u64(arr, i * 8u64, 0u64)
     }
+    green_lsan_ignore_object(arr);
     std.rt.atomic_store_at<u64>(table + GTBL_HELPERS_ARR_OFF, arr, std.sync.Ordering.Release);
     let created_count: u64 = 0u64;
     for i in 0..want {
