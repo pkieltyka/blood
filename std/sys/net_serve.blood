@@ -1,5 +1,72 @@
-/// A server's accept loop on top of [[std.tasks.spawn_each]].
+/// A server's accept loop on top of [[std.tasks.spawn_each]] and [[std.rt.spawn_each_on]].
 namespace std;
+
+/// One listener per serving carrier, each in its own mutex slot so whichever task observes a stop
+/// first can close it without blocking the others.
+priv linear struct ServeListeners {
+    priv slots: Vec<std.sync.Mutex<Option<std.os.Fd>>>,
+    priv port: u16,
+    priv limit: u64,
+}
+
+/// Opens `count` blocking listeners on `addr`, enabling `reuse_port` when `count > 1`. If `addr`
+/// uses port `0`, the first listener picks the port and the rest bind it. Any failure closes every
+/// listener opened so far before raising.
+priv fn serve_listen(
+    addr: std.sys.SocketAddr,
+    options: std.sys.ListenOptions,
+    count: u64,
+    limit: u64,
+) -> ServeListeners needs { std.sys.Net } fails { std.sys.IoError } requires count > 0u64 && count <= limit {
+    let opts = std.sys.ListenOptions {
+        reuse_addr: options.reuse_addr,
+        reuse_port: if count > 1u64 { true } else { options.reuse_port },
+        backlog: options.backlog,
+    }
+    let first: std.os.Fd = std.sys.Net.listen(addr, opts)?
+    let port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(first)?)
+    } catch { e => Result.Err(e) }
+    let port: u16 = match move port_res {
+        .Ok(p) => p,
+        .Err(e) => { std.sys.Net.close_quiet(move first); fail e },
+    }
+    let slots: Vec<std.sync.Mutex<Option<std.os.Fd>>> = Vec.new_linear<std.sync.Mutex<Option<std.os.Fd>>>()
+    slots.push_linear(std.sync.Mutex.new<Option<std.os.Fd>>(.Some(move first)))
+    let bind_addr = addr.with_port(port)
+    let listen_err: Option<std.sys.IoError> = Option.None
+    for _ in 1u64..count {
+        let step_err: Option<std.sys.IoError> = try {
+            let l: std.os.Fd = std.sys.Net.listen(bind_addr, opts)?
+            slots.push_linear(std.sync.Mutex.new<Option<std.os.Fd>>(.Some(move l)))
+            Option.None
+        } catch { e => Option.Some(e) }
+        if step_err is .Some(e) {
+            listen_err = Option.Some(e)
+            break
+        }
+    }
+    if listen_err is .Some(e) {
+        serve_close_slots(move slots)
+        fail e
+    }
+    ServeListeners { slots: move slots, port, limit }
+}
+
+/// Closes every listener still held in `slots` and frees the slot vector.
+priv fn serve_close_slots(move slots: Vec<std.sync.Mutex<Option<std.os.Fd>>>) needs { std.sys.Net } {
+    for slot in move slots {
+        if std.sync.Mutex.into_inner(move slot) is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+/// Takes every slot apart and closes any listener that was never closed during serving.
+priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
+    let ServeListeners { slots, port: _, limit: _ } = move listeners
+    serve_close_slots(move slots)
+}
 
 /// A server: accepts connections on `listener` and calls `handle(conn)` for each in a task of its
 /// own, at most `max_connections` at a time. The connection is closed when `handle` returns. An echo

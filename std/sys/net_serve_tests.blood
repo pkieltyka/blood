@@ -1,4 +1,4 @@
-/// Tests of [[std.sys.Net.serve_each]].
+/// Tests of [[std.sys.Net.serve_each]] and [[std.sys.Net.serve]].
 namespace std;
 
 priv fn sv_get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
@@ -585,5 +585,88 @@ test "serve_each: a trap in a handler ends the program" {
     provide { std.sys.Net.Live, std.test.TrapChild } {
         std.test.expect_trap_kind(std.test.TrapKind.AssertionFailed, || -> () { provide { std.tasks.GreenTasks } { sv_trap() } })
         std.test.expect_trap_kind(std.test.TrapKind.AssertionFailed, || -> () { provide { std.tasks.PoolTasks } { sv_trap() } })
+    }
+}
+
+/// True when `Net.listen` on `port` with `reuse_port: false` succeeds (and closes that probe).
+priv fn sv_port_free(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 })?
+        std.sys.Net.close_quiet(move probe)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv struct SvListenFailState {
+    priv calls: std.sync.Atomic<u64>,
+    priv fail_on: u64,
+    priv first_port: std.sync.Atomic<u64>,
+}
+
+priv layer SvListenFailNet(move state: std.sync.Shared<SvListenFailState>): std.sys.Net needs { std.sys.Net } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        let n = std.sync.Shared.with<SvListenFailState, u64>(state, |st: SvListenFailState| -> u64 {
+            st.calls.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+        })
+        let fail_on = std.sync.Shared.with<SvListenFailState, u64>(state, |st: SvListenFailState| -> u64 { st.fail_on })
+        if n == fail_on { fail std.sys.io_of(std.os.EADDRINUSE, "") }
+        let fd = std.sys.Net.listen(addr, options)?
+        if n == 1u64 {
+            let p: u16 = try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError { .. } => 0u16 }
+            std.sync.Shared.with<SvListenFailState, ()>(state, |st: SvListenFailState| -> () {
+                st.first_port.store(p.to_u64(), std.sync.Ordering.Release)
+            })
+        }
+        fd
+    }
+    ..
+}
+
+test "serve: serve_listen shares the port that port 0 gave" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Net.Live } {
+        let ls = serve_listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 4u64, 16u64)?
+        let port = ls.port
+        assert port != 0u16
+        let matched = 0u64
+        {
+            let slots = ls.slots.view_linear()
+            assert slots.len == 4u64
+            for k in 0u64..slots.len {
+                let p_opt = slots[k].try_with { mut l =>
+                    match l {
+                        .Some(ref_fd) => try { std.sys.Net.local_port(ref_fd)? } catch { std.sys.IoError { .. } => 0u16 },
+                        .None => 0u16,
+                    }
+                }
+                if p_opt is .Some(p) { if p == port { matched += 1u64 } }
+            }
+        }
+        serve_close_all(move ls)
+        assert matched == 4u64 && sv_port_free(port)
+    }
+}
+
+test "serve: a listen that fails closes the listeners before it" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Net.Live } {
+        let state = std.sync.Shared.new<SvListenFailState>(SvListenFailState {
+            calls: std.sync.Atomic.new(0u64),
+            fail_on: 2u64,
+            first_port: std.sync.Atomic.new(0u64),
+        })
+        defer std.sync.Shared.release<SvListenFailState>(move state)
+        let handle = state.share()
+        let want_kind = std.sys.io_of(std.os.EADDRINUSE, "").kind
+        let failed = provide { SvListenFailNet(move handle) } {
+            try {
+                let ls = serve_listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 2u64, 8u64)?
+                serve_close_all(move ls)
+                false
+            } catch { std.sys.IoError { kind, .. } => kind == want_kind }
+        }
+        let calls = std.sync.Shared.with<SvListenFailState, u64>(state, |st: SvListenFailState| -> u64 { st.calls.load(std.sync.Ordering.Acquire) })
+        let first_port = std.sync.Shared.with<SvListenFailState, u64>(state, |st: SvListenFailState| -> u64 { st.first_port.load(std.sync.Ordering.Acquire) }).to_u16()
+        assert failed && calls == 2u64 && first_port != 0u16 && sv_port_free(first_port)
     }
 }
