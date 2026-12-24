@@ -116,7 +116,8 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 ///   their `grace` time before cancellation, and the first fatal error is raised after the last
 ///   handler ends.
 /// - **Where it runs.** On green threads the listeners are non-blocking and the accepted connections
-///   blocking. Under [[std.tasks.PoolTasks]] (and `GreenTasks` where it runs on
+///   blocking. If a layer over `Net` answers `.None` to `native_fd` for any listener, all listeners
+///   stay blocking. Under [[std.tasks.PoolTasks]] (and `GreenTasks` where it runs on
 ///   `PoolTasks`, such as macOS and Windows), `serve` opens one non-blocking listener and checks
 ///   for a cancel every 10 ms so an idle server stops without another connection; on macOS and
 ///   Windows accepted sockets are switched back to blocking mode, and `reuse_port: true` fails
@@ -497,17 +498,19 @@ priv fn serve_run(listener: std.os.Fd, max_connections: u64, handlers: std.tasks
 /// `Net.accept` for [[serve_next]]. With `own`, `listener` is a non-blocking one that `Net.serve` opened, and
 /// this waits for a connection on the green carrier. `Net.accept` itself waits only on a blocking listener,
 /// whose mode it has to change around every try.
+///
+/// After the wait there is one more try. `WouldBlock` from it goes to the caller, which pauses: a layer over
+/// `Net` can refuse while a client waits, and the next wait would end at once.
 priv fn serve_accept(listener: std.os.Fd, own: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    loop {
-        let err: std.sys.IoError = try { return std.sys.Net.accept(listener)? } catch { e => e }
-        if !own || !(err.kind is .WouldBlock) { fail err }
-        let ready: i32 = try {
-            net_green_wait(listener.borrow().raw_fd(), std.rt.GREEN_IO_READ, 0u64, false)?
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
-        }
-        if ready < 0i32 { fail err }
+    let err: std.sys.IoError = try { return std.sys.Net.accept(listener)? } catch { e => e }
+    if !own || !(err.kind is .WouldBlock) { fail err }
+    let ready: i32 = try {
+        net_green_wait(listener.borrow().raw_fd(), std.rt.GREEN_IO_READ, 0u64, false)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
     }
+    if ready < 0i32 { fail err }
+    std.sys.Net.accept(listener)?
 }
 
 /// The next connection, or `.None` to stop: the scope is cancelled, or accept failed for good, which `fatal` then holds.

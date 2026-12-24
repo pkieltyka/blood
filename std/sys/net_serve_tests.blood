@@ -1181,6 +1181,90 @@ test "serve: one listener without a native descriptor leaves every listener bloc
     }
 }
 
+priv struct SvRefuseState {
+    priv refuse: std.sync.Atomic<u64>,
+    priv tries: std.sync.Atomic<u64>,
+}
+
+priv fn sv_refuse_try(state: std.sync.Shared<SvRefuseState>) -> bool {
+    std.sync.Shared.with<SvRefuseState, bool>(state, |st: SvRefuseState| -> bool {
+        let no = sv_get(st.refuse) == 1u64
+        if no { let _ = sv_inc(st.tries) }
+        no
+    })
+}
+
+priv fn sv_refuse_end(state: std.sync.Shared<SvRefuseState>) {
+    std.sync.Shared.with<SvRefuseState, ()>(state, |st: SvRefuseState| -> () { st.refuse.store(0u64, std.sync.Ordering.Release) })
+}
+
+/// Says `WouldBlock` to every accept while `refuse` is set, also when a client waits, and counts those.
+priv layer SvRefuseNet(move state: std.sync.Shared<SvRefuseState>): std.sys.Net needs { std.sys.Net } {
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if sv_refuse_try(state) { fail std.sys.io_of(std.os.EAGAIN, "") }
+        std.sys.Net.accept(listener)?
+    }
+    ..
+}
+
+/// One client waits 300 ms while its accept is refused, then ten more come one after the other. Returns whether
+/// all got their answers, how often accept was refused, after how many milliseconds the refusing ended, and the
+/// nanoseconds of the fastest of the ten.
+priv fn sv_serve_refusing() -> (bool, u64, u64, u64) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let ls = serve_listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 1u64, 64u64)?
+    let port = ls.port
+    let state = std.sync.Shared.new<SvRefuseState>(SvRefuseState { refuse: std.sync.Atomic.new(1u64), tries: std.sync.Atomic.new(0u64) })
+    defer std.sync.Shared.release<SvRefuseState>(move state)
+    let answered = std.sync.Atomic.new(0u64)
+    let took_ms = std.sync.Atomic.new(0u64)
+    let fastest = std.sync.Atomic.new(0u64)
+    let t0 = std.rt.monotonic_ns()
+    let ended: Result<(), std.sys.IoError> = scope {
+        let server = std.tasks.scope_token()
+        let client = fork {
+            if sv_client(port, 7u8) { let _ = sv_inc(answered) }
+            let least = 1_000_000_000u64
+            for _ in 0u64..10u64 {
+                // Time for the server to wait again.
+                sv_ms(2i64)
+                let from = std.rt.monotonic_ns()
+                if sv_client(port, 8u8) { let _ = sv_inc(answered) }
+                least = std.num.min<u64>(least, std.rt.monotonic_ns() - from)
+            }
+            fastest.store(least, std.sync.Ordering.Release)
+            server.cancel()
+        }
+        let timer = fork {
+            sv_ms(300i64)
+            sv_refuse_end(state)
+            took_ms.store((std.rt.monotonic_ns() - t0) / 1_000_000u64, std.sync.Ordering.Release)
+        }
+        let h = state.share()
+        let r: Result<(), std.sys.IoError> = provide { SvRefuseNet(move h) } {
+            try { serve_listeners(ls, 0u64) { conn => sv_echo(conn) }?; Result.Ok(()) } catch { e => Result.Err(e) }
+        }
+        client.join_ok()
+        timer.join_ok()
+        r
+    }
+    serve_close_all(move ls)
+    let tries = std.sync.Shared.with<SvRefuseState, u64>(state, |st: SvRefuseState| -> u64 { sv_get(st.tries) })
+    ended?
+    (sv_get(answered) == 11u64, tries, sv_get(took_ms), sv_get(fastest))
+}
+
+test "serve: an accept that a layer refuses while a client waits is tried again after a pause (GreenTasks)" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_green("refused accept") { return }
+        let (answered, tries, ms, fastest) = sv_serve_refusing()?
+        assert answered
+        // Two tries, one before the wait and one after it, and then a pause of 10 ms.
+        assert tries >= 4u64 && tries <= 2u64 * (ms / 10u64 + 2u64)
+        // A connection that ends the wait is accepted without the pause.
+        assert fastest < 10_000_000u64
+    }
+}
+
 priv struct SvFailSlotState {
     priv go: std.sync.WaitFlag,
     priv failed_at: std.sync.Atomic<u64>,
