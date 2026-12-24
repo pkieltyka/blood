@@ -1,7 +1,18 @@
-/// The Blood server: `Net.serve_each`, under GreenTasks or PoolTasks.
+/// The Blood server: `Net.serve` (mode `green`) or `Net.serve_each` (modes `green-each` and `pool`).
 namespace bench.net;
 
-/// Serves 127.0.0.1:`port` until the process is killed. The limit on connections is above every load.
+/// Serves 127.0.0.1:`port` with `Net.serve` until the process is killed. The limit on connections is above every load.
+pub fn run_serve(port: u16) -> u8 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    let data = bench.netpool.payload()
+    let ended = try {
+        std.sys.Net.serve(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 }, 60_000u64) { conn =>
+            bench.netpool.serve_conn(conn, data)
+        }?
+    }
+    if ended is .Ok(_) { 0u8 } else { 1u8 }
+}
+
+/// Serves 127.0.0.1:`port` with `Net.serve_each` until the process is killed. The limit on connections is above every load.
 pub fn run_server(port: u16) -> u8 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
     let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 }) catch { std.sys.IoError { .. } => return 1u8 }
     let data = bench.netpool.payload()

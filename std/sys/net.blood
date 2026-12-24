@@ -166,6 +166,12 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// inherited it has them too. On Linux the receive limit of a listener also ends a waiting
     /// `accept`, and a connection starts with the limits of its listener. Layers that do not override this op fail `std.os.ENOTSUP`; WASM
     /// fails `std.os.ENOSYS`. Tested on Linux only.
+    ///
+    /// On a `GreenTasks` carrier std may remember that a socket has no limit, once a wait has found none,
+    /// until the descriptor is closed or `set_timeouts` is called on it. A limit that native code sets
+    /// with `setsockopt`, or that is set through a duplicate of the socket or by another process that
+    /// shares it, is then not seen, and a wait it should have ended can last for ever. Set limits with
+    /// this call, on this descriptor.
     fn set_timeouts(_fd: std.os.Fd, _recv: Option<std.os.Timespec>, _send: Option<std.os.Timespec>) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
@@ -387,7 +393,10 @@ priv fn net_set_timeout(fd: std.os.Fd, name: i32, us: i64) fails { std.os.Errno 
         return
     }
     let value = NetTimeval { sec: us / 1_000_000i64, usec: us % 1_000_000i64 }
-    provide { NetHostSys } { let _ = NetHostSys.setsockopt_timeval(fd.borrow().raw_fd(), std.os.SOL_SOCKET, name, value, 16u32)? }
+    let raw: i32 = fd.borrow().raw_fd()
+    // After the system call, so that no wait stores what it read before it.
+    defer std.rt.green_fd_note_drop(raw)
+    provide { NetHostSys } { let _ = NetHostSys.setsockopt_timeval(raw, std.os.SOL_SOCKET, name, value, 16u32)? }
 }
 
 priv fn posix_join_multicast_v4(raw: i32, mreq: NetIpMreq) fails { std.os.Errno } {
@@ -583,14 +592,41 @@ priv fn net_may_nonblock_try() -> bool {
     net_pool_may_handoff() || net_green_on_linux()
 }
 
-/// Resolves `dl` once (if still `Unchecked`) from the socket's `SO_SNDTIMEO`/`SO_RCVTIMEO`.
+/// Resolves `dl` once (if still `Unchecked`) from the socket's `SO_SNDTIMEO`/`SO_RCVTIMEO`. A Linux
+/// green carrier does not ask again for a descriptor that had no limit ([[std.rt.green_fd_note]]); one
+/// that has a limit is asked at every wait.
 priv fn net_resolve_sock_deadline(raw: i32, is_send: bool, dl: SockDeadline) -> SockDeadline needs { std.os.Libc } {
     match dl {
-        .Unchecked => match net_sock_timeout_end_ns(raw, is_send) {
-            .Some(end_ns) => SockDeadline.At { end_ns },
-            .None => SockDeadline.None,
+        .Unchecked => {
+            let note: Option<u64> = if net_green_on_linux() { std.rt.green_fd_note(raw) } else { Option.None };
+            match note {
+                .Some(seen) => if (seen & net_no_timeout_flag(is_send)) != 0u64 { return SockDeadline.None },
+                .None => (),
+            }
+            net_ask_sock_deadline(raw, is_send, note)
         },
         other => other,
+    }
+}
+
+@inline
+priv fn net_no_timeout_flag(is_send: bool) -> u64 {
+    if is_send { std.rt.GREEN_FD_NO_SEND_TIMEOUT } else { std.rt.GREEN_FD_NO_RECV_TIMEOUT }
+}
+
+/// Asks the kernel for the socket's limit and remembers a proven "none". `note` is the descriptor's note
+/// from before the question, or `.None` to remember nothing.
+priv fn net_ask_sock_deadline(raw: i32, is_send: bool, note: Option<u64>) -> SockDeadline needs { std.os.Libc } {
+    let (end, proven_none): (Option<u64>, bool) = net_sock_timeout_end_ns(raw, is_send);
+    match end {
+        .Some(end_ns) => SockDeadline.At { end_ns },
+        .None => {
+            match note {
+                .Some(seen) => if proven_none { std.rt.green_fd_note_put(raw, seen, net_no_timeout_flag(is_send)) },
+                .None => (),
+            }
+            SockDeadline.None
+        },
     }
 }
 
