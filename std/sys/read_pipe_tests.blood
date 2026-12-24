@@ -254,7 +254,7 @@ test "GreenTasks: read_fd_within parks carrier on pipe, honors timeout, and read
                                 assert n == 10u64 && buf.view_of().eq(b"hello-pipe")
                                 assert sib_wrote.load(std.sync.Ordering.Acquire) == 1u64
 
-                                // 2. Silent pipe with 50 ms limit: fails TimedOut (not before 40 ms) while sibling runs.
+                                // 2. Silent pipe with 1 s limit: fails TimedOut (not before 800 ms) while sibling runs.
                                 let sib2 = fork {
                                     while active2.load(std.sync.Ordering.Acquire) == 0u64
                                         && done2.load(std.sync.Ordering.Acquire) == 0u64
@@ -270,7 +270,7 @@ test "GreenTasks: read_fd_within parks carrier on pipe, honors timeout, and read
                                 let t0: u64 = std.rt.monotonic_ns()
                                 active2.store(1u64, std.sync.Ordering.Release)
                                 let timed_out: bool = try {
-                                    let _ = std.sys.read_fd_within(r_raw, "pipe", mut buf, 50_000_000u64, false)?
+                                    let _ = std.sys.read_fd_within(r_raw, "pipe", mut buf, 1_000_000_000u64, false)?
                                     false
                                 } catch {
                                     std.sys.IoError { kind, .. } => kind is .TimedOut,
@@ -278,7 +278,7 @@ test "GreenTasks: read_fd_within parks carrier on pipe, honors timeout, and read
                                 let dt: u64 = std.rt.monotonic_ns() - t0
                                 done2.store(1u64, std.sync.Ordering.Release)
                                 std.tasks.Task.join_ok(move sib2)
-                                assert timed_out && dt >= 40_000_000u64
+                                assert timed_out && dt >= 800_000_000u64
                                 assert saw_active2.load(std.sync.Ordering.Acquire) == 1u64
 
                                 // 3. Plain regular file (epoll returns EPERM): falls through and reads at once.

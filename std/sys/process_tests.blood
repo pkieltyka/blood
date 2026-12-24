@@ -4389,7 +4389,7 @@ priv fn proc_green_watchdog(secs: u32, run: || -> ()) {
 }
 
 priv fn proc_green_gate_sh(gate: str, tail: str) -> str {
-    "while [ ! -f '${gate}' ]; do sleep 0.005; done; ${tail}"
+    "i=0; while [ ! -f '${gate}' ]; do i=$$((i+1)); [ \"$$i\" -ge 4000 ] && exit 124; sleep 0.005; done; ${tail}"
 }
 
 priv fn proc_green_touch_gate(gate: str) -> bool needs { std.sys.Fs } {
@@ -4693,7 +4693,7 @@ test "GreenTasks: 100 tasks run 100 children concurrently on one carrier behind 
                         let idx: u64 = i;
                         let h = fork {
                             let ready_p: str = std.path.join(dir, "r${idx}");
-                            let script: str = "printf x > '${ready_p}'; while [ ! -f '${go_path}' ]; do sleep 0.01; done; exit 0";
+                            let script: str = "printf x > '${ready_p}'; i=0; while [ ! -f '${go_path}' ]; do i=$$((i+1)); [ \"$$i\" -ge 2500 ] && exit 124; sleep 0.01; done; exit 0";
                             let ok: bool = try {
                                 let out: std.sys.Output = std.sys.Process.run(sh_null(script))?;
                                 out.status is .Code { code: 0u8 }

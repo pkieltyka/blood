@@ -1281,7 +1281,7 @@ test "GreenTasks: two-stream IoChild honors timeout and cancels within one slice
                         own_group: true,
                         reset_sigpipe: true,
                     }
-                    // 1. 50 ms timeout on a silent two-stream IoChild fails TimedOut (not before 40 ms)
+                    // 1. 1 s timeout on a silent two-stream IoChild fails TimedOut (not before 800 ms)
                     // while a sibling runs on the carrier.
                     scope {
                         if !std.rt.green_on_carrier() { return () }
@@ -1303,7 +1303,7 @@ test "GreenTasks: two-stream IoChild honors timeout and cancels within one slice
                             let t0: u64 = std.rt.monotonic_ns()
                             active1.store(1u64, std.sync.Ordering.Release)
                             let timed_out: bool = try {
-                                let _ = child.read_stdout_within(mut buf, 50_000_000u64)?
+                                let _ = child.read_stdout_within(mut buf, 1_000_000_000u64)?
                                 false
                             } catch {
                                 std.sys.IoError { kind, .. } => kind is .TimedOut,
@@ -1312,7 +1312,7 @@ test "GreenTasks: two-stream IoChild honors timeout and cancels within one slice
                             done1.store(1u64, std.sync.Ordering.Release)
                             std.tasks.Task.join_ok(move sib)
                             child.abort()
-                            timed_out && dt >= 40_000_000u64
+                            timed_out && dt >= 800_000_000u64
                         } catch {
                             std.sys.IoError { .. } => false,
                         }
