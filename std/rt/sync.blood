@@ -2715,26 +2715,6 @@ pub fn shared_budget_try_reserve(page: u64) -> bool {
     }
 }
 
-/// Atomically reserves one detached OS-thread slot in `BLK_BUDGET_USED_OFF` while staying within
-/// `pool_cap_for_budget(budget)` (leaving the 2-unit `std.rt.OffPoolTasks` margin intact whenever
-/// `budget >= 6`, and unlimited when `budget == 0`). Never takes over a retired thread's unit so
-/// a helper carrier cannot capture a retired `OffPoolTasks` worker's margin unit.
-@overflow(wrap)
-priv fn shared_budget_try_reserve_carrier(page: u64) -> bool {
-    if page == 0 { return true }
-    let budget: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.SeqCst);
-    let cap: u64 = if budget == 0 { 0 } else { pool_cap_for_budget(budget) };
-    loop {
-        let used: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst);
-        if cap != 0 && used + 1 >= cap { return false }
-        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
-            page + BLK_BUDGET_USED_OFF, used, used + 1,
-            std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed,
-        );
-        if won { return true }
-    }
-}
-
 /// Drops one unit from `BLK_BUDGET_USED_OFF` (saturating at `0`) without notifying anyone: only
 /// [[pool_budget_release_woke]] calls it, which notifies once afterwards.
 @overflow(wrap)
@@ -6697,29 +6677,6 @@ priv fn pool_worker_recover(slot: u64, ctx_a: u64, step_trap: u8) {
     }
 }
 
-/// Entry for a green helper carrier thread (`POOL_GREEN_HELPER_ARG_TAG`): initializes thread
-/// state and dispatches `GREEN_OP_HELPER_MAIN` through `POOL_HOOK_GREEN` without referencing any
-/// `std/rt/green.blood` symbol directly so non-`GreenTasks` binaries link zero green code.
-/// Normal helpers never return; returning means startup failed, so the thread tears down its TLS
-/// caches and gives its reserved budget unit back via [[pool_thread_exit_hook]].
-@overflow(wrap)
-priv fn pool_green_helper_entry(page: u64) -> u64 {
-    provide { ThreadSys } { ThreadSys.thread_init() };
-    rt_prof_mark_managed();
-    if page != 0u64 {
-        let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
-        if code != 0u64 {
-            let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_HELPER_MAIN, page);
-        }
-    }
-    let _ = rt_try_run(rt_job_parts_fn(|| -> () { worker_teardown(true) }));
-    if rt_state_get(STATE_ARENA_BASE) != 0u64 {
-        let _ = rt_try_run(rt_job_parts_fn(|| -> () { worker_teardown(false) }))
-    }
-    pool_thread_exit_hook(page, true);
-    0u64
-}
-
 /// The OS-thread entry of every pool-owned thread (`pthread_create` / [[pool_worker_main_win]]):
 /// dispatches on its argument to a compute carrier ([[pool_worker_run]]), a `std.rt.OffPoolTasks` worker
 /// ([[blocking_worker_main_on]], bound to the page tagged in its argument, or the root page for the
@@ -9742,31 +9699,6 @@ priv fn pool_blocking_retry_from_waiter(page: u64) {
     {
         blocking_wake_capacity_at(page)
     }
-}
-
-/// Waits for a `GreenTasks` child (`cell != 0`) or scope live count (`(live & LIVE_COUNT) < cap`):
-/// parks via [[park_point]] on `live`'s completion sequence word in the process-wide `GreenTable`,
-/// so both green tasks/root and remote system threads share one wait path without pulling
-/// `std/rt/green.blood`. A system thread counts itself in `GREEN_COMP_SYS_OFF` before it first reads the
-/// word (both `SeqCst`), so a task that ends either sees the count or has changed the word before that read.
-@overflow(trap)
-pub fn green_wait(live: u64, cell: u64, cap: u64) {
-    if pool_waited(live, cell, cap) { return () }
-    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
-    let cw: u64 = green_completion_word(page, live);
-    if cw == 0u64 {
-        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
-        return ()
-    }
-    let counted: bool = !green_on_carrier();
-    if counted { let _ = std.rt.atomic_fetch_add_at<u32>(cw + GREEN_COMP_SYS_OFF, 1u32, std.sync.Ordering.SeqCst) }
-    loop {
-        let seq: u32 = std.rt.atomic_load_at<u32>(cw, std.sync.Ordering.SeqCst);
-        if pool_waited(live, cell, cap) { break () }
-        park_point(cw, seq, .None);
-        continue
-    }
-    if counted { let _ = std.rt.atomic_fetch_sub_at<u32>(cw + GREEN_COMP_SYS_OFF, 1u32, std.sync.Ordering.SeqCst) }
 }
 
 /// Waits for a native `PoolTasks`, `std.rt.OffPoolTasks`, or `GreenTasks` task on its spawning
