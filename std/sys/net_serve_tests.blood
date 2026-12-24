@@ -1076,6 +1076,111 @@ test "serve: in a scope that is cancelled already it returns at once and the por
     }
 }
 
+priv struct SvModeState {
+    /// How often a listener was set non-blocking.
+    priv sets: std.sync.Atomic<u64>,
+    /// The descriptor that `native_fd` denies, or -1.
+    priv hidden: std.sync.Atomic<i32>,
+}
+
+priv fn sv_mode_hidden(state: std.sync.Shared<SvModeState>) -> i32 {
+    std.sync.Shared.with<SvModeState, i32>(state, |st: SvModeState| -> i32 { st.hidden.load(std.sync.Ordering.Acquire) })
+}
+
+priv layer SvModeNet(move state: std.sync.Shared<SvModeState>): std.sys.Net needs { std.sys.Net } {
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        if on {
+            std.sync.Shared.with<SvModeState, ()>(state, |st: SvModeState| -> () { let _ = st.sets.fetch_add(1u64, std.sync.Ordering.AcqRel) })
+        }
+        std.sys.Net.set_nonblocking(fd, on)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        if sv_mode_hidden(state) == fd.borrow().raw_fd() { return Option.None }
+        std.sys.Net.native_fd(fd)
+    }
+    ..
+}
+
+/// The descriptor in slot `k`, or -1.
+priv fn sv_slot_raw(ls: ServeListeners, k: u64) -> i32 {
+    let slots: [std.sync.Mutex<Option<std.os.Fd>>] = ls.slots.view_linear()
+    let raw = slots[k].try_with { mut l =>
+        match l {
+            .Some(ref_fd) => ref_fd.borrow().raw_fd(),
+            .None => -1i32,
+        }
+    }
+    raw ?? -1i32
+}
+
+priv fn sv_raw_is_nonblocking(raw: i32) -> bool {
+    provide { std.os.Libc } {
+        try { (std.os.Libc.fcntl(raw, std.os.F_GETFL, 0i32)? & std.os.O_NONBLOCK) != 0i32 } catch { std.os.Errno { .. } => false }
+    }
+}
+
+/// Serves 16 clients on two listeners and stops. Returns how many clients got their answer, how many
+/// connections were blocking, how often a listener was set non-blocking, and whether both were non-blocking
+/// while the server ran. With `hide`, `native_fd` denies the second listener.
+priv fn sv_serve_modes(hide: bool) -> (u64, u64, u64, bool) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let ls = serve_listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 2u64, 64u64)?
+    let port = ls.port
+    let raw0 = sv_slot_raw(ls, 0u64)
+    let raw1 = sv_slot_raw(ls, 1u64)
+    let state = std.sync.Shared.new<SvModeState>(SvModeState {
+        sets: std.sync.Atomic.new(0u64),
+        hidden: std.sync.Atomic.new(if hide { raw1 } else { -1i32 }),
+    })
+    defer std.sync.Shared.release<SvModeState>(move state)
+    let answered = std.sync.Atomic.new(0u64)
+    let blocking = std.sync.Atomic.new(0u64)
+    let both = std.sync.Atomic.new(0u64)
+    let ended: Result<(), std.sys.IoError> = scope {
+        let server = std.tasks.scope_token()
+        let clients = fork {
+            for i in 0u64..16u64 {
+                if sv_client(port, (i + 1u64).to_u8()) { let _ = sv_inc(answered) }
+            }
+            if sv_raw_is_nonblocking(raw0) && sv_raw_is_nonblocking(raw1) { let _ = sv_inc(both) }
+            server.cancel()
+        }
+        let h = state.share()
+        let r: Result<(), std.sys.IoError> = provide { SvModeNet(move h) } {
+            try {
+                serve_listeners(ls, 0u64) { conn =>
+                    if sv_fd_is_blocking(conn) { let _ = sv_inc(blocking) }
+                    sv_echo(conn)
+                }?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+        }
+        clients.join_ok()
+        r
+    }
+    serve_close_all(move ls)
+    let sets = std.sync.Shared.with<SvModeState, u64>(state, |st: SvModeState| -> u64 { st.sets.load(std.sync.Ordering.Acquire) })
+    ended?
+    (sv_get(answered), sv_get(blocking), sets, sv_get(both) == 1u64)
+}
+
+test "serve: its listeners are non-blocking and its connections blocking (GreenTasks)" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_two_carriers("listener mode") { return }
+        let (answered, blocking, sets, both) = sv_serve_modes(false)?
+        assert answered == 16u64 && blocking == 16u64
+        assert sets == 2u64 && both
+    }
+}
+
+test "serve: one listener without a native descriptor leaves every listener blocking (GreenTasks)" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_two_carriers("listener without a descriptor") { return }
+        let (answered, blocking, sets, _) = sv_serve_modes(true)?
+        assert answered == 16u64 && blocking == 16u64
+        assert sets == 0u64
+    }
+}
+
 priv struct SvFailSlotState {
     priv go: std.sync.WaitFlag,
     priv failed_at: std.sync.Atomic<u64>,

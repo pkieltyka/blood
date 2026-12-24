@@ -92,7 +92,7 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 /// ```
 ///
 /// - **Listeners and shares.** Under [[std.tasks.GreenTasks]] on green threads, `serve` opens
-///   `count = min(carriers, max_connections)` blocking listeners on `addr` and accepts on each
+///   `count = min(carriers, max_connections)` listeners on `addr` and accepts on each
 ///   carrier's listener through [[std.rt.spawn_each_on]]. Each carrier gets
 ///   `max_connections / count` connection places, and the first `max_connections % count` get one
 ///   more. Choose `max_connections` well above the number of carriers: the kernel routes each
@@ -115,7 +115,8 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 ///   any carrier stops the whole server like a cancel: every listener closes, running handlers keep
 ///   their `grace` time before cancellation, and the first fatal error is raised after the last
 ///   handler ends.
-/// - **Where it runs.** Under [[std.tasks.PoolTasks]] (and `GreenTasks` where it runs on
+/// - **Where it runs.** On green threads the listeners are non-blocking and the accepted connections
+///   blocking. Under [[std.tasks.PoolTasks]] (and `GreenTasks` where it runs on
 ///   `PoolTasks`, such as macOS and Windows), `serve` opens one non-blocking listener and checks
 ///   for a cancel every 10 ms so an idle server stops without another connection; on macOS and
 ///   Windows accepted sockets are switched back to blocking mode, and `reuse_port: true` fails
@@ -209,20 +210,8 @@ priv fn serve_listeners(
             (false, Option.Some(std.sys.io(std.sys.IoKind.Invalid, "")))
         } else {
             let poll = !(std.os.linux() && std.rt.green_on_carrier())
-            let nb_err: Option<std.sys.IoError> = if poll {
-                let res_opt = slots[0u64].try_with { mut l =>
-                    match l {
-                        .Some(ref_fd) => try { std.sys.Net.set_nonblocking(ref_fd, true)?; Option.None } catch { e => Option.Some(e) },
-                        .None => Option.None,
-                    }
-                }
-                match res_opt {
-                    .Some(e_opt) => e_opt,
-                    .None => Option.None,
-                }
-            } else {
-                Option.None
-            }
+            let own = !poll && serve_native_fds(slots)
+            let nb_err: Option<std.sys.IoError> = serve_set_nonblocking(slots, if own { count } else if poll { 1u64 } else { 0u64 })
             if nb_err is .Some(e) {
                 (true, Option.Some(e))
             } else {
@@ -240,7 +229,7 @@ priv fn serve_listeners(
                         count,
                         handlers,
                         listeners.limit,
-                        || -> Option<std.os.Fd> { serve_slot_next(slots, fatal, server, unblock) },
+                        || -> Option<std.os.Fd> { serve_slot_next(slots, fatal, server, unblock, own) },
                         |move conn: std.os.Fd| -> () { std.sys.Net.close_quiet(move conn) },
                         handle,
                     )
@@ -261,19 +250,52 @@ priv fn serve_listeners(
     if fatal_err is .Some(e) { fail e }
 }
 
+/// Whether every slot holds a real descriptor of [[std.sys.Net.Live]], which a green carrier can wait on.
+priv fn serve_native_fds(slots: [std.sync.Mutex<Option<std.os.Fd>>]) -> bool needs { std.sys.Net } {
+    for k in 0u64..slots.len {
+        let native = slots[k].try_with { mut l =>
+            match l {
+                .Some(ref_fd) => std.sys.Net.native_fd(ref_fd) is .Some,
+                .None => false,
+            }
+        }
+        if !(native ?? false) { return false }
+    }
+    true
+}
+
+/// Sets the listeners of the first `count` slots non-blocking and returns the first error.
+priv fn serve_set_nonblocking(slots: [std.sync.Mutex<Option<std.os.Fd>>], count: u64) -> Option<std.sys.IoError> needs { std.sys.Net } {
+    for k in 0u64..count {
+        let res_opt = slots[k].try_with { mut l =>
+            match l {
+                .Some(ref_fd) => try { std.sys.Net.set_nonblocking(ref_fd, true)?; Option.None } catch { e => Option.Some(e) },
+                .None => Option.None,
+            }
+        }
+        let err: Option<std.sys.IoError> = match res_opt {
+            .Some(e_opt) => e_opt,
+            .None => Option.None,
+        }
+        if err is .Some(_) { return err }
+    }
+    Option.None
+}
+
 /// Accepts one connection on the calling carrier's listener slot, or cancels `server` and closes
-/// that slot when stopping.
+/// that slot when stopping. `own` is for [[serve_accept]].
 priv fn serve_slot_next(
     slots: [std.sync.Mutex<Option<std.os.Fd>>],
     fatal: std.sync.Mutex<Option<std.sys.IoError>>,
     server: std.tasks.CancelToken,
     unblock: bool,
+    own: bool,
 ) -> Option<std.os.Fd> needs { std.tasks.Tasks, std.sys.Net } {
     loop {
         let k: u64 = std.rt.carrier_slot()
         let res_opt = slots[k].try_with { mut l =>
             match l {
-                .Some(ref_fd) => serve_next(ref_fd, fatal),
+                .Some(ref_fd) => serve_next(ref_fd, fatal, own),
                 .None => Option.None,
             }
         }
@@ -466,18 +488,34 @@ priv fn serve_hard_stop(hard: std.tasks.CancelSource, grace_ns: u64, loop_thread
 priv fn serve_run(listener: std.os.Fd, max_connections: u64, handlers: std.tasks.CancelToken, handle: |std.os.Fd| -> () from {}) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
     // In this frame and not on the heap: a trap inside a recoverable `@export` skips every release.
     let fatal = std.sync.Mutex.new<Option<std.sys.IoError>>(.None)
-    std.rt.spawn_each_in<std.os.Fd>(handlers, max_connections, || -> Option<std.os.Fd> { serve_next(listener, fatal) }, |move conn: std.os.Fd| -> () {
+    std.rt.spawn_each_in<std.os.Fd>(handlers, max_connections, || -> Option<std.os.Fd> { serve_next(listener, fatal, false) }, |move conn: std.os.Fd| -> () {
         std.sys.Net.close_quiet(move conn)
     }, handle)
     if std.sync.Mutex.into_inner(move fatal) is .Some(e) { fail e }
 }
 
+/// `Net.accept` for [[serve_next]]. With `own`, `listener` is a non-blocking one that `Net.serve` opened, and
+/// this waits for a connection on the green carrier. `Net.accept` itself waits only on a blocking listener,
+/// whose mode it has to change around every try.
+priv fn serve_accept(listener: std.os.Fd, own: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let err: std.sys.IoError = try { return std.sys.Net.accept(listener)? } catch { e => e }
+        if !own || !(err.kind is .WouldBlock) { fail err }
+        let ready: i32 = try {
+            net_green_wait(listener.borrow().raw_fd(), std.rt.GREEN_IO_READ, 0u64, false)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+        if ready < 0i32 { fail err }
+    }
+}
+
 /// The next connection, or `.None` to stop: the scope is cancelled, or accept failed for good, which `fatal` then holds.
-priv fn serve_next(listener: std.os.Fd, fatal: std.sync.Mutex<Option<std.sys.IoError>>) -> Option<std.os.Fd> needs { std.tasks.Tasks, std.sys.Net } {
+priv fn serve_next(listener: std.os.Fd, fatal: std.sync.Mutex<Option<std.sys.IoError>>, own: bool) -> Option<std.os.Fd> needs { std.tasks.Tasks, std.sys.Net } {
     loop {
         if std.tasks.scope_cancelled() { return .None }
         try {
-            let conn = std.sys.Net.accept(listener)?
+            let conn = serve_accept(listener, own)?
             // The connection that woke an accept after a cancel gets no handler.
             if std.tasks.scope_cancelled() { std.sys.Net.close_quiet(move conn); return .None }
             return .Some(move conn)
