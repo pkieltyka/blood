@@ -98,8 +98,9 @@ priv const CHAN_WAIT_DRAIN_NS: u64 = 20_000u64;
 /// - Receivers: `recv` pops optimistically and touches `wake_pending` only on its slow path
 ///   (load `not_empty` seq, `fetch_add` `CHAN_WAKE_PARK_INC` SeqCst, re-check, park, and `defer`
 ///   `fetch_sub` `CHAN_WAKE_PARK_INC`). A send loads `wake_pending` (`Acquire`) after pushing; `0`
-///   skips the slow path, while a non-zero count bumps `not_empty` and calls `wake_one_u32` (or
-///   `wake_all_u32` on close) instead of waking every idle receiver.
+///   skips the slow path, while a non-zero count bumps `not_empty` and wakes one receiver (or all of
+///   them on close). When the count was exactly one receiver and a green task was woken, the system
+///   call is left out ([[chan_signal_not_empty_slow]]).
 /// - Senders: `full_wake_pending` (`fwp`) uses the exact same packed word (starts at `0`, idle;
 ///   bit 0 = locked-path spinner; bits 1..31 = parked-sender count). A bounded `send` pushes
 ///   optimistically and touches `fwp` only on its slow path, after its brief spin: it loads
@@ -541,7 +542,10 @@ priv fn chan_signal_not_empty_slow(a: ChanAddrs) {
         let _ = std.rt.atomic_fetch_add_at<u32>(a.ne, 1, Ordering.Release);
         if prev >= CHAN_WAKE_PARK_INC {
             let _ = std.rt.atomic_fetch_add_at<u32>(a.wc, 1, Ordering.Relaxed);
-            std.rt.wake_one_u32(a.ne);
+            let green: u64 = std.rt.green_wake_u32(a.ne, false);
+            // One parked receiver, no spinner, and one green task woken: no system thread is owed a wake.
+            // Whoever parks after that count looks at the queue first, and the item is already in it.
+            if prev != CHAN_WAKE_PARK_INC || green != 1u64 { std.rt.wake_one_u32_raw(a.ne) }
         }
     }
 }
