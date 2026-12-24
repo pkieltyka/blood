@@ -390,6 +390,14 @@ test "GreenTasks: the pool calls of std.rt refuse a carrier themselves, without 
     }
 }
 
+/// How many system threads are counted on the completion word of the scope of task `id`.
+priv fn green_sys_waiters(id: u64) -> u32 {
+    let page: u64 = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), std.sync.Ordering.Acquire)
+    let cw: u64 = std.rt.green_completion_word(page, id & std.rt.TASK_ID_ADDR_MASK)
+    assert cw != 0u64
+    std.rt.atomic_load_at<u32>(cw + std.rt.GREEN_COMP_SYS_OFF, std.sync.Ordering.SeqCst)
+}
+
 test "GreenTasks: a PoolTasks system thread can join a green task handle" {
     if !green_tasks_supported() { return () }
     if provide { std.tasks.PoolTasks } { Tasks.carrier_limit() } < 2u64 { return () }
@@ -405,6 +413,8 @@ test "GreenTasks: a PoolTasks system thread can join a green task handle" {
     let gate = std.sync.WaitFlag.new()
     defer gate.close()
     let got_val: u64 = 0u64
+    let task_id = std.sync.Atomic<u64>.new(0u64)
+    let left: u32 = 99u32
     provide { std.tasks.PoolTasks } {
         scope {
             let joiner = fork {
@@ -430,14 +440,20 @@ test "GreenTasks: a PoolTasks system thread can join a green task handle" {
                     scope {
                         let gt = fork {
                             let _ = gate.wait_timeout(5_000_000_000u64)
-                            12345u64
+                            // Ends only when the system thread is counted on this scope's word.
+                            let until: u64 = std.rt.monotonic_ns() + 5_000_000_000u64
+                            let id: u64 = task_id.load(std.sync.Ordering.Acquire)
+                            while green_sys_waiters(id) != 1u32 && std.rt.monotonic_ns() < until { std.rt.pool_yield_now() }
+                            if green_sys_waiters(id) == 1u32 { 12345u64 } else { 0u64 }
                         }
+                        task_id.store(gt.inner.task_id, std.sync.Ordering.Release)
                         let _ = ch.send((gt.inner.task_id, gt.inner.cell))
                         let _ = joiner_ready.wait_timeout(5_000_000_000u64)
                         gate.notify_all()
                         // Wait until the PoolTasks thread has read `cell` after `task_native_join`
                         // before `gt.join_ok()` frees the outcome box.
                         let _ = joiner_done.wait_timeout(5_000_000_000u64)
+                        left = green_sys_waiters(gt.inner.task_id)
                         // Also verify joining a green handle under `provide { PoolTasks }` routes via
                         // `try_native_join` -> `TASK_ID_SCHED_GREEN` -> `green_wait`.
                         got_val = provide { std.tasks.PoolTasks } { gt.join_ok() }
@@ -449,7 +465,7 @@ test "GreenTasks: a PoolTasks system thread can join a green task handle" {
     }
     if ran_inline.load(std.sync.Ordering.Acquire) != 0u64 { return () }
     assert joined_ok.load(std.sync.Ordering.Acquire) == 1u64
-    assert got_val == 12345u64
+    assert got_val == 12345u64 && left == 0u32
 }
 
 @align(32)
@@ -1218,6 +1234,7 @@ priv fn green_join_storm(rounds: u64) -> (u64, bool) {
                             }
                             let _ = handles.send((t.inner.task_id, t.inner.cell))
                             let state = try { answers.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+                            assert green_sys_waiters(t.inner.task_id) == 0u32
                             let same = t.join_ok() == r
                             if same && state == TASK_BOX_DONE { done = done + 1u64 }
                         }
