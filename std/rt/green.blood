@@ -21,6 +21,7 @@ priv shareable extern service GreenSys {
     fn longjmp(buf: u64, val: i32) = "_longjmp";
     @indirect fn call_getcontext(fp: u64, ucp: u64) -> i32;
     @indirect fn call_setcontext(fp: u64, ucp: u64) -> i32;
+    @indirect fn call_lsan_ignore_object(fp: u64, ptr: u64);
     fn open_ro(path: str, flags: i32, ...mode: u32) -> i32 = "open";
     fn read_buf(fd: i32, mut buf: GreenReadBuf, len: u64) -> i64 = "read";
     fn read_ptr(fd: i32, buf: u64, len: u64) -> i64 = "read";
@@ -3530,6 +3531,19 @@ priv fn green_sched_step_task(sched: u64, task: u64) {
     rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
 }
 
+/// Marks a process-lifetime runtime heap allocation ignored by LeakSanitizer when ASan/LSan is
+/// loaded. Checked only when `CACHE_NOCACHE_ON` is latched (set automatically under ASan by
+/// [[asan_nocache_flag]]), so normal programs pay one flag bit test on cold allocation paths.
+@cold
+priv fn green_lsan_ignore_object(ptr: u64) {
+    if !std.os.linux() || ptr == 0u64 { return () }
+    if (rt_sanitize_flags() & CACHE_NOCACHE_ON) == 0u64 { return () }
+    let fp: u64 = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__lsan_ignore_object");
+    if fp != 0u64 {
+        provide { GreenSys } { GreenSys.call_lsan_ignore_object(fp, ptr) }
+    }
+}
+
 /// Allocates and initializes a single-carrier `GreenSched`, or returns `0` if unsupported/OOM.
 /// Ensures the calling thread has an active alternate signal stack (preserving any existing one,
 /// else installing Blood's default via [[ThreadSys.thread_init]]) so green stack overflows produce
@@ -3550,6 +3564,7 @@ pub fn green_sched_new() -> u64 {
     } else {
         let fresh: u64 = rt_alloc(GSCHED_BYTES);
         if fresh == 0u64 { return 0u64 }
+        green_lsan_ignore_object(fresh);
         // Only initialize immutable `GSCHED_PAGE`, monotonic sleep seq, inbox head, and poller
         // descriptors on first allocation; recycled records belong to the same page's table,
         // preserve `GSCHED_SLEEP_SEQ`, and keep any open epoll/eventfd so late notifications from
@@ -4053,6 +4068,7 @@ pub fn green_helpers_ensure() -> u64 {
     if arr == 0u64 {
         return green_helpers_finish(table, 0u64)
     }
+    green_lsan_ignore_object(arr);
     for i in 0..want {
         rt_store_u64(arr, i * 8u64, 0u64)
     }
