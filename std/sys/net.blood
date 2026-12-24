@@ -521,10 +521,18 @@ priv fn net_fd_block_state(raw: i32) -> (FdBlockState, i32) {
 /// `getsockname` / `getpeername`, capping sliced writes at 64 KiB across
 /// `send`/`send_from`/`send_vectored2`) all poll readiness in slices first.
 priv fn net_enter_blocking_fd_state(raw: i32) -> (Option<std.rt.BlockToken>, FdBlockState, i32) {
+    net_enter_blocking_known(raw, Option.None)
+}
+
+/// [[net_enter_blocking_fd_state]] for a caller that may have read `raw`'s mode in this call already.
+priv fn net_enter_blocking_known(raw: i32, known: Option<(FdBlockState, i32)>) -> (Option<std.rt.BlockToken>, FdBlockState, i32) {
     if raw < 0i32 || std.os.target() is .Wasm || !net_pool_may_handoff() {
         return (Option.None, FdBlockState.Unknown, 0i32)
     }
-    let (bstate, fl) = net_fd_block_state(raw);
+    let (bstate, fl) = match known {
+        .Some(read) => read,
+        .None => net_fd_block_state(raw),
+    };
     if bstate is .NonBlocking {
         return (Option.None, bstate, fl)
     }
@@ -651,20 +659,34 @@ priv fn net_green_wait_with_dl(
     (rc, resolved)
 }
 
+/// Sets or clears `O_NONBLOCK` on the blocking descriptor `raw`. `flags` are its flags when they are known,
+/// which saves reading them.
+@inline
+priv fn net_set_mode(raw: i32, flags: Option<i32>, nonblocking: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    match flags {
+        .Some(fl) => fcntl_put_flags(raw, if nonblocking { fl | std.os.O_NONBLOCK } else { fl })?,
+        .None => std.os.fcntl_nonblocking(raw, nonblocking)?,
+    }
+}
+
 /// Runs a blocking-socket `accept` or `accept_nonblocking` on a Linux green carrier without an
 /// `enter_blocking` bracket: temporarily sets `O_NONBLOCK` around each syscall, restores blocking
 /// mode unconditionally before returning, failing, or waiting, and parks on `green_io_wait` with
-/// `SO_RCVTIMEO` on `EAGAIN`. Returns `Option.None` if `green_io_wait` reports `GREEN_IO_OFF`.
+/// `SO_RCVTIMEO` on `EAGAIN`. `blocking_flags` are the flags of `raw` that the caller has just read, without
+/// `O_NONBLOCK`; another flag that changes during one try is written back.
+/// Returns `Option.None` if `green_io_wait` reports `GREEN_IO_OFF`.
 priv fn net_green_accept_loop(
     listener: std.os.Fd,
     raw: i32,
+    blocking_flags: i32,
     nonblocking_client: bool,
 ) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
     let dl: SockDeadline = SockDeadline.Unchecked;
+    let flags: Option<i32> = Option.Some(blocking_flags);
     loop {
         let got: Result<std.os.Fd, std.os.Errno> = {
-            std.os.fcntl_nonblocking(raw, true)?;
-            defer { let _ = try std.os.fcntl_nonblocking(raw, false) }
+            net_set_mode(raw, flags, true)?;
+            defer { let _ = try net_set_mode(raw, flags, false) }
             try {
                 Result.Ok(if nonblocking_client {
                     std.os.accept_nonblocking(listener)?
@@ -686,7 +708,9 @@ priv fn net_green_accept_loop(
                     }
                     // Re-read the listener's mode after waiting so a sibling's
                     // `set_nonblocking(true)` survives instead of being overwritten back to blocking.
-                    let (bstate, _) = net_fd_block_state(raw);
+                    let (bstate, fl) = net_fd_block_state(raw);
+                    // The flags of a read that failed are no flags.
+                    flags = if bstate is .Blocking { Option.Some(fl) } else { Option.None };
                     if bstate is .NonBlocking {
                         let r: Result<std.os.Fd, std.os.Errno> = try {
                             Result.Ok(if nonblocking_client {
@@ -870,11 +894,13 @@ pub layer std.sys.Net.Live: std.sys.Net {
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         if std.os.linux() { std.rt.green_io_tick() }
         let raw = listener.borrow().raw_fd();
+        let known: Option<(FdBlockState, i32)> = Option.None;
         if net_green_on_linux() {
-            let (bstate, _) = net_fd_block_state(raw);
+            let (bstate, fl) = net_fd_block_state(raw);
+            known = Option.Some((bstate, fl));
             if bstate is .Blocking {
                 let accepted: Option<std.os.Fd> = try {
-                    provide { std.os.Libc } { net_green_accept_loop(listener, raw, false)? }
+                    provide { std.os.Libc } { net_green_accept_loop(listener, raw, fl, false)? }
                 } catch {
                     std.os.Errno { code } => fail std.sys.io_of(code, ""),
                 };
@@ -883,7 +909,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 }
             }
         }
-        let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
+        let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_known(raw, known);
         let tok = net_token_or_none(blk);
         defer std.rt.exit_blocking(tok)
         try {
@@ -904,11 +930,13 @@ pub layer std.sys.Net.Live: std.sys.Net {
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         if std.os.linux() { std.rt.green_io_tick() }
         let raw = listener.borrow().raw_fd();
+        let known: Option<(FdBlockState, i32)> = Option.None;
         if net_green_on_linux() {
-            let (bstate, _) = net_fd_block_state(raw);
+            let (bstate, fl) = net_fd_block_state(raw);
+            known = Option.Some((bstate, fl));
             if bstate is .Blocking {
                 let accepted: Option<std.os.Fd> = try {
-                    provide { std.os.Libc } { net_green_accept_loop(listener, raw, true)? }
+                    provide { std.os.Libc } { net_green_accept_loop(listener, raw, fl, true)? }
                 } catch {
                     std.os.Errno { code } => fail std.sys.io_of(code, ""),
                 };
@@ -917,7 +945,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 }
             }
         }
-        let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
+        let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_known(raw, known);
         let tok = net_token_or_none(blk);
         defer std.rt.exit_blocking(tok)
         try {

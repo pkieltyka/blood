@@ -2087,14 +2087,14 @@ pub fn std.os.fcntl_nonblocking(raw: i32, nonblocking: bool) -> () needs { std.o
     if set == nonblocking {
         return
     }
-    let wanted: i32 = if nonblocking {
-        flags | std.os.O_NONBLOCK
-    } else {
-        flags - std.os.O_NONBLOCK
-    }
+    std.fcntl_put_flags(raw, if nonblocking { flags | std.os.O_NONBLOCK } else { flags - std.os.O_NONBLOCK })?
+}
+
+/// Writes the file status flags of POSIX descriptor `raw` with `F_SETFL`, retrying `EINTR`.
+priv fn std.fcntl_put_flags(raw: i32, flags: i32) needs { std.os.Libc } fails { std.os.Errno } {
     loop {
         let got: std.os.Attempt<()> = try {
-            std.os.Libc.fcntl(raw, std.os.F_SETFL, wanted)?
+            std.os.Libc.fcntl(raw, std.os.F_SETFL, flags)?
             std.os.Attempt.Done { value: () }
         } catch {
             std.os.Errno { code } => std.os.interrupted(code)
