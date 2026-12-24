@@ -246,6 +246,8 @@ priv const GREEN_FAULT_HELPER_ALLOC_OFF: u64 = GREEN_LINE_OFF + 224u64;
 priv const GREEN_FAULT_HELPER_INIT_HOOK_OFF: u64 = GREEN_LINE_OFF + 232u64;
 priv const GREEN_FAULT_HELPER_SCHED_OFF: u64 = GREEN_LINE_OFF + 240u64;
 priv const GREEN_FAULT_SPAWN_HOOK_OFF: u64 = GREEN_LINE_OFF + 248u64;
+/// One-shot test fault switch forcing the next [[green_slab_unmap]] call to fail as if `munmap` failed.
+priv const GREEN_FAULT_MUNMAP_OFF: u64 = GREEN_LINE_OFF + 256u64;
 
 /// Decrements the test-only `GREEN_FAULT_HELPER_ALLOC_OFF` countdown and returns `true` when it
 /// reaches `1 -> 0` (plain `Relaxed` zero check on the normal path).
@@ -2167,31 +2169,41 @@ priv fn green_slab_alloc(sched: u64) -> bool {
     true
 }
 
-/// Unmaps one stack slab, refunds its VMA mapping budget, and frees its metadata record.
+/// Unmaps one stack slab's backing memory (`base`), returning `true` when unmapped (or nothing to
+/// unmap) and `false` when `munmap` fails (or the test fault switch fires).
+@overflow(trap)
+priv fn green_slab_unmap(page: u64, base: u64) -> bool {
+    if base == 0u64 || !std.os.linux() { return true }
+    if page != 0u64 && green_fault_take(page, GREEN_FAULT_MUNMAP_OFF) != 0u64 {
+        return false
+    }
+    let rc: i32 = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) };
+    rc == 0i32
+}
+
+/// Unmaps one stack slab, refunds its VMA mapping budget on success, and frees its metadata record.
 @overflow(trap)
 priv fn green_slab_free(page: u64, slab: u64) {
     if slab == 0u64 { return () }
     let base: u64 = rt_load_u64(slab, GSLAB_BASE);
     let cost: u64 = rt_load_u64(slab, GSLAB_COST);
-    if base != 0u64 && std.os.linux() {
-        let _ = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) }
-    }
-    if page != 0u64 && cost != 0u64 {
+    let unmapped: bool = green_slab_unmap(page, base);
+    if unmapped && page != 0u64 && cost != 0u64 {
         green_budget_release(page, cost)
     }
     rt_free(slab)
 }
 
-/// Filters a singly-linked stack slot list (`GSSLOT_NEXT`), keeping only slots whose metadata
-/// address lies within `[lo, hi)`, and returns `(kept_head, kept_count)`.
+/// Filters a singly-linked stack slot list (`GSSLOT_NEXT`), keeping only slots whose backing stack
+/// address (`GSSLOT_BASE`) is non-zero, and returns `(kept_head, kept_count)`.
 @overflow(trap)
-priv fn green_slots_keep_range(head: u64, lo: u64, hi: u64) -> (u64, u64) {
+priv fn green_slots_keep_live(head: u64) -> (u64, u64) {
     let kept: u64 = 0u64;
     let count: u64 = 0u64;
     let cur: u64 = head;
     while cur != 0u64 {
         let next: u64 = rt_load_u64(cur, GSSLOT_NEXT);
-        if cur >= lo && cur < hi {
+        if rt_load_u64(cur, GSSLOT_BASE) != 0u64 {
             rt_store_u64(cur, GSSLOT_NEXT, kept);
             kept = cur;
             count = count + 1u64
@@ -2202,7 +2214,8 @@ priv fn green_slots_keep_range(head: u64, lo: u64, hi: u64) -> (u64, u64) {
 }
 
 /// Releases excess stack slabs on an idle helper carrier when every allocated stack slot is free,
-/// retaining only the head slab (`GSCHED_SLABS_HEAD`).
+/// retaining the head slab (`GSCHED_SLABS_HEAD`). Any slab whose `munmap` fails stays in the slab
+/// list with its slots usable and its VMA budget charge intact, to be retried on the next trim.
 @overflow(trap)
 priv fn green_slabs_trim(sched: u64) {
     if !std.os.linux() { return () }
@@ -2211,25 +2224,51 @@ priv fn green_slabs_trim(sched: u64) {
     if rt_load_u64(sched, GSCHED_FREE_COUNT) != slabs * GREEN_SLAB_STACKS { return () }
     let head: u64 = rt_load_u64(sched, GSCHED_SLABS_HEAD);
     if head == 0u64 { return () }
-    let lo: u64 = head + GSLAB_HDR_BYTES;
-    let hi: u64 = head + GSLAB_META_BYTES;
-    let (warm_kept, warm_n) = green_slots_keep_range(rt_load_u64(sched, GSCHED_FREE_STACKS), lo, hi);
-    let (cold_kept, cold_n) = green_slots_keep_range(rt_load_u64(sched, GSCHED_COLD_STACKS), lo, hi);
-    if warm_n + cold_n != GREEN_SLAB_STACKS {
+    let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+    let kept_tail: u64 = 0u64;
+    let kept_count: u64 = 1u64;
+    let unmapped_list: u64 = 0u64;
+    let cur: u64 = rt_load_u64(head, GSLAB_NEXT);
+    while cur != 0u64 {
+        let next: u64 = rt_load_u64(cur, GSLAB_NEXT);
+        let base: u64 = rt_load_u64(cur, GSLAB_BASE);
+        if green_slab_unmap(page, base) {
+            rt_store_u64(cur, GSLAB_BASE, 0u64);
+            let j: u64 = 0u64;
+            while j < GREEN_SLAB_STACKS {
+                let slot: u64 = cur + GSLAB_HDR_BYTES + j * GSSLOT_BYTES;
+                rt_store_u64(slot, GSSLOT_BASE, 0u64);
+                j = j + 1u64
+            }
+            rt_store_u64(cur, GSLAB_NEXT, unmapped_list);
+            unmapped_list = cur
+        } else {
+            rt_store_u64(cur, GSLAB_NEXT, kept_tail);
+            kept_tail = cur;
+            kept_count = kept_count + 1u64
+        }
+        cur = next
+    }
+    rt_store_u64(head, GSLAB_NEXT, kept_tail);
+    if unmapped_list == 0u64 { return () }
+    let (warm_kept, warm_n) = green_slots_keep_live(rt_load_u64(sched, GSCHED_FREE_STACKS));
+    let (cold_kept, cold_n) = green_slots_keep_live(rt_load_u64(sched, GSCHED_COLD_STACKS));
+    if warm_n + cold_n != kept_count * GREEN_SLAB_STACKS {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
     }
     rt_store_u64(sched, GSCHED_FREE_STACKS, warm_kept);
     rt_store_u64(sched, GSCHED_COLD_STACKS, cold_kept);
     rt_store_u64(sched, GSCHED_WARM_COUNT, warm_n);
-    rt_store_u64(sched, GSCHED_FREE_COUNT, GREEN_SLAB_STACKS);
-    let tail: u64 = rt_load_u64(head, GSLAB_NEXT);
-    rt_store_u64(head, GSLAB_NEXT, 0u64);
-    rt_store_u64(sched, GSCHED_SLAB_COUNT, 1u64);
-    let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
-    let slab: u64 = tail;
+    rt_store_u64(sched, GSCHED_FREE_COUNT, kept_count * GREEN_SLAB_STACKS);
+    rt_store_u64(sched, GSCHED_SLAB_COUNT, kept_count);
+    let slab: u64 = unmapped_list;
     while slab != 0u64 {
         let next: u64 = rt_load_u64(slab, GSLAB_NEXT);
-        green_slab_free(page, slab);
+        let cost: u64 = rt_load_u64(slab, GSLAB_COST);
+        if page != 0u64 && cost != 0u64 {
+            green_budget_release(page, cost)
+        }
+        rt_free(slab);
         slab = next
     }
 }
@@ -3864,10 +3903,19 @@ priv fn green_helper_main(page: u64) {
 }
 
 /// Starts the helper carriers once per process and returns how many are published
-/// (`0` to the configured width `- 1`). Later calls return the same number.
+/// (`0` to the configured width `- 1`). Later calls return the published count without re-probing
+/// `/proc` (`green_platform_ok`).
 @overflow(trap)
 pub fn green_helpers_ensure() -> u64 {
-    if !std.os.linux() || !green_platform_ok() { return 0u64 }
+    if !std.os.linux() { return 0u64 }
+    let fast_page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if fast_page != 0u64 {
+        let fast_table: u64 = std.rt.atomic_load_at<u64>(fast_page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+        if fast_table != 0u64 && std.rt.atomic_load_at<u32>(fast_table + GTBL_HELPERS_STATE_OFF, std.sync.Ordering.Acquire) == 2u32 {
+            return std.rt.atomic_load_at<u64>(fast_table + GTBL_HELPERS_COUNT_OFF, std.sync.Ordering.Acquire)
+        }
+    }
+    if !green_platform_ok() { return 0u64 }
     let page: u64 = pool_page();
     if page == 0u64 || !green_publish(page) { return 0u64 }
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);

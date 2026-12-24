@@ -4842,23 +4842,49 @@ priv fn green_test_socket_cancel_pass() needs { std.tasks.Tasks, std.sys.Net } f
         clients.push(move c)
         servers.push(move s)
     }
-    let waiting = std.sync.Atomic<u64>.new(0u64)
+    let targets_a: u64 = green_test_u64s_new(4u64)
+    defer rt_free(targets_a)
     let ecanceled = std.sync.Atomic<u64>.new(0u64)
+    let all_registered = std.sync.Atomic<u64>.new(0u64)
     let t0: u64 = std.rt.monotonic_ns()
     scope {
+        let sched0: u64 = green_active_sched()
         let outer_tok = std.tasks.scope_token()
         let canceler = fork {
-            while waiting.load(std.sync.Ordering.Acquire) < 4u64 {
-                green_test_sleep_ns(1_000_000u64)
+            let deadline: u64 = std.rt.monotonic_ns() + 3_000_000_000u64
+            let ready: bool = false
+            while !ready && std.rt.monotonic_ns() < deadline {
+                let ok: bool = rt_load_u64(sched0, GSCHED_IO_WAITERS) >= 1u64
+                if ok {
+                    for k in 0u64..3u64 {
+                        let tw: u64 = std.rt.atomic_load_at<u64>(targets_a + (k + 1u64) * 8u64, std.sync.Ordering.Acquire)
+                        let hk: u64 = green_test_helper_sched(k)
+                        if tw == 0u64
+                            || std.rt.atomic_load_at<u64>(hk + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire) < tw
+                            || rt_load_u64(hk, GSCHED_IO_WAITERS) == 0u64
+                        {
+                            ok = false
+                        }
+                    }
+                }
+                if ok {
+                    ready = true
+                } else {
+                    green_test_sleep_ns(1_000_000u64)
+                }
             }
-            green_test_sleep_ns(5_000_000u64)
+            if ready { all_registered.store(1u64, std.sync.Ordering.Release) }
             outer_tok.cancel()
         }
         std.rt.spawn_each_on<u64>(
             4u64, outer_tok, 4u64,
             || -> Option<u64> {
                 let idx: u64 = std.rt.carrier_slot()
-                let _ = waiting.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                if idx > 0u64 {
+                    let hk: u64 = green_test_helper_sched(idx - 1u64)
+                    let base_w: u64 = std.rt.atomic_load_at<u64>(hk + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
+                    std.rt.atomic_store_at<u64>(targets_a + idx * 8u64, base_w + 1u64, std.sync.Ordering.Release)
+                }
                 let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
                 let got_cancel: bool = try {
                     let _ = std.sys.Net.recv_upto(servers[idx], mut rx, 8u64)?
@@ -4878,6 +4904,7 @@ priv fn green_test_socket_cancel_pass() needs { std.tasks.Tasks, std.sys.Net } f
         canceler.join_ok()
     }
     green_test_req(std.rt.monotonic_ns() - t0 < 2_000_000_000u64)
+    green_test_req(all_registered.load(std.sync.Ordering.Acquire) == 1u64)
     green_test_req(ecanceled.load(std.sync.Ordering.Acquire) == 4u64)
 }
 
@@ -5810,4 +5837,160 @@ test "green spread: helper stack slab trim frees excess slabs on idle and preser
         if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
         assert st == 0i32
     }
+}
+
+@derive(Copy)
+@repr(C)
+priv struct GreenTestRlimit {
+    cur: u64,
+    max: u64,
+}
+
+@target(os: "linux")
+priv shareable extern service GreenTestRlimitSys {
+    fn getrlimit(resource: i32, mut rlim: GreenTestRlimit) -> i32 = "getrlimit";
+    fn setrlimit(resource: i32, rlim: GreenTestRlimit) -> i32 = "setrlimit";
+}
+
+test "green spread: carriers() and spawn_each_on still work after helpers publish with zero free descriptors (RLIMIT_NOFILE)" {
+    if !green_tests_ready("spread_nofile") { return }
+    let (st, msg) = green_test_child(|| -> () {
+        green_test_reset_child_env("4")
+        green_test_seed_budget(16u64)
+        let counts_a: u64 = green_test_u64s_new(4u64)
+        let ran_a: u64 = green_test_u64s_new(4u64)
+        defer rt_free(counts_a)
+        defer rt_free(ran_a)
+        provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+            scope {
+                let c0: u64 = std.rt.carriers()
+                assert c0 == 4u64
+                // Lower soft RLIMIT_NOFILE to 0 so any new open("/proc/self/status") fails EMFILE.
+                let orig = GreenTestRlimit { cur: 0u64, max: 0u64 }
+                assert provide { GreenTestRlimitSys } { GreenTestRlimitSys.getrlimit(7i32, mut orig) } == 0i32
+                let zero = GreenTestRlimit { cur: 0u64, max: orig.max }
+                assert provide { GreenTestRlimitSys } { GreenTestRlimitSys.setrlimit(7i32, zero) } == 0i32
+                defer { let _ = provide { GreenTestRlimitSys } { GreenTestRlimitSys.setrlimit(7i32, orig) } }
+                let probe_fd: i32 = provide { GreenSys } { GreenSys.open_ro("/proc/self/status", GREEN_O_RDONLY_CLOEXEC, 0u32) }
+                assert probe_fd < 0i32
+                let c1: u64 = std.rt.carriers()
+                assert c1 == c0
+                let handlers = std.tasks.scope_token()
+                std.rt.spawn_each_on<u64>(
+                    c1, handlers, c1,
+                    || -> Option<u64> { green_spread_next_quota(counts_a, 1u64) },
+                    |move _x: u64| -> () {},
+                    |item: u64| -> () {
+                        let slot: u64 = item >> 32u64
+                        let _ = std.rt.atomic_fetch_add_at<u64>(ran_a + slot * 8u64, 1u64, std.sync.Ordering.AcqRel)
+                    },
+                )
+            }
+        }
+        for s in 0u64..4u64 {
+            assert std.rt.atomic_load_at<u64>(ran_a + s * 8u64, std.sync.Ordering.Acquire) == 1u64
+        }
+    })
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
+}
+
+test "green spread: failed munmap on helper trim keeps slab usable with its charge and succeeds on next trim" {
+    if !green_tests_ready("spread_trim_munmap_fail") { return }
+    let (st, msg) = green_test_child(|| -> () {
+        green_test_reset_child_env("2")
+        green_test_seed_budget(16u64)
+        let page: u64 = pool_page()
+        assert green_helpers_ensure() == 1u64
+        let unit_cost: u64 = if !green_guard_uses_madv(page) {
+            GREEN_SLAB_COST_MPROTECT
+        } else {
+            GREEN_SLAB_COST_GUARD_MADV
+        }
+        let h0: u64 = green_test_helper_sched(0u64)
+
+        // Burst 1: 80 concurrent parked tasks force 2 slabs on helper 0.
+        let live1 = SpikeProbe {}
+        let live1_a: u64 = spike_probe_addr(live1)
+        let arrived1 = SpikeProbe {}
+        let arrived1_a: u64 = spike_probe_addr(arrived1)
+        let gate1 = SpikeProbe {}
+        let gate1_a: u64 = spike_probe_addr(gate1)
+        for _ in 0u64..80u64 {
+            assert green_test_spawn_on_helper(0u64, live1_a, || -> () {
+                let _ = std.rt.atomic_fetch_add_at<u64>(arrived1_a, 1u64, std.sync.Ordering.AcqRel)
+                while std.rt.atomic_load_at<u32>(gate1_a, std.sync.Ordering.Acquire) == 0u32 {
+                    let _ = green_park_point(gate1_a, 0u32, std.Option.None)
+                }
+            })
+        }
+        green_test_wait_u64_ge(arrived1_a, 80u64, 3_000_000_000u64)
+        green_test_wait_helper_idle_after(0u64, 3_000_000_000u64)
+        let map_peak: u64 = std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire)
+        assert map_peak == 2u64 * unit_cost
+
+        // Helper 0 is now asleep with all 80 tasks parked; snapshot idle count and inject one-shot
+        // munmap failure before releasing Burst 1.
+        let base_w: u64 = std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MUNMAP_OFF, 1u64, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u32>(gate1_a, 1u32, std.sync.Ordering.Release)
+        green_wake_u32(gate1_a, true)
+        green_test_wait_live_zero(live1_a)
+        green_test_wait_u64_ge(h0 + GSCHED_IDLE_WAITS, base_w + 1u64, 3_000_000_000u64)
+
+        // Fault fired once, trim returned without looping, and VMA charge remained intact.
+        assert std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MUNMAP_OFF, std.sync.Ordering.Acquire) == 0u64
+        assert std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire) == map_peak
+
+        // Burst 2: 80 concurrent tasks must reuse the kept 2nd slab without mapping a 3rd.
+        let live2 = SpikeProbe {}
+        let live2_a: u64 = spike_probe_addr(live2)
+        let arrived2 = SpikeProbe {}
+        let arrived2_a: u64 = spike_probe_addr(arrived2)
+        let gate2 = SpikeProbe {}
+        let gate2_a: u64 = spike_probe_addr(gate2)
+        for _ in 0u64..80u64 {
+            assert green_test_spawn_on_helper(0u64, live2_a, || -> () {
+                let _ = std.rt.atomic_fetch_add_at<u64>(arrived2_a, 1u64, std.sync.Ordering.AcqRel)
+                while std.rt.atomic_load_at<u32>(gate2_a, std.sync.Ordering.Acquire) == 0u32 {
+                    let _ = green_park_point(gate2_a, 0u32, std.Option.None)
+                }
+            })
+        }
+        green_test_wait_u64_ge(arrived2_a, 80u64, 3_000_000_000u64)
+        let burst2_slabs = SpikeProbe {}
+        let burst2_slabs_a: u64 = spike_probe_addr(burst2_slabs)
+        let probe2_live = SpikeProbe {}
+        let probe2_live_a: u64 = spike_probe_addr(probe2_live)
+        assert green_test_spawn_on_helper(0u64, probe2_live_a, || -> () {
+            std.rt.atomic_store_at<u64>(burst2_slabs_a, rt_load_u64(h0, GSCHED_SLAB_COUNT), std.sync.Ordering.Release)
+        })
+        green_test_wait_live_zero(probe2_live_a)
+        assert std.rt.atomic_load_at<u64>(burst2_slabs_a, std.sync.Ordering.Acquire) == 2u64
+        assert std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire) == map_peak
+
+        // Release Burst 2 and wait for idle: the next trim retries munmap and succeeds.
+        std.rt.atomic_store_at<u32>(gate2_a, 1u32, std.sync.Ordering.Release)
+        green_wake_u32(gate2_a, true)
+        green_test_wait_live_zero(live2_a)
+        green_test_wait_helper_idle_after(0u64, 3_000_000_000u64)
+
+        let after_slabs = SpikeProbe {}
+        let after_slabs_a: u64 = spike_probe_addr(after_slabs)
+        let after_free = SpikeProbe {}
+        let after_free_a: u64 = spike_probe_addr(after_free)
+        let probe3_live = SpikeProbe {}
+        let probe3_live_a: u64 = spike_probe_addr(probe3_live)
+        assert green_test_spawn_on_helper(0u64, probe3_live_a, || -> () {
+            std.rt.atomic_store_at<u64>(after_slabs_a, rt_load_u64(h0, GSCHED_SLAB_COUNT), std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u64>(after_free_a, rt_load_u64(h0, GSCHED_FREE_COUNT), std.sync.Ordering.Release)
+        })
+        green_test_wait_live_zero(probe3_live_a)
+        assert std.rt.atomic_load_at<u64>(after_slabs_a, std.sync.Ordering.Acquire) == 1u64
+        // The probe task itself holds 1 stack slot while reading GSCHED_FREE_COUNT.
+        assert std.rt.atomic_load_at<u64>(after_free_a, std.sync.Ordering.Acquire) == GREEN_SLAB_STACKS - 1u64
+        assert std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire) == unit_cost
+    })
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
 }
