@@ -210,6 +210,8 @@ priv const GREEN_O_RDONLY_CLOEXEC: i32 = 524288i32;
 priv const GREEN_SYS_MEMBARRIER_X64: i64 = 324i64;
 priv const GREEN_MEMBARRIER_CMD_QUERY: i64 = 0i64;
 priv const GREEN_MEMBARRIER_CMD_GLOBAL: i64 = 1i64;
+priv const GREEN_MEMBARRIER_CMD_PRIVATE_EXPEDITED: i64 = 8i64;
+priv const GREEN_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i64 = 16i64;
 priv const GREEN_PROC_EINTR_MAX: u64 = 16u64;
 priv const GREEN_PROC_STATUS_MAX_BYTES: u64 = 65536u64;
 
@@ -232,6 +234,8 @@ priv const GREEN_FAULT_GETCTX_OFF: u64 = GREEN_LINE_OFF + 136u64;
 priv const GREEN_FAULT_SETCTX_OFF: u64 = GREEN_LINE_OFF + 144u64;
 priv const GREEN_FAULT_MAP_LIMIT_OFF: u64 = GREEN_LINE_OFF + 152u64;
 priv const GREEN_FAULT_NO_GUARD_MADV_OFF: u64 = GREEN_LINE_OFF + 160u64;
+/// One-shot test fault switch of [[green_publish_barrier]]: `1` fails the whole barrier, `2` refuses
+/// only its expedited command.
 priv const GREEN_FAULT_MEMBARRIER_OFF: u64 = GREEN_LINE_OFF + 168u64;
 priv const GREEN_FAULT_IDLE_HOOK_OFF: u64 = GREEN_LINE_OFF + 176u64;
 priv const GREEN_FAULT_WAKE_HOOK_OFF: u64 = GREEN_LINE_OFF + 184u64;
@@ -889,12 +893,30 @@ pub fn green_platform_ok() -> bool {
     green_membarrier_ok(page)
 }
 
+/// The barrier of [[green_publish]]: `true` once every thread of the process has passed a full memory
+/// barrier since the call. The expedited command returns at once, and registering for it waits only
+/// while other threads are alive. `MEMBARRIER_CMD_GLOBAL` waits about 10 ms even in a process with one
+/// thread, so it is only the fallback for a kernel or filter that refuses the other two.
+priv fn green_publish_barrier(page: u64) -> bool {
+    if !std.os.linux() { return false }
+    let injected: u64 = green_fault_take(page, GREEN_FAULT_MEMBARRIER_OFF);
+    if injected == 1u64 { return false }
+    provide { GreenSys } {
+        // Registering alone is no barrier: only the expedited command after it is.
+        let fast: bool = injected == 0u64
+            && GreenSys.syscall2(GREEN_SYS_MEMBARRIER_X64, GREEN_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0i64) == 0i64
+            && GreenSys.syscall2(GREEN_SYS_MEMBARRIER_X64, GREEN_MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0i64) == 0i64;
+        fast || GreenSys.syscall2(GREEN_SYS_MEMBARRIER_X64, GREEN_MEMBARRIER_CMD_GLOBAL, 0i64) == 0i64
+    }
+}
+
 /// Publishes the process-wide green parking table and dispatch slot on `page`'s green line once,
-/// followed by `membarrier(MEMBARRIER_CMD_GLOBAL)` so no concurrent waker that saw a zero hook
-/// word can miss a task that later parks. While publishing, `GREEN_PUB_STATE_OFF` carries
-/// `(getpid() << 2) | GREEN_PUB_PUBLISHING` so a child forked mid-publication detects the vanished
-/// publisher, marks `GREEN_PUB_FAILED`, and keeps green off (any wakes remain safe because
-/// `GREEN_TABLE_OFF` is already `MADV_WIPEONFORK`-marked before `GREEN_HOOK_CODE_OFF` is stored).
+/// followed by a barrier on every thread of the process ([[green_publish_barrier]]) so no concurrent
+/// waker that saw a zero hook word can miss a task that later parks. While publishing,
+/// `GREEN_PUB_STATE_OFF` carries `(getpid() << 2) | GREEN_PUB_PUBLISHING` so a child forked
+/// mid-publication detects the vanished publisher, marks `GREEN_PUB_FAILED`, and keeps green off
+/// (any wakes remain safe because `GREEN_TABLE_OFF` is already `MADV_WIPEONFORK`-marked before
+/// `GREEN_HOOK_CODE_OFF` is stored).
 @overflow(trap)
 priv fn green_publish(page: u64) -> bool {
     if !std.os.linux() || page == 0u64 { return false }
@@ -941,26 +963,18 @@ priv fn green_publish(page: u64) -> bool {
         std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_FAILED, std.sync.Ordering.Release);
         return false
     }
-    // Store slot and table pointer first, then hook code (SeqCst), then global membarrier.
-    // Why `membarrier(MEMBARRIER_CMD_GLOBAL)` is required even though no test can reliably trigger
+    // Store slot and table pointer first, then hook code (SeqCst), then the barrier.
+    // Why [[green_publish_barrier]] is required even though no test can reliably trigger
     // the missing-fence race on x86-64: a concurrent waker on another OS thread may execute a plain
     // or Relaxed store to a wait word followed by reading `ROOT_POOL_PAGE` / `GREEN_HOOK_CODE_OFF`
-    // with no full fence between the two; issuing a global membarrier across every CPU before
+    // with no full fence between the two; a full barrier on every thread of the process before
     // `green_publish` returns guarantees that any waker whose store can be observed by a later
     // `green_park_link` either finishes before the barrier or observes the non-zero hook code.
     std.rt.atomic_store_at<u64>(page + GREEN_SLOT_FP_OFF, hook_fp, std.sync.Ordering.Release);
     std.rt.atomic_store_at<u64>(page + GREEN_SLOT_RT_OFF, page, std.sync.Ordering.Release);
     std.rt.atomic_store_at<u64>(page + GREEN_TABLE_OFF, table, std.sync.Ordering.Release);
     std.rt.atomic_store_at<u64>(page + GREEN_HOOK_CODE_OFF, hook_code, std.sync.Ordering.SeqCst);
-    let injected: u64 = green_fault_take(page, GREEN_FAULT_MEMBARRIER_OFF);
-    let mb_rc: i64 = if injected != 0u64 {
-        -1i64
-    } else {
-        provide { GreenSys } {
-            GreenSys.syscall2(GREEN_SYS_MEMBARRIER_X64, GREEN_MEMBARRIER_CMD_GLOBAL, 0i64)
-        }
-    };
-    if mb_rc != 0i64 {
+    if !green_publish_barrier(page) {
         // Leave published slot/table/code valid so any waker that already saw code != 0 stays safe.
         std.rt.atomic_store_at<u64>(page + GREEN_PUB_STATE_OFF, GREEN_PUB_FAILED, std.sync.Ordering.Release);
         return false
