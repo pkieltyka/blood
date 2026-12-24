@@ -5929,17 +5929,18 @@ test "green spread: failed munmap on helper trim keeps slab usable with its char
         let map_peak: u64 = std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire)
         assert map_peak == 2u64 * unit_cost
 
-        // Helper 0 is now asleep with all 80 tasks parked; snapshot idle count and inject one-shot
-        // munmap failure before releasing Burst 1.
-        let base_w: u64 = std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
+        // Enable sticky munmap failure before releasing Burst 1, then wait for a post-burst idle
+        // pass via sentinel so every task of Burst 1 has exited before checking trim state.
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MUNMAP_FAILS_OFF, 0u64, std.sync.Ordering.SeqCst)
         std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MUNMAP_OFF, 1u64, std.sync.Ordering.SeqCst)
         std.rt.atomic_store_at<u32>(gate1_a, 1u32, std.sync.Ordering.Release)
         green_wake_u32(gate1_a, true)
         green_test_wait_live_zero(live1_a)
-        green_test_wait_u64_ge(h0 + GSCHED_IDLE_WAITS, base_w + 1u64, 3_000_000_000u64)
+        green_test_wait_helper_idle_after(0u64, 3_000_000_000u64)
 
-        // Fault fired once, trim returned without looping, and VMA charge remained intact.
-        assert std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MUNMAP_OFF, std.sync.Ordering.Acquire) == 0u64
+        // Trim attempted munmap (at least once, bounded — no retry loop) and kept the VMA charge.
+        let fails1: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MUNMAP_FAILS_OFF, std.sync.Ordering.Acquire)
+        assert fails1 >= 1u64 && fails1 <= 8u64
         assert std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire) == map_peak
 
         // Burst 2: 80 concurrent tasks must reuse the kept 2nd slab without mapping a 3rd.
@@ -5969,7 +5970,8 @@ test "green spread: failed munmap on helper trim keeps slab usable with its char
         assert std.rt.atomic_load_at<u64>(burst2_slabs_a, std.sync.Ordering.Acquire) == 2u64
         assert std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire) == map_peak
 
-        // Release Burst 2 and wait for idle: the next trim retries munmap and succeeds.
+        // Clear sticky munmap fault, then release Burst 2 and wait for idle: next trim succeeds.
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MUNMAP_OFF, 0u64, std.sync.Ordering.SeqCst)
         std.rt.atomic_store_at<u32>(gate2_a, 1u32, std.sync.Ordering.Release)
         green_wake_u32(gate2_a, true)
         green_test_wait_live_zero(live2_a)

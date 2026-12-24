@@ -249,8 +249,10 @@ priv const GREEN_FAULT_HELPER_ALLOC_OFF: u64 = GREEN_LINE_OFF + 224u64;
 priv const GREEN_FAULT_HELPER_INIT_HOOK_OFF: u64 = GREEN_LINE_OFF + 232u64;
 priv const GREEN_FAULT_HELPER_SCHED_OFF: u64 = GREEN_LINE_OFF + 240u64;
 priv const GREEN_FAULT_SPAWN_HOOK_OFF: u64 = GREEN_LINE_OFF + 248u64;
-/// One-shot test fault switch forcing the next [[green_slab_unmap]] call to fail as if `munmap` failed.
+/// Sticky test fault switch: while non-zero, [[green_slab_unmap]] fails as if `munmap` failed
+/// and increments `GREEN_FAULT_MUNMAP_FAILS_OFF`.
 priv const GREEN_FAULT_MUNMAP_OFF: u64 = GREEN_LINE_OFF + 256u64;
+priv const GREEN_FAULT_MUNMAP_FAILS_OFF: u64 = GREEN_LINE_OFF + 264u64;
 
 /// Decrements the test-only `GREEN_FAULT_HELPER_ALLOC_OFF` countdown and returns `true` when it
 /// reaches `1 -> 0` (plain `Relaxed` zero check on the normal path).
@@ -2211,7 +2213,8 @@ priv fn green_slab_alloc(sched: u64) -> bool {
 @overflow(trap)
 priv fn green_slab_unmap(page: u64, base: u64) -> bool {
     if base == 0u64 || !std.os.linux() { return true }
-    if page != 0u64 && green_fault_take(page, GREEN_FAULT_MUNMAP_OFF) != 0u64 {
+    if page != 0u64 && std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MUNMAP_OFF, std.sync.Ordering.Acquire) != 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(page + GREEN_FAULT_MUNMAP_FAILS_OFF, 1u64, std.sync.Ordering.AcqRel);
         return false
     }
     let rc: i32 = provide { RtSys } { RtSys.munmap(base, GREEN_SLAB_BYTES) };
