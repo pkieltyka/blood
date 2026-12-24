@@ -1284,3 +1284,251 @@ test "GreenTasks: cross-target emit prunes Linux-only green runtime symbols for 
         }
     }
 }
+
+/// Private helpers in `std.tasks` exercising the three [[green_fork_local]] traps without closing
+/// the scope afterwards so only an immediate trap at the call can satisfy each child test.
+priv fn gfl_trap_wrong_owner() {
+    provide { std.tasks.GreenTasks } {
+        let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+        frame.owner = frame.owner + 2u64
+        green_fork_local(frame, || -> () { () })
+    }
+}
+
+priv fn gfl_trap_fork_on_set() {
+    provide { std.tasks.GreenTasks } {
+        let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+        cell_store(frame.fork_on, 1u64, std.sync.Ordering.Relaxed)
+        green_fork_local(frame, || -> () { () })
+    }
+}
+
+priv fn gfl_trap_off_carrier() {
+    provide { std.tasks.PoolTasks } {
+        let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+        green_fork_local(frame, || -> () { () })
+    }
+}
+
+test "GreenTasks: green_fork_local guards trap at the call before scope exit" {
+    if !green_tasks_supported() { return () }
+    let (st1, msg1) = green_test_child_report(|| -> () { gfl_trap_wrong_owner() })
+    assert (st1 & 127i32) == 0i32 && ((st1 >> 8i32) & 255i32) == 101i32 && msg1.contains("requires_violation") && msg1.contains("std.tasks.det_owner_check")
+    let (st2, msg2) = green_test_child_report(|| -> () { gfl_trap_fork_on_set() })
+    assert (st2 & 127i32) == 0i32 && ((st2 >> 8i32) & 255i32) == 101i32 && msg2.contains("requires_violation") && msg2.contains("std.tasks.det_owner_check")
+    let (st3, msg3) = green_test_child_report(|| -> () { gfl_trap_off_carrier() })
+    assert (st3 & 127i32) == 0i32 && ((st3 >> 8i32) & 255i32) == 101i32 && msg3.contains("requires_violation") && msg3.contains("std.tasks.det_owner_check")
+}
+
+/// Builds a probe program using `entry_fn` (`probe_spawn_each_on` or `probe_spawn_each_spread`)
+/// with `mode`: 0 = valid server shape, 1 = `mut` handle, 2 = `std.Pinned` handle, 3 = bad `next`,
+/// 4 = bad `finish`.
+priv fn green_spread_probe_src(entry_fn: str, mode: u64) -> str {
+    let bad_next_decl: str = if mode == 3u64 { "    let bad_n: u64 = 0u64;\n" } else { "" }
+    let bad_next_use: str = if mode == 3u64 { "bad_n = bad_n + 1u64; " } else { "" }
+    let bad_fin_decl: str = if mode == 4u64 { "    let bad_f: u64 = 0u64;\n" } else { "" }
+    let bad_fin_use: str = if mode == 4u64 { "bad_f = bad_f + 1u64; " } else { "" }
+    let call_body: str = if mode == 1u64 {
+        std.text.join([
+            "    let count: u64 = 0u64;",
+            "    serve_spread(listeners, handlers, 8u64, |_conn: std.os.Fd| -> () {",
+            "        count = count + 1u64",
+            "    })?;",
+            "    let _ = count",
+        ], "\n")
+    } else if mode == 2u64 {
+        std.text.join([
+            "    let local = LocalOnly { val: 7u64, _pin: std.Pinned {} };",
+            "    serve_spread(listeners, handlers, 8u64, |_conn: std.os.Fd| -> () {",
+            "        let _ = local.val",
+            "    })?",
+        ], "\n")
+    } else {
+        std.text.join([
+            "    let tag: u64 = 42u64;",
+            "    serve_spread(listeners, handlers, 8u64, |_conn: std.os.Fd| -> () {",
+            "        let _ = tag",
+            "    })?",
+        ], "\n")
+    }
+    let pinned_def: str = if mode == 2u64 {
+        "priv struct LocalOnly { priv val: u64, priv _pin: std.Pinned }\n"
+    } else {
+        ""
+    }
+    std.text.join([
+        "namespace app;",
+        pinned_def,
+        "priv fn record_err(fatal: std.sync.Mutex<Option<std.sys.IoError>>, e: std.sys.IoError) {",
+        "    fatal.with { mut v => if v is .None { v = .Some(e.clone()) } }",
+        "}",
+        "priv fn accept_next(listeners: Vec<std.os.Fd>, fatal: std.sync.Mutex<Option<std.sys.IoError>>) -> Option<std.os.Fd> needs { std.tasks.Tasks, std.sys.Net } {",
+        "    if listeners.len() == 0u64 { return .None }",
+        "    let idx: u64 = std.tasks.probe_carrier_slot();",
+        "    let pick: u64 = if idx < listeners.len() { idx } else { 0u64 };",
+        "    try { .Some(std.sys.Net.accept(listeners[pick])?) } catch { e => { record_err(fatal, e); .None } }",
+        "}",
+        "priv fn serve_spread(listeners: Vec<std.os.Fd>, handlers: std.tasks.CancelToken, max_conns: u64, handle: |std.os.Fd| -> () from {}) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {",
+        "    let fatal = std.sync.Mutex.new<Option<std.sys.IoError>>(Option.None);",
+        "    let c: u64 = std.tasks.probe_carriers();",
+        "    let n: u64 = if c < max_conns { c } else { max_conns };",
+        "${bad_next_decl}${bad_fin_decl}    scope {",
+        "        std.tasks.${entry_fn}<std.os.Fd>(",
+        "            n, handlers, max_conns,",
+        "            || -> Option<std.os.Fd> { ${bad_next_use}accept_next(listeners, fatal) },",
+        "            |move conn: std.os.Fd| -> () { ${bad_fin_use}std.sys.Net.close_quiet(move conn) },",
+        "            handle,",
+        "        )",
+        "    }",
+        "    if std.sync.Mutex.into_inner(move fatal) is .Some(e) { fail e }",
+        "}",
+        "priv fn call_server(listeners: Vec<std.os.Fd>, handlers: std.tasks.CancelToken) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {",
+        call_body,
+        "}",
+        "pub fn main() {",
+        "    provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net.Live } {",
+        "        let listeners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>();",
+        "        scope {",
+        "            let handlers = std.tasks.scope_token();",
+        "            let _ = try call_server(listeners, handlers)",
+        "        }",
+        "        for l in move listeners { std.sys.Net.close_quiet(move l) }",
+        "    }",
+        "}",
+    ], "\n")
+}
+
+test "GreenTasks: spawn_each_on server shape, worker_violation refusals, and PoolTasks IR isolation" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let compiler: str = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WS_TEST_COMPILER") } ?? ""
+        assert compiler.len() > 0u64
+        let std_root: str = find_std_root()?
+        assert std_root.len() > 0u64
+        let root: str = std.os.temp_dir("/tmp", "blood-green-spread-probe")?
+        defer { let _ = try std.os.remove_all(root) }
+        let ws: str = "$root/ws"
+        let db: str = "$root/st"
+        copy_std_sources(std_root, "$ws/std")?
+        std.sys.Fs.write("$ws/std/test/layers.blood", std.sys.Fs.read("$std_root/test/layers.blood")?)?
+        // Append public test-only forwarders to the temporary copy of `std/tasks.blood` so the
+        // isolated app can exercise `spawn_each_on` and `spawn_each_spread` directly.
+        let tasks_orig: str = std.text.from_utf8_lossy(std.sys.Fs.read("$ws/std/tasks.blood")?.view_of())
+        let probe_fwd: str = std.text.join([
+            "",
+            "pub fn probe_carriers() -> u64 needs { Tasks } { std.rt.carriers() }",
+            "pub fn probe_carrier_slot() -> u64 { std.rt.carrier_slot() }",
+            "pub fn probe_spawn_each_on<T: ?Discard + std.Portable>(count: u64, handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires count > 0u64 && count <= max_concurrency {",
+            "    std.rt.spawn_each_on<T>(count, handlers, max_concurrency, next, finish, run)",
+            "}",
+            "pub fn probe_spawn_each_spread<T: ?Discard + std.Portable>(count: u64, handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires count > 0u64 && count <= max_concurrency {",
+            "    spawn_each_spread<T>(count, handlers, max_concurrency, next, finish, run)",
+            "}",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$ws/std/tasks.blood", std.bytes.of_str("${tasks_orig}${probe_fwd}"))?
+        std.sys.Fs.write("$ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\", \"app\"] }\n"))?
+        std.sys.Fs.make_dir_all("$ws/app")?
+        std.sys.Fs.write("$ws/app/package.blood", std.bytes.of_str("Package { name: \"app\", entry: \"app.main\", batches: [Batch { name: \"app\", include: [\"app/\"] }] }\n"))?
+
+        // Initial load with valid server shape through `spawn_each_on`.
+        std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(green_spread_probe_src("probe_spawn_each_on", 0u64)))?
+        let loaded = run_blood_isolated_flag(compiler, db, ws, "load", "--stage-only", ".")?
+        if !(loaded.status is std.sys.Exit.Code { code: 0 }) {
+            let _ = try std.os.eprint("${loaded.stdout}${loaded.stderr}")
+        }
+        assert loaded.status is std.sys.Exit.Code { code: 0 }
+
+        // Check valid shape + 4 refusals through BOTH `spawn_each_on` and `spawn_each_spread` alone.
+        for entry in ["probe_spawn_each_on", "probe_spawn_each_spread"] {
+            for mode in 0u64..5u64 {
+                std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(green_spread_probe_src(entry, mode)))?
+                let out = run_blood_isolated(compiler, db, ws, "check", "app/main.blood")?
+                let combined: str = "${out.stdout}${out.stderr}"
+                if mode == 0u64 {
+                    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+                        let _ = try std.os.eprint("FAIL $entry mode 0:\n$combined")
+                    }
+                    assert out.status is std.sys.Exit.Code { code: 0 }
+                } else {
+                    if (out.status is std.sys.Exit.Code { code: 0 }) || !combined.contains("worker_violation") {
+                        let _ = try std.os.eprint("FAIL $entry mode $mode:\n$combined")
+                    }
+                    assert !(out.status is std.sys.Exit.Code { code: 0 })
+                    assert combined.contains("worker_violation")
+                }
+            }
+        }
+
+        // Today's `spawn_each` refusal still holds after extracting `spawn_each_item`.
+        let se_bad: str = std.text.join([
+            "namespace app;",
+            "pub fn main() {",
+            "    provide { std.tasks.Tasks = std.tasks.PoolTasks } {",
+            "        let n: u64 = 0u64;",
+            "        scope {",
+            "            std.tasks.spawn_each<u64>(2u64, || -> Option<u64> { .None }, |move _x: u64| -> () {}, |_x: u64| -> () { n = n + 1u64 })",
+            "        }",
+            "        let _ = n",
+            "    }",
+            "}",
+        ], "\n")
+        std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(se_bad))?
+        let se_out = run_blood_isolated(compiler, db, ws, "check", "app/main.blood")?
+        let se_msg: str = "${se_out.stdout}${se_out.stderr}"
+        assert !(se_out.status is std.sys.Exit.Code { code: 0 }) && se_msg.contains("worker_violation")
+
+        // Plan Test 11: PoolTasks program calling `carriers()` and `spawn_each_on()` emits
+        // non-empty IR with zero `green.blood` definitions.
+        let pool_ir_src: str = std.text.join([
+            "namespace app;",
+            "pub fn main() {",
+            "    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {",
+            "        let c: u64 = std.tasks.probe_carriers();",
+            "        let _ = c;",
+            "        scope {",
+            "            let handlers = std.tasks.scope_token();",
+            "            std.tasks.probe_spawn_each_on<u64>(",
+            "                1u64, handlers, 4u64,",
+            "                || -> Option<u64> { let _ = std.tasks.probe_carrier_slot(); .None },",
+            "                |move _x: u64| -> () {},",
+            "                |_x: u64| -> () {},",
+            "            )",
+            "        }",
+            "    }",
+            "}",
+        ], "\n")
+        std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(pool_ir_src))?
+        let ir_dir: str = "$root/pool_ir"
+        let ir_args: Vec<str> = ["--release", "--emit-ir", "-o", ir_dir.clone(), "app.main"]
+        let built = run_blood_isolated_args(compiler, db, ws, "build", ir_args.view_of())?
+        if !(built.status is std.sys.Exit.Code { code: 0 }) {
+            let _ = try std.os.eprint("${built.stdout}${built.stderr}")
+        }
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let manifest: str = std.text.from_utf8_lossy(std.sys.Fs.read("$ir_dir/MANIFEST.txt")?.view_of())
+        let checked: u64 = 0u64
+        for line in manifest.split("\n") {
+            let trimmed: str = line.trim()
+            if trimmed.len() == 0u64 { continue }
+            let fname: str = ""
+            for tok in trimmed.split(" ") { fname = tok; break }
+            if fname.ends_with(".ll") {
+                let ir: str = std.text.from_utf8_lossy(std.sys.Fs.read("$ir_dir/$fname")?.view_of())
+                assert !ir.contains("green_sched_new")
+                assert !ir.contains("green_poller_ensure")
+                assert !ir.contains("green_helpers_ensure")
+                assert !ir.contains("green_helper_spawn")
+                assert !ir.contains("green_helper_main")
+                assert !ir.contains("green_carriers_hook")
+                assert !ir.contains("green_spread_set_hook")
+                assert !ir.contains("green_spread_hook")
+                assert !ir.contains("green_spawn_local_hook")
+                assert !ir.contains("green_slabs_trim")
+                assert !ir.contains("green_slab_free")
+                checked = checked + 1u64
+            }
+        }
+        assert checked > 0u64
+    }
+}
