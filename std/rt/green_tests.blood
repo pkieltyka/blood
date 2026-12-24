@@ -6493,6 +6493,38 @@ priv fn green_test_lsan_check_now() {
     }
 }
 
+priv fn green_test_opts_detect_leaks_off(opts: str) -> bool {
+    let off: bool = false
+    for part in opts.split(":") {
+        for sub in part.split(",") {
+            for tok in sub.split(" ") {
+                let t: str = tok.trim()
+                if t == "detect_leaks=0" || t == "detect_leaks=false" || t == "detect_leaks=no" {
+                    off = true
+                } else if t == "detect_leaks=1" || t == "detect_leaks=true" || t == "detect_leaks=yes" {
+                    off = false
+                }
+            }
+        }
+    }
+    off
+}
+
+priv fn green_test_lsan_enabled() -> bool {
+    if !std.os.linux() { return false }
+    if rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__lsan_do_leak_check") == 0u64 { return false }
+    let asan_opts: str = match provide { std.sys.SystemEnv } { std.sys.Env.var("ASAN_OPTIONS") } {
+        .Some(v) => v,
+        .None => "",
+    }
+    if green_test_opts_detect_leaks_off(asan_opts) { return false }
+    let lsan_opts: str = match provide { std.sys.SystemEnv } { std.sys.Env.var("LSAN_OPTIONS") } {
+        .Some(v) => v,
+        .None => "",
+    }
+    !green_test_opts_detect_leaks_off(lsan_opts)
+}
+
 @cold
 priv fn green_test_alloc_and_drop_sched(depth: u64) -> u64 {
     if depth == 0u64 {
@@ -6557,17 +6589,21 @@ test "green sanitizers: recycled scheduler and live helpers with slab and timer 
     // Negative control under ASan: a `GreenSched` that is allocated and never destroyed is NOT
     // marked ignored yet, so LSan still reports it as a 2,560-byte leak.
     if green_test_asan_active() {
-        let (st_leak, msg_leak) = provide { std.os.Libc, std.test.TrapChild } {
-            std.test.child_report(|| -> () {
-                let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(10u32) }
-                assert green_test_alloc_and_drop_sched(8u64) == 9u64
-                let _ = std.u64.black_box(green_test_scrub_stack(16u64, 0u64, 0u64, 0u64, 0u64))
-                green_test_lsan_check_now()
-                provide { GreenTestCExitSys } { GreenTestCExitSys.c_exit(0i32) }
-            })?
+        if !green_test_lsan_enabled() {
+            provide { std.os.Libc } { std.os.write_stderr("skip std.rt.green_tests (sanitizer_no_leak neg-control): leak detection disabled\n") }
+        } else {
+            let (st_leak, msg_leak) = provide { std.os.Libc, std.test.TrapChild } {
+                std.test.child_report(|| -> () {
+                    let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(10u32) }
+                    assert green_test_alloc_and_drop_sched(8u64) == 9u64
+                    let _ = std.u64.black_box(green_test_scrub_stack(16u64, 0u64, 0u64, 0u64, 0u64))
+                    green_test_lsan_check_now()
+                    provide { GreenTestCExitSys } { GreenTestCExitSys.c_exit(0i32) }
+                })?
+            }
+            if st_leak == 0i32 { provide { std.os.Libc } { std.os.write_stderr("neg_leak st=${st_leak} msg=${msg_leak}\n") } }
+            assert st_leak != 0i32
+            assert msg_leak.contains("Direct leak of 2560 byte")
         }
-        if st_leak == 0i32 { provide { std.os.Libc } { std.os.write_stderr("neg_leak st=${st_leak} msg=${msg_leak}\n") } }
-        assert st_leak != 0i32
-        assert msg_leak.contains("Direct leak of 2560 byte")
     }
 }

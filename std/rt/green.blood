@@ -1058,15 +1058,21 @@ priv fn green_sched_recycle_push(page: u64, sched: u64) {
         rt_free(sched);
         return ()
     }
-    // Under ASan/LSan, zero saved register slots before marking the recycled record ignored so
-    // stale pointers cannot hide real leaks; both regions are overwritten before their next use.
+    // Under ASan/LSan, zero saved register, context, carrier-state, and root wait-address slots
+    // before marking the recycled record ignored so stale pointers from the finished scope do not
+    // retain unrelated heap blocks; every cleared region is reinitialized in `green_sched_new`.
     if (rt_sanitize_flags() & CACHE_NOCACHE_ON) != 0u64 {
         for i in 0u64..32u64 {
             rt_store_u64(sched, GSCHED_JMP + i * 8u64, 0u64)
         }
+        for i in 0u64..(GREEN_STATE_BYTES / 8u64) {
+            rt_store_u64(sched, GSCHED_ROOT_STATE + i * 8u64, 0u64);
+            rt_store_u64(sched, GSCHED_SCHED_STATE + i * 8u64, 0u64)
+        }
         for i in 0u64..(GREEN_UCONTEXT_BYTES / 8u64) {
             rt_store_u64(sched, GSCHED_UCONTEXT + i * 8u64, 0u64)
         }
+        rt_store_u64(sched + GSCHED_ROOT_TASK, GTASK_WAIT_ADDR, 0u64);
         green_lsan_ignore_object(sched)
     }
     let table: u64 = lock_a - GTBL_RECYCLE_LOCK;
