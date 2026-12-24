@@ -881,6 +881,10 @@ pub const GREEN_BUCKETS: u64 = 256u64;
 pub const GREEN_BUCKET_STRIDE: u64 = 64u64;
 pub const GREEN_COMP_SLOTS: u64 = 64u64;
 pub const GREEN_COMP_STRIDE: u64 = 64u64;
+/// Offset, in a completion slot, of the count (`u32`) of system threads inside [[green_wait]] on that
+/// slot's word. The end of a task makes the system wake only when it is not zero. Too high costs a
+/// wake; it is never too low.
+pub const GREEN_COMP_SYS_OFF: u64 = 8u64;
 pub const GTBL_COMP_OFF: u64 = GREEN_BUCKETS * GREEN_BUCKET_STRIDE;
 pub const GTBL_RECYCLE_OFF: u64 = GTBL_COMP_OFF + GREEN_COMP_SLOTS * GREEN_COMP_STRIDE;
 /// Process-local epoch stored inside the `MADV_WIPEONFORK` table (zeroed in a forked child so
@@ -1077,16 +1081,16 @@ pub fn green_spread() -> u64 {
 /// the pool page. Returns before reading `RtRoot` under the BIR VM and on WebAssembly so VM fiber
 /// test tiers stay intact, and reads `ROOT_POOL_PAGE` and `GREEN_HOOK_CODE_OFF` with `SeqCst`
 /// ordering after the caller's wake-word store (zero fences on x86-64; zero linked green code in
-/// programs that never publish green).
+/// programs that never publish green). Returns how many green tasks it woke.
 @inline
-pub fn green_wake_u32(addr: u64, all: bool) {
-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return () }
+pub fn green_wake_u32(addr: u64, all: bool) -> u64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
     let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.SeqCst);
-    if page == 0u64 { return () }
+    if page == 0u64 { return 0u64 }
     let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.SeqCst);
-    if code == 0u64 { return () }
+    if code == 0u64 { return 0u64 }
     let op: u64 = if all { GREEN_OP_WAKE_ALL } else { GREEN_OP_WAKE_ONE };
-    let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, op, addr);
+    det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, op, addr)
 }
 
 /// Dispatches a green-thread park on `*addr == expect` (with optional `timeout_ns`) when running

@@ -2457,7 +2457,11 @@ priv fn green_entry_run() {
             let cw: u64 = green_completion_word(page, live);
             if cw != 0u64 {
                 let _ = std.rt.atomic_fetch_add_at<u32>(cw, 1u32, std.sync.Ordering.SeqCst);
-                std.rt.wake_all_u32(cw)
+                let _ = green_wake_u32(cw, true);
+                // A system thread counts itself before it reads the word: zero here means none sleeps on it.
+                if std.rt.atomic_load_at<u32>(cw + GREEN_COMP_SYS_OFF, std.sync.Ordering.SeqCst) != 0u32 {
+                    std.rt.wake_all_u32_raw(cw)
+                }
             }
         }
         // Release arena overflow and flush scalar profiler deltas (under ROOT_PROF_LOCK) while task state is live.

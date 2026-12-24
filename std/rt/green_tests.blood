@@ -4503,10 +4503,11 @@ test "green helpers: idle helper stays asleep when compute and blocking pools ar
 }
 
 /// Waits until a scope `live` word reaches `0` (checking `green_completion_word` so remote
-/// completions wake promptly without spinning).
+/// completions wake promptly without spinning). Counts itself like [[green_wait]], or no task's end wakes it.
 priv fn green_test_wait_live_zero(live_a: u64) {
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64)
     let cw: u64 = if page != 0u64 { green_completion_word(page, live_a) } else { 0u64 }
+    if cw != 0u64 { let _ = std.rt.atomic_fetch_add_at<u32>(cw + GREEN_COMP_SYS_OFF, 1u32, std.sync.Ordering.SeqCst) }
     while std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.Acquire) != 0u64 {
         if cw != 0u64 {
             let seq: u32 = std.rt.atomic_load_at<u32>(cw, std.sync.Ordering.SeqCst)
@@ -4516,6 +4517,7 @@ priv fn green_test_wait_live_zero(live_a: u64) {
             let _ = provide { ThreadSys } { ThreadSys.yield_now() }
         }
     }
+    if cw != 0u64 { let _ = std.rt.atomic_fetch_sub_at<u32>(cw + GREEN_COMP_SYS_OFF, 1u32, std.sync.Ordering.SeqCst) }
 }
 
 /// Reserves one on `live_a` and starts `job` on helper `k`, rolling back `live_a` on `false`.
@@ -5209,7 +5211,7 @@ priv fn green_test_helper_burst_and_trim(n: u64, hold_extra: bool) -> (u64, u64,
     let peak_map: u64 = std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire)
 
     std.rt.atomic_store_at<u32>(gate_a, 1u32, std.sync.Ordering.Release)
-    green_wake_u32(gate_a, true)
+    let _ = green_wake_u32(gate_a, true)
     green_test_wait_live_zero(live_a)
     // Sentinel proves helper 0 reached an idle wait strictly AFTER all `n` tasks finished.
     green_test_wait_helper_idle_after(0u64, 3_000_000_000u64)
@@ -5235,7 +5237,7 @@ priv fn green_test_helper_burst_and_trim(n: u64, hold_extra: bool) -> (u64, u64,
 
     if hold_extra {
         std.rt.atomic_store_at<u32>(extra_gate_a, 1u32, std.sync.Ordering.Release)
-        green_wake_u32(extra_gate_a, true)
+        let _ = green_wake_u32(extra_gate_a, true)
         green_test_wait_live_zero(extra_live_a)
         green_test_wait_helper_idle_after(0u64, 3_000_000_000u64)
     }
@@ -6153,7 +6155,7 @@ test "green spread: failed munmap on helper trim keeps slab usable with its char
         std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MUNMAP_FAILS_OFF, 0u64, std.sync.Ordering.SeqCst)
         std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MUNMAP_OFF, 1u64, std.sync.Ordering.SeqCst)
         std.rt.atomic_store_at<u32>(gate1_a, 1u32, std.sync.Ordering.Release)
-        green_wake_u32(gate1_a, true)
+        let _ = green_wake_u32(gate1_a, true)
         green_test_wait_live_zero(live1_a)
         green_test_wait_helper_idle_after(0u64, 3_000_000_000u64)
 
@@ -6192,7 +6194,7 @@ test "green spread: failed munmap on helper trim keeps slab usable with its char
         // Clear sticky munmap fault, then release Burst 2 and wait for idle: next trim succeeds.
         std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MUNMAP_OFF, 0u64, std.sync.Ordering.SeqCst)
         std.rt.atomic_store_at<u32>(gate2_a, 1u32, std.sync.Ordering.Release)
-        green_wake_u32(gate2_a, true)
+        let _ = green_wake_u32(gate2_a, true)
         green_test_wait_live_zero(live2_a)
         green_test_wait_helper_idle_after(0u64, 3_000_000_000u64)
 
@@ -6402,7 +6404,7 @@ test "green_completion_word separates parked locals across real helper carriers"
             spread = w0 != w3 || w0 != w4 || w3 != w4
         }
         std.rt.atomic_store_at<u32>(gate_a, 1u32, std.sync.Ordering.Release)
-        green_wake_u32(gate_a, true)
+        let _ = green_wake_u32(gate_a, true)
         green_test_wait_live_zero(live_a)
         if !spread {
             provide { std.os.Libc } {

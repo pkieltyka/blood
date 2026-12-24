@@ -77,9 +77,9 @@ pub fn WaitFlag.notify_all(f: WaitFlag) {
             atomic_addr_of(f.line_lock),
         );
         // Keep the counted scheduler hook outside the uncounted commit and its pinned arms.
-        std.rt.green_wake_u32(atomic_addr_of(f.state), true);
+        let _ = std.rt.green_wake_u32(atomic_addr_of(f.state), true);
         if (f.state.load(Ordering.Acquire) & WAIT_FLAG_HAS_WAKE) != 0u32 {
-            std.rt.green_wake_u32(atomic_addr_of(f.wake), true);
+            let _ = std.rt.green_wake_u32(atomic_addr_of(f.wake), true);
         }
     }
 }
