@@ -3778,10 +3778,12 @@ pub fn std.rt.spawn_each_on<T: ?Discard + std.Portable>(count: u64, handlers: Ca
 priv fn spawn_each_single<T: ?Discard + std.Portable>(handlers: CancelToken, max_concurrency: u64, next: || -> Option<T> from {}, finish: |move T| -> () from {}, run: |T| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
     let frame = Tasks.scope_enter(Tasks.scope_context(.None), .None)
     frame.on_exit = .Drain
+    let displaced = Tasks.scope_context(.Some(Tasks.token(frame)))
     let green = frame.sched != 0u64
     let was = if green { std.rt.green_spread_set(1u64) } else { 0u64 }
     defer {
         if green { let _ = std.rt.green_spread_set(was) }
+        let _ = Tasks.scope_context(.Some(displaced))
         par_scope_exit(frame)
     }
     spawn_each_scoped<T>(handlers, max_concurrency, next, finish, run)

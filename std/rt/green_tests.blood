@@ -4623,11 +4623,38 @@ test "green helpers: profiling stays complete across helper startup, remote task
     assert st == 0i32
 }
 
-/// Counts open file descriptors on Linux via `/proc/self/fd`.
+/// Counts open file descriptors on Linux via `/proc/self/fd`; fails the test on read error.
 priv fn green_test_open_fds() -> u64 {
-    provide { std.sys.FsSys, std.sys.SystemFs } {
-        try { std.sys.Fs.list("/proc/self/fd")?.len() } catch { _ => 0u64 }
+    let got: Option<u64> = provide { std.sys.FsSys, std.sys.SystemFs } {
+        try { .Some(std.sys.Fs.list("/proc/self/fd")?.len()) } catch { _ => .None }
     }
+    match got {
+        .Some(n) => {
+            assert n > 0u64
+            n
+        },
+        .None => {
+            assert false
+            0u64
+        },
+    }
+}
+
+/// Runs a sentinel task on helper `k` to snapshot `GSCHED_IDLE_WAITS` strictly after prior tasks
+/// have finished, then waits until helper `k` enters a subsequent idle wait (bounded by `timeout_ns`).
+priv fn green_test_wait_helper_idle_after(k: u64, timeout_ns: u64) {
+    let hk: u64 = green_test_helper_sched(k)
+    let snap_p = SpikeProbe {}
+    let snap_a: u64 = spike_probe_addr(snap_p)
+    let sent_live = SpikeProbe {}
+    let sent_live_a: u64 = spike_probe_addr(sent_live)
+    assert green_test_spawn_on_helper(k, sent_live_a, || -> () {
+        let w: u64 = std.rt.atomic_load_at<u64>(hk + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
+        std.rt.atomic_store_at<u64>(snap_a, w, std.sync.Ordering.Release)
+    })
+    green_test_wait_live_zero(sent_live_a)
+    let base_w: u64 = std.rt.atomic_load_at<u64>(snap_a, std.sync.Ordering.Acquire)
+    green_test_wait_u64_ge(hk + GSCHED_IDLE_WAITS, base_w + 1u64, timeout_ns)
 }
 
 /// Helper for Test 3 & 4: waits until a `u64` atomic reaches `want`, failing after `timeout_ns`.
@@ -4681,14 +4708,12 @@ priv fn green_test_helper_burst_and_trim(n: u64, hold_extra: bool) -> (u64, u64,
         assert green_test_spawn_on_helper(0u64, live_a, || -> () {
             let _ = std.rt.atomic_fetch_add_at<u64>(arrived_a, 1u64, std.sync.Ordering.AcqRel)
             while std.rt.atomic_load_at<u32>(gate_a, std.sync.Ordering.Acquire) == 0u32 {
-                let _ = green_park_point(gate_a, 0u32, std.sync.Ordering.None)
+                let _ = green_park_point(gate_a, 0u32, std.Option.None)
             }
         })
     }
     green_test_wait_u64_ge(arrived_a, n, 10_000_000_000u64)
-    // Wait for helper 0 to park idle with all `n` tasks parked so slab/map reads are synchronized.
-    let w_peak: u64 = std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
-    // Snapshot peak while parked; also read inside a tiny probe task on helper 0 for owner-only words.
+    // Snapshot peak inside a probe task on helper 0 so owner-only slab count is read safely.
     let peak_slabs_p = SpikeProbe {}
     let peak_slabs_a: u64 = spike_probe_addr(peak_slabs_p)
     let probe_live = SpikeProbe {}
@@ -4699,14 +4724,12 @@ priv fn green_test_helper_burst_and_trim(n: u64, hold_extra: bool) -> (u64, u64,
     green_test_wait_live_zero(probe_live_a)
     let peak_slabs: u64 = std.rt.atomic_load_at<u64>(peak_slabs_a, std.sync.Ordering.Acquire)
     let peak_map: u64 = std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire)
-    let _ = w_peak
 
-    let waits_before: u64 = std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
     std.rt.atomic_store_at<u32>(gate_a, 1u32, std.sync.Ordering.Release)
     green_wake_u32(gate_a, true)
     green_test_wait_live_zero(live_a)
-    // Wait until helper 0 reaches its next idle wait (where `green_slabs_trim` runs).
-    green_test_wait_u64_ge(h0 + GSCHED_IDLE_WAITS, waits_before + 1u64, 10_000_000_000u64)
+    // Sentinel proves helper 0 reached an idle wait strictly AFTER all `n` tasks finished.
+    green_test_wait_helper_idle_after(0u64, 10_000_000_000u64)
 
     let after_slabs_p = SpikeProbe {}
     let after_slabs_a: u64 = spike_probe_addr(after_slabs_p)
@@ -4728,11 +4751,10 @@ priv fn green_test_helper_burst_and_trim(n: u64, hold_extra: bool) -> (u64, u64,
     let after_map: u64 = std.rt.atomic_load_at<u64>(page + GREEN_MAP_USED_OFF, std.sync.Ordering.Acquire)
 
     if hold_extra {
-        let waits2: u64 = std.rt.atomic_load_at<u64>(h0 + GSCHED_IDLE_WAITS, std.sync.Ordering.Acquire)
         std.rt.atomic_store_at<u32>(extra_gate_a, 1u32, std.sync.Ordering.Release)
         green_wake_u32(extra_gate_a, true)
         green_test_wait_live_zero(extra_live_a)
-        green_test_wait_u64_ge(h0 + GSCHED_IDLE_WAITS, waits2 + 1u64, 10_000_000_000u64)
+        green_test_wait_helper_idle_after(0u64, 10_000_000_000u64)
     }
     (peak_slabs, peak_map, after_slabs, after_map)
 }
@@ -5006,12 +5028,15 @@ test "green spread: spawn_each_on threads, shares, join, sibling progress, count
                 }
                 assert green_test_proc_threads() == threads_before
 
-                // Masked defer after scope cancel still runs every loop and joins.
+                // Masked defer after scope cancel still runs every loop and joins (both count > 1 and count == 1).
                 let defer_ran = std.sync.Atomic<u64>.new(0u64)
                 let dc: Vec<std.sync.Atomic<u64>> = [
                     std.sync.Atomic<u64>.new(0u64), std.sync.Atomic<u64>.new(0u64),
                     std.sync.Atomic<u64>.new(0u64), std.sync.Atomic<u64>.new(0u64),
                 ]
+                let defer1_ran = std.sync.Atomic<u64>.new(0u64)
+                let d1_given = std.sync.Atomic<u64>.new(0u64)
+                let precancel1_next = std.sync.Atomic<u64>.new(0u64)
                 scope {
                     let inner_tok = std.tasks.scope_token()
                     defer {
@@ -5021,10 +5046,34 @@ test "green spread: spawn_each_on threads, shares, join, sibling progress, count
                             |move _x: u64| -> () {},
                             |_x: u64| -> () { let _ = defer_ran.fetch_add(1u64, std.sync.Ordering.AcqRel) },
                         )
+                        std.rt.spawn_each_on<u64>(
+                            1u64, handlers, 1u64,
+                            || -> Option<u64> {
+                                if d1_given.fetch_add(1u64, std.sync.Ordering.AcqRel) == 0u64 { .Some(1u64) } else { .None }
+                            },
+                            |move _x: u64| -> () {},
+                            |_x: u64| -> () { let _ = defer1_ran.fetch_add(1u64, std.sync.Ordering.AcqRel) },
+                        )
+                        // Both context and mark restored after spawn_each_single inside defer.
+                        assert std.rt.green_spread() == 0u64
+                        assert std.rt.exchange_scope(.None).is_cancelled()
                     }
                     inner_tok.cancel()
+                    // Ordinary unmasked pre-cancelled count-1 call still refuses next.
+                    std.rt.spawn_each_on<u64>(
+                        1u64, handlers, 1u64,
+                        || -> Option<u64> {
+                            let _ = precancel1_next.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            .Some(1u64)
+                        },
+                        |move _x: u64| -> () {},
+                        |_x: u64| -> () {},
+                    )
                 }
                 assert defer_ran.load(std.sync.Ordering.Acquire) == 4u64
+                assert defer1_ran.load(std.sync.Ordering.Acquire) == 1u64
+                assert precancel1_next.load(std.sync.Ordering.Acquire) == 0u64
+                assert std.rt.green_spread() == 0u64
             }
         }
     })
@@ -5110,15 +5159,16 @@ test "green spread: tasks of one carrier really take turns (plan test 5)" {
                         assert std.rt.carrier_slot() == 1u64
                         if item == 1u64 {
                             tid1.store(pool_tid(), std.sync.Ordering.Release)
-                            flag.wait()
+                            assert flag.wait_timeout(5_000_000_000u64)
                         } else {
                             tid2.store(pool_tid(), std.sync.Ordering.Release)
-                            flag.set()
+                            flag.notify_all()
                         }
                     },
                 )
             }
         }
+        std.sync.WaitFlag.close(move flag)
         assert tid1.load(std.sync.Ordering.Acquire) != 0u64
         assert tid1.load(std.sync.Ordering.Acquire) == tid2.load(std.sync.Ordering.Acquire)
         assert fin1.load(std.sync.Ordering.Acquire) == 1u64
@@ -5242,47 +5292,53 @@ test "green spread: cancel before start, while waiting in channel/sleep/socket, 
         let page: u64 = pool_page()
 
         // 7a. Cancel from an independent thread in the pre-push pause before first helper push
-        // (loop 0 is queued locally and cannot have run yet). Assert 0 next calls and clean join.
+        // (loop 0 is queued locally and cannot have run yet). Separate uncancelled `live_handlers`
+        // ensures loops only stop through `dispatch` ancestry from the cancelled parent scope.
         let hook: u64 = rt_alloc(16u64)
         for off in [0u64, 4u64, 8u64, 12u64] {
             std.rt.atomic_store_at<u32>(hook + off, 0u32, std.sync.Ordering.Relaxed)
         }
         let next_calls = std.sync.Atomic<u64>.new(0u64)
-        let tok_ch = std.sync.Channel.new<std.tasks.CancelToken>(1u64)
+        let killer_hit = std.sync.Atomic<u64>.new(0u64)
         provide { std.rt.OffPoolTasks } {
             scope {
-                let killer = fork {
-                    let tok = try { tok_ch.recv()? } catch { _ => return () }
-                    while std.rt.atomic_load_at<u32>(hook + 0u64, std.sync.Ordering.Acquire) == 0u32 {
-                        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+                let live_handlers = std.tasks.scope_token()
+                scope {
+                    let parent_tok = std.tasks.scope_token()
+                    let killer = fork {
+                        let deadline: u64 = std.rt.monotonic_ns() + 5_000_000_000u64
+                        while std.rt.atomic_load_at<u32>(hook + 0u64, std.sync.Ordering.Acquire) == 0u32 {
+                            assert std.rt.monotonic_ns() < deadline
+                            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+                        }
+                        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_SPAWN_HOOK_OFF, 0u64, std.sync.Ordering.SeqCst)
+                        parent_tok.cancel()
+                        killer_hit.store(1u64, std.sync.Ordering.Release)
+                        std.rt.atomic_store_at<u32>(hook + 12u64, 1u32, std.sync.Ordering.Release)
+                        std.rt.atomic_store_at<u32>(hook + 4u64, 1u32, std.sync.Ordering.Release)
                     }
-                    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_SPAWN_HOOK_OFF, 0u64, std.sync.Ordering.SeqCst)
-                    tok.cancel()
-                    std.rt.atomic_store_at<u32>(hook + 12u64, 1u32, std.sync.Ordering.Release)
-                    std.rt.atomic_store_at<u32>(hook + 4u64, 1u32, std.sync.Ordering.Release)
-                }
-                provide { std.tasks.Tasks = std.tasks.GreenTasks } {
-                    scope {
-                        let outer_tok = std.tasks.scope_token()
-                        assert std.rt.carriers() == 4u64
-                        let _ = tok_ch.send(outer_tok)
-                        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_SPAWN_HOOK_OFF, hook, std.sync.Ordering.SeqCst)
-                        std.rt.spawn_each_on<u64>(
-                            4u64, outer_tok, 8u64,
-                            || -> Option<u64> {
-                                let _ = next_calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
-                                .None
-                            },
-                            |move _x: u64| -> () {},
-                            |_x: u64| -> () {},
-                        )
+                    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+                        scope {
+                            assert std.rt.carriers() == 4u64
+                            std.rt.atomic_store_at<u64>(page + GREEN_FAULT_SPAWN_HOOK_OFF, hook, std.sync.Ordering.SeqCst)
+                            std.rt.spawn_each_on<u64>(
+                                4u64, live_handlers, 8u64,
+                                || -> Option<u64> {
+                                    let _ = next_calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                    .None
+                                },
+                                |move _x: u64| -> () {},
+                                |_x: u64| -> () {},
+                            )
+                        }
                     }
+                    killer.join_ok()
                 }
-                killer.join_ok()
+                assert !live_handlers.is_cancelled()
             }
         }
-        tok_ch.release()
         rt_free(hook)
+        assert killer_hit.load(std.sync.Ordering.Acquire) == 1u64
         assert next_calls.load(std.sync.Ordering.Acquire) == 0u64
 
         // 7b(i). Cancel while every loop's next waits on Channel.recv.
@@ -5340,56 +5396,79 @@ test "green spread: cancel before start, while waiting in channel/sleep/socket, 
             assert std.rt.monotonic_ns() - t0 < 2_000_000_000u64
         }
 
-        // 7b(iii). Cancel while every loop's next waits in a TCP socket read; no descriptor leaked.
-        let fds_before: u64 = green_test_open_fds()
+        // 7b(iii). Cancel while every loop's next waits in a TCP socket read; verify ECANCELED
+        // on every carrier and no descriptor leaked (warm all 4 pollers in pass 0, compare on pass 1).
         provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Net.Live } {
-            let listeners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
-            let servers: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
-            let clients: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
-            for _ in 0u64..4u64 {
-                let l = try {
-                    std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
-                } catch { _ => { assert false; return () } }
-                let addr = try { std.sys.Net.local_addr(l)? } catch { _ => { assert false; return () } }
-                let c = try { std.sys.Net.connect(addr)? } catch { _ => { assert false; return () } }
-                let s = try { std.sys.Net.accept(l)? } catch { _ => { assert false; return () } }
-                listeners.push(move l)
-                clients.push(move c)
-                servers.push(move s)
-            }
-            let waiting = std.sync.Atomic<u64>.new(0u64)
-            let t0: u64 = std.rt.monotonic_ns()
-            scope {
-                let outer_tok = std.tasks.scope_token()
-                let canceler = fork {
-                    while waiting.load(std.sync.Ordering.Acquire) < 4u64 {
-                        let _ = std.tasks.sleep(1_000_000u64)
-                    }
-                    let _ = std.tasks.sleep(5_000_000u64)
-                    outer_tok.cancel()
+            let fds_before: u64 = 0u64
+            for pass in 0u64..2u64 {
+                if pass == 1u64 {
+                    fds_before = green_test_open_fds()
                 }
-                std.rt.spawn_each_on<u64>(
-                    4u64, outer_tok, 4u64,
-                    || -> Option<u64> {
-                        let idx: u64 = std.rt.carrier_slot()
-                        let _ = waiting.fetch_add(1u64, std.sync.Ordering.AcqRel)
-                        let buf: [u8; 8] = [0u8; 8]
-                        let _ = try std.sys.Net.recv(servers[idx], mut buf)
-                        .None
-                    },
-                    |move _x: u64| -> () {},
-                    |_x: u64| -> () {},
-                )
-                canceler.join_ok()
+                let listeners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                let servers: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                let clients: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 }
+                for _ in 0u64..4u64 {
+                    let l = try {
+                        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), lopts)?
+                    } catch { _ => { assert false; return () } }
+                    let port: u16 = try { std.sys.Net.local_port(l)? } catch { _ => { assert false; return () } }
+                    let c = try {
+                        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.Option.None)?
+                    } catch { _ => { assert false; return () } }
+                    let s = try { std.sys.Net.accept(l)? } catch { _ => { assert false; return () } }
+                    listeners.push(move l)
+                    clients.push(move c)
+                    servers.push(move s)
+                }
+                let waiting = std.sync.Atomic<u64>.new(0u64)
+                let ecanceled = std.sync.Atomic<u64>.new(0u64)
+                let t0: u64 = std.rt.monotonic_ns()
+                scope {
+                    let outer_tok = std.tasks.scope_token()
+                    let canceler = fork {
+                        while waiting.load(std.sync.Ordering.Acquire) < 4u64 {
+                            let _ = std.tasks.sleep(1_000_000u64)
+                        }
+                        let _ = std.tasks.sleep(5_000_000u64)
+                        outer_tok.cancel()
+                    }
+                    std.rt.spawn_each_on<u64>(
+                        4u64, outer_tok, 4u64,
+                        || -> Option<u64> {
+                            let idx: u64 = std.rt.carrier_slot()
+                            let _ = waiting.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+                            let got_cancel: bool = try {
+                                let _ = std.sys.Net.recv_upto(servers[idx], mut rx, 8u64)?
+                                false
+                            } catch {
+                                std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } => code == std.os.ECANCELED,
+                                _ => false,
+                            }
+                            if got_cancel {
+                                let _ = ecanceled.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                            .None
+                        },
+                        |move _x: u64| -> () {},
+                        |_x: u64| -> () {},
+                    )
+                    canceler.join_ok()
+                }
+                assert std.rt.monotonic_ns() - t0 < 2_000_000_000u64
+                assert ecanceled.load(std.sync.Ordering.Acquire) == 4u64
+                for fd in move servers { std.sys.Net.close_quiet(move fd) }
+                for fd in move clients { std.sys.Net.close_quiet(move fd) }
+                for fd in move listeners { std.sys.Net.close_quiet(move fd) }
+                if pass == 1u64 {
+                    assert green_test_open_fds() == fds_before
+                }
             }
-            assert std.rt.monotonic_ns() - t0 < 2_000_000_000u64
-            for fd in move servers { std.sys.Net.close_quiet(move fd) }
-            for fd in move clients { std.sys.Net.close_quiet(move fd) }
-            for fd in move listeners { std.sys.Net.close_quiet(move fd) }
         }
-        assert green_test_open_fds() == fds_before
 
-        // 7c. Cancelling `handlers` alone reaches running items on every carrier.
+        // 7c. Cancelling `handlers` alone (with caller context outside `handlers`) reaches running
+        // items on every carrier while leaving the caller scope uncancelled.
         provide { std.tasks.Tasks = std.tasks.GreenTasks } {
             let counts: Vec<std.sync.Atomic<u64>> = [
                 std.sync.Atomic<u64>.new(0u64), std.sync.Atomic<u64>.new(0u64),
@@ -5398,8 +5477,11 @@ test "green spread: cancel before start, while waiting in channel/sleep/socket, 
             let in_run = std.sync.Atomic<u64>.new(0u64)
             let saw_cancel = std.sync.Atomic<u64>.new(0u64)
             scope {
-                let h_tok = std.tasks.scope_token()
+                let caller_tok = std.tasks.scope_token()
                 scope {
+                    let h_tok = std.tasks.scope_token()
+                    let saved_ctx = std.rt.exchange_scope(.Some(caller_tok))
+                    defer { let _ = std.rt.exchange_scope(.Some(saved_ctx)) }
                     let killer = fork {
                         while in_run.load(std.sync.Ordering.Acquire) < 4u64 {
                             let _ = std.tasks.sleep(1_000_000u64)
@@ -5420,6 +5502,8 @@ test "green spread: cancel before start, while waiting in channel/sleep/socket, 
                         },
                     )
                     killer.join_ok()
+                    assert !caller_tok.is_cancelled()
+                    assert h_tok.is_cancelled()
                 }
             }
             assert saw_cancel.load(std.sync.Ordering.Acquire) == 4u64
@@ -5449,7 +5533,7 @@ test "green spread: hub locks under concurrent cancel and retirement across carr
                         while lined_up.load(std.sync.Ordering.Acquire) < 4u64 {
                             let _ = std.tasks.sleep(500_000u64)
                         }
-                        release.set()
+                        release.notify_all()
                         parent_tok.cancel()
                     }
                     std.rt.spawn_each_on<u64>(
@@ -5460,12 +5544,13 @@ test "green spread: hub locks under concurrent cancel and retirement across carr
                             // Arm a cancellable wait so this item's hub links into parent_tok's hub.
                             let _ = std.tasks.sleep(1_000u64)
                             let _ = lined_up.fetch_add(1u64, std.sync.Ordering.AcqRel)
-                            release.wait()
+                            assert release.wait_timeout(5_000_000_000u64)
                             let _ = std.tasks.sleep(100_000u64)
                         },
                     )
                     racer.join_ok()
                 }
+                std.sync.WaitFlag.close(move release)
             }
         }
     })
