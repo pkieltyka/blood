@@ -1308,8 +1308,9 @@ test "green_offload 6: cap 1 refuses inside OffPoolTasks and avoids hang behind 
 test "green_offload 7: reclaims unrun job at claim deadline when starting worker dies despite repeated completion wakes, busy sibling, or frozen clock" {
     if !rtb_green_ok() { return }
 
-    // 7a. Busy sibling continuously wakes all completion words every 1.5 ms until done.
-    //     If each wake reset the 10 ms claim deadline, green_offload would never return before alarm.
+    // 7a. Busy sibling continuously wakes all completion words until done (immediately for the
+    //     first 16 yields so even a heavily loaded host delivers repeated wakes before 10 ms, then
+    //     every 1 ms so a bug that resets the claim deadline never finishes before the alarm).
     let (st, report) = rtb_green_child_report(|| -> () {
         rtb_alarm(5u32);
         rtb_child_fresh_rt();
@@ -1322,14 +1323,15 @@ test "green_offload 7: reclaims unrun job at claim deadline when starting worker
                 let wake_count = std.sync.Atomic.new<u64>(0u64);
                 let job_ran = std.sync.Atomic.new<u64>(0u64);
                 let sib = fork {
-                    let next_wake: u64 = std.rt.monotonic_ns() + 1_500_000u64;
+                    let next_wake: u64 = 0u64;
                     while done.load(std.sync.Ordering.Acquire) == 0u64 {
                         let _ = sib_ticks.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                        let wc: u64 = wake_count.load(std.sync.Ordering.Relaxed);
                         let now: u64 = std.rt.monotonic_ns();
-                        if now >= next_wake {
+                        if wc < 16u64 || now >= next_wake {
                             rtb_wake_all_comp_words(page);
                             let _ = wake_count.fetch_add(1u64, std.sync.Ordering.Release);
-                            next_wake = now + 1_500_000u64
+                            next_wake = now + 1_000_000u64
                         }
                         let _ = green_yield()
                     }
@@ -1822,7 +1824,13 @@ test "green_offload 13: Dns.Live.resolve handles localhost, numeric hosts, busy 
                 };
                 assert bad_ok
 
-                // With the sole worker held busy at cap 1, Dns.Live.resolve falls back to direct and succeeds.
+                // Wait until the earlier lookup's worker is parked idle before saturating cap 1,
+                // then hold that sole worker busy and confirm Dns.Live.resolve falls back to direct.
+                let wait_idle_t0: u64 = std.rt.monotonic_ns();
+                while blocking_counts() != (1u64, 1u64, 0u64) && std.rt.monotonic_ns() - wait_idle_t0 < 3_000_000_000u64 {
+                    let _ = try std.tasks.sleep(std.time.millis(1))
+                }
+                assert blocking_counts() == (1u64, 1u64, 0u64)
                 let entered = std.sync.Atomic.new<u64>(0u64);
                 let gate = std.sync.Atomic.new<u64>(0u64);
                 let busy = fork {
