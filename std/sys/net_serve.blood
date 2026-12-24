@@ -321,7 +321,7 @@ priv fn serve_listeners(
     let me = std.perf.thread_id()
     let (close_on_exit, result): (bool, Option<std.sys.IoError>) = scope {
         if std.rt.carriers() < count {
-            (false, Option.Some(std.sys.io(std.sys.IoKind.Invalid, "")))
+            (false, Option.Some(std.sys.io(std.sys.IoKind.Invalid, "fewer carriers than listeners")))
         } else if listeners.claimed.swap(1u64, std.sync.Ordering.AcqRel) != 0u64 {
             (false, Option.Some(std.sys.io(std.sys.IoKind.Invalid, "these listeners were served already")))
         } else {

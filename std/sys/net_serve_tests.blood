@@ -2356,7 +2356,7 @@ test "serve: Listeners.serve from fewer carriers fails Invalid and leaves listen
                         ls.serve(std.time.Duration { ns: 0 }) { c => sv_echo(c) }?
                         false
                     } catch {
-                        std.sys.IoError { kind, .. } => kind is .Invalid,
+                        std.sys.IoError { kind, path } => (kind is .Invalid) && path == "fewer carriers than listeners",
                     }
                     if got_invalid { inner_refused.store(1u64, std.sync.Ordering.Release) }
                     sv_echo(conn)
@@ -2635,5 +2635,38 @@ test "serve: documented Listeners serve_and_tell example serves clients and clos
         std.sync.WaitFlag.close(move stop2)
         assert std.sync.Atomic.into_inner(move listen_failed) == 1u64
         assert std.sync.Atomic.into_inner(move saw_closed) == 1u64
+    }
+}
+
+test "serve: Listeners listen, serve, and close work under PoolTasks" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live } {
+        if std.rt.pool_detached_cap() < 3u64 {
+            if std.os.target_os() < 2u8 {
+                provide { std.os.Libc } { std.os.write_stderr("skip std.sys.net_serve_tests (Listeners PoolTasks): pool_detached_cap() < 3\n") }
+            }
+            return
+        }
+        let ls = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 16u64)?
+        let port: u16 = ls.port
+        assert port > 0u16 && ls.slots.len() == 1u64
+        let cli_ok = std.sync.Atomic.new(0u64)
+        let res: Result<(), std.sys.IoError> = scope {
+            let server = std.tasks.scope_token()
+            let client = fork {
+                if sv_client(port, 42u8) { cli_ok.store(1u64, std.sync.Ordering.Release) }
+                server.cancel()
+            }
+            let r: Result<(), std.sys.IoError> = try {
+                ls.serve(std.time.seconds(2)) { conn => sv_echo(conn) }?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+            server.cancel()
+            client.join_ok()
+            r
+        }
+        std.sys.Listeners.close(move ls)
+        res?
+        assert std.sync.Atomic.into_inner(move cli_ok) == 1u64
+        assert sv_port_free(port)
     }
 }
