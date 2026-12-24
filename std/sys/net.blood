@@ -500,10 +500,18 @@ priv fn net_fd_block_state(raw: i32) -> (FdBlockState, i32) {
 /// goes straight to the kernel syscall. A concurrent `set_nonblocking(fd, false)` from another thread
 /// between the check and the syscall can still let that call block without a handoff.
 priv fn net_enter_blocking_fd_state(raw: i32) -> (Option<std.rt.BlockToken>, FdBlockState, i32) {
+    net_enter_blocking_known(raw, .None)
+}
+
+/// [[net_enter_blocking_fd_state]] for a caller that may have read `raw`'s mode in this call already.
+priv fn net_enter_blocking_known(raw: i32, known: Option<(FdBlockState, i32)>) -> (Option<std.rt.BlockToken>, FdBlockState, i32) {
     if raw < 0i32 || std.os.target() is .Wasm || !net_wait_is_watched() {
         return (Option.None, FdBlockState.Unknown, 0i32)
     }
-    let (bstate, fl) = net_fd_block_state(raw);
+    let (bstate, fl) = match known {
+        .Some(read) => read,
+        .None => net_fd_block_state(raw),
+    }
     if bstate is .NonBlocking {
         return (Option.None, bstate, fl)
     }
@@ -593,13 +601,19 @@ priv fn net_green_ready(raw: i32, dir: u32, end_ns: Option<u64>) -> bool fails {
 /// Runs `take`, which accepts from the blocking listener `raw`, on a Linux green carrier without an
 /// `enter_blocking` bracket: temporarily sets `O_NONBLOCK` around each try, restores blocking mode
 /// unconditionally before returning, failing, or waiting, and waits on the carrier with `SO_RCVTIMEO` on
-/// `EAGAIN`. Returns `.None` when there is no carrier to wait on.
-priv fn net_green_accept_loop(raw: i32, take: () -> Result<std.os.Fd, std.os.Errno>) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
+/// `EAGAIN`. `blocking_flags` are the flags of `raw` that the caller has just read, without `O_NONBLOCK`. The
+/// restore reads them again, so that a flag another thread sets during the try survives. Returns `.None`
+/// when there is no carrier to wait on.
+priv fn net_green_accept_loop(raw: i32, blocking_flags: i32, take: () -> Result<std.os.Fd, std.os.Errno>) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
     let end_ns: Option<u64> = .None
     let asked = false
+    let flags: Option<i32> = .Some(blocking_flags)
     loop {
         let got: Result<std.os.Fd, std.os.Errno> = {
-            std.os.fcntl_nonblocking(raw, true)?
+            match flags {
+                .Some(fl) => fcntl_put_flags(raw, fl | std.os.O_NONBLOCK)?,
+                .None => std.os.fcntl_nonblocking(raw, true)?,
+            }
             defer { let _ = try std.os.fcntl_nonblocking(raw, false) }
             take()
         }
@@ -613,8 +627,10 @@ priv fn net_green_accept_loop(raw: i32, take: () -> Result<std.os.Fd, std.os.Err
         }
         if !net_green_ready(raw, std.rt.GREEN_IO_READ, end_ns)? { break .None }
         // Read the mode again after the wait, so that a sibling's `set_nonblocking(true)` survives.
-        let (bstate, _) = net_fd_block_state(raw)
+        let (bstate, fl) = net_fd_block_state(raw)
         if bstate is .NonBlocking { break .Some(take()?) }
+        // The flags of a read that failed are no flags.
+        flags = if bstate is .Blocking { .Some(fl) } else { .None }
     }
 }
 
@@ -663,14 +679,16 @@ priv fn net_accept_end_ns(raw: i32, os: std.os.Os) -> Option<u64> needs { std.os
 priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, std.os.Errno>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     let raw = listener.borrow().raw_fd()
     if std.os.linux() { std.rt.green_io_tick() }
+    let known: Option<(FdBlockState, i32)> = .None
     if net_green_on_linux() {
-        let (bstate, _) = net_fd_block_state(raw)
+        let (bstate, fl) = net_fd_block_state(raw)
+        known = .Some((bstate, fl))
         if bstate is .Blocking {
-            let accepted = net_green_accept_loop(raw) { take() }?
+            let accepted = net_green_accept_loop(raw, fl) { take() }?
             if move accepted is .Some(client) { return move client }
         }
     }
-    let (blk, bstate, _) = net_enter_blocking_fd_state(raw)
+    let (blk, bstate, _) = net_enter_blocking_known(raw, known)
     let tok = net_token_or_none(blk)
     defer std.rt.exit_blocking(tok)
     if blk is .Some(_) && bstate is .Blocking && net_wait_is_sliced() {
