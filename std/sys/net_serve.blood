@@ -124,11 +124,13 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 ///   listener you opened yourself, use [[std.sys.Net.serve_each]] on one core.
 /// - **Refused layers.** Fails `IoKind.Invalid` before opening a listener under VM fibers, inside a
 ///   recoverable `@export`, on the serial [[std.tasks.Tasks.Deterministic]] layer, and under
-///   [[std.tasks.PoolTasks]] (or `GreenTasks` running on it) when fewer than two detached pool
-///   workers besides the caller are available or can start, even with a zero grace time. If the
-///   helper task is still forced inline after the listeners open, `serve` closes the listeners and
-///   returns `IoKind.Invalid`. The room check runs only at the start; other pool jobs can still use
-///   up the threads later.
+///   [[std.tasks.PoolTasks]] (or `GreenTasks` running on it; under [[std.rt.OffPoolTasks]] the
+///   check counts the compute pool too) when the pool's configured size cannot hold two detached
+///   workers besides the caller, even with a zero grace time. If the helper task is still forced
+///   inline after the listeners open, `serve` closes the listeners and returns `IoKind.Invalid`.
+///   Under `PoolTasks`, a server needs two threads for itself; other jobs that hold the pool's
+///   threads (a `stopper`, for example) need their own on top, otherwise clients wait (with
+///   `GreenTasks` on green threads this does not arise).
 /// - **Slow clients, order, traps.** See [[std.sys.Net.serve_each]].
 /// - **Tested** on Linux only.
 pub fn std.sys.Net.serve(
@@ -143,9 +145,9 @@ pub fn std.sys.Net.serve(
     }
     let grace_ns: u64 = if grace.ns > 0 { grace.ns.to_u64() } else { 0u64 }
     let result: Option<std.sys.IoError> = scope {
-        // Counts the compute pool (also under `OffPoolTasks`, giving `Invalid` if that pool is full).
-        if !std.rt.green_on_carrier() && std.rt.pool_detached_room() < 2u64 {
-            Option.Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs room for two detached workers besides the caller"))
+        // Checks the compute pool's configured capacity (also under `OffPoolTasks`).
+        if !std.rt.green_on_carrier() && std.rt.pool_detached_cap() < 2u64 {
+            Option.Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs capacity for two detached workers besides the caller"))
         } else if serve_fork_is_inline() {
             Option.Some(std.sys.io(std.sys.IoKind.Invalid, "Tasks.fork runs inline"))
         } else {
@@ -377,9 +379,11 @@ priv fn serve_stop(
 ///   process. The time runs from the cancel only: after an accept error the handlers finish without a
 ///   limit. It needs a task that runs beside the loop, so `grace` fails `IoKind.Invalid` under
 ///   [[std.tasks.Tasks.Deterministic]], inside an `@export`, under [[std.tasks.PoolTasks]] (or
-///   `GreenTasks` running on it) when fewer than two detached pool workers besides the caller are
-///   available or can start, and when no thread can start. That room check runs only at the start;
-///   other pool jobs can still use up the threads later.
+///   `GreenTasks` running on it; under [[std.rt.OffPoolTasks]] the check counts the compute pool
+///   too) when the pool's configured size cannot hold two detached workers besides the caller, and
+///   when no thread can start. Under `PoolTasks`, a server with a grace time needs two threads for
+///   itself; other jobs that hold the pool's threads (a `stopper`, for example) need their own on
+///   top, otherwise clients wait (with `GreenTasks` on green threads this does not arise).
 /// - **Stop under [[std.tasks.PoolTasks]],** and under `GreenTasks` where that runs on `PoolTasks`,
 ///   such as on macOS and Windows. A cancel does not wake a blocked accept or `recv`. The
 ///   accept ends with the next connection, which is closed unanswered. To end it without one:
@@ -429,9 +433,9 @@ priv fn serve_grace(listener: std.os.Fd, max_connections: u64, grace_ns: u64, ha
     let inline = std.sync.Atomic.new<u64>(0u64)
     let me = std.perf.thread_id()
     let result: Option<std.sys.IoError> = scope {
-        // Counts the compute pool (also under `OffPoolTasks`, giving `Invalid` if that pool is full).
-        if !std.rt.green_on_carrier() && std.rt.pool_detached_room() < 2u64 {
-            .Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs room for two detached workers besides the caller"))
+        // Checks the compute pool's configured capacity (also under `OffPoolTasks`).
+        if !std.rt.green_on_carrier() && std.rt.pool_detached_cap() < 2u64 {
+            .Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs capacity for two detached workers besides the caller"))
         } else {
             let helper = fork { serve_hard_stop(hard, grace_ns, me, forked, inline, began, ended) }
             forked.store(1u64, std.sync.Ordering.Release)

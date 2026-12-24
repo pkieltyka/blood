@@ -1435,30 +1435,23 @@ pub fn pool_carrier_limit() -> u64 {
     pool_carrier_limit_on(pool_at(0))
 }
 
-/// Count of detached compute-pool workers besides the calling thread that are currently available
-/// or can still be spawned under `POOL_WIDTH_OFF` and the shared OS-thread budget. Starts the pool
-/// on first use (like [[pool_carrier_limit]]) without queuing work or reserving a budget unit.
+/// Detached compute-pool worker capacity besides slot 0 allowed by `max(POOL_BASE_CAP_OFF,
+/// POOL_WIDTH_OFF)` and the whole shared OS-thread budget (`BLK_BUDGET_OFF`, where `0` means no
+/// limit). Starts the pool on first use (like [[pool_carrier_limit]]) without inspecting busy
+/// workers, queues, or used budget units; returns `0` when the pool does not run.
 @overflow(trap)
-pub fn pool_detached_room() -> u64 {
+pub fn pool_detached_cap() -> u64 {
     if !pool_running() { let _ = pool_start() }
     if !pool_running() { return 0u64 }
     let page: u64 = pool_at(0);
     if page == 0u64 { return 0u64 }
-    let width: u64 = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire);
-    let cw: u64 = if width > POOL_MAX_SLOTS { POOL_MAX_SLOTS } else { width };
-    let spawned: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.Acquire);
-    let lim: u64 = if spawned < cw { spawned } else { cw };
-    let me: u64 = pool_tid();
-    let avail: u64 = 0u64;
-    for s: u64 in 1u64..lim {
-        if pool_ld(page_tid_at(page, s)) != me && pool_worker_available(page, s) {
-            avail = avail + 1u64;
-        }
-    }
-    let unspawned: u64 = sub_sat_u64(cw, spawned);
-    let budget_room: u64 = shared_budget_room_on(page);
-    let can_spawn: u64 = if unspawned < budget_room { unspawned } else { budget_room };
-    avail + can_spawn
+    let w: u64 = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire);
+    let base: u64 = std.rt.atomic_load_at<u64>(page + POOL_BASE_CAP_OFF, std.sync.Ordering.Acquire);
+    let cap: u64 = if base > w { base } else { w };
+    let cw: u64 = if cap > POOL_MAX_SLOTS { POOL_MAX_SLOTS } else { cap };
+    let budget: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.SeqCst);
+    let total: u64 = if budget == 0u64 || budget > cw { cw } else { budget };
+    sub_sat_u64(total, 1u64)
 }
 
 /// Effective runnable-token target on running `page`, clamped by live (non-dead) carrier capacity.

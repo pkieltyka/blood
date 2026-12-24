@@ -707,14 +707,28 @@ priv fn sv_rt_seed_budget(budget: u64) -> u64 {
     page
 }
 
-/// Shrinks `POOL_WIDTH_OFF` on the running compute pool in a forked test child (to simulate a full
-/// compute pool while leaving the shared OS-thread budget free for other layers).
-priv fn sv_rt_shrink_pool_width(width: u64) {
-    let _ = pool_detached_room()
+/// Shrinks both `POOL_WIDTH_OFF` and `POOL_BASE_CAP_OFF` on the running compute pool in a forked
+/// test child (to simulate a compute pool whose configured size is below 3).
+priv fn sv_rt_shrink_pool_caps(width: u64) {
+    let _ = pool_detached_cap()
     let page: u64 = pool_at(0u64)
     if page != 0u64 {
         std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, width, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(page + POOL_BASE_CAP_OFF, width, std.sync.Ordering.SeqCst)
     }
+}
+
+/// Simulates a pool whose `POOL_WIDTH_OFF` was lowered to `1` after a failed thread start while
+/// keeping `POOL_BASE_CAP_OFF >= 3` and arming a past retry timestamp so the next fork recovers.
+priv fn sv_rt_lower_width_recoverable() -> bool {
+    let _ = pool_detached_cap()
+    let page: u64 = pool_at(0u64)
+    if page == 0u64 { return false }
+    let base: u64 = std.rt.atomic_load_at<u64>(page + POOL_BASE_CAP_OFF, std.sync.Ordering.Acquire)
+    if base < 3u64 { return false }
+    std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 1u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, 1u64, std.sync.Ordering.SeqCst)
+    pool_spawn_may_recover(page) && pool_detached_cap() >= 2u64
 }
 
 namespace std;
@@ -1793,8 +1807,12 @@ priv fn sv_budget_child_serve(w_fd: i32, use_serve_each: bool, grace_ns: i64, st
 /// and verifies a full echo reply before the child's handler cancels the server.
 /// `mode`: 0 = PoolTasks `Net.serve`, 1 = PoolTasks `serve_each`,
 ///         2 = top-level GreenTasks `Net.serve`, 3 = top-level GreenTasks `serve_each`,
-///         4 = OffPoolTasks `Net.serve` (compute pool shrunk to width 1),
-///         5 = OffPoolTasks `serve_each` (compute pool shrunk to width 1).
+///         4 = OffPoolTasks `Net.serve` (compute pool caps shrunk to 1),
+///         5 = OffPoolTasks `serve_each` (compute pool caps shrunk to 1),
+///         6 = PoolTasks `Net.serve` after lowered width with recoverable base cap,
+///         7 = PoolTasks `serve_each` after lowered width with recoverable base cap,
+///         8 = PoolTasks `Net.serve` on a normal-size busy pool (2 workers held busy),
+///         9 = PoolTasks `serve_each` on a normal-size busy pool (2 workers held busy).
 priv fn sv_run_budget_child(mode: u64, budget: u64, limit: u64, grace_ns: i64) -> (i32, bool, u16)
     needs { std.os.Libc, std.test.TrapChild, std.sys.Net }
     fails { std.os.Errno }
@@ -1841,10 +1859,10 @@ priv fn sv_run_budget_child(mode: u64, budget: u64, limit: u64, grace_ns: i64) -
                     }
                 }
             }
-        } else {
-            // Shrink compute-pool width to 1 (0 detached workers available), then serve under OffPoolTasks.
-            std.rt.sv_rt_shrink_pool_width(1u64)
-            if std.rt.pool_detached_room() != 0u64 {
+        } else if mode == 4u64 || mode == 5u64 {
+            // Shrink both compute-pool caps to 1 (0 detached capacity), then serve under OffPoolTasks.
+            std.rt.sv_rt_shrink_pool_caps(1u64)
+            if std.rt.pool_detached_cap() != 0u64 {
                 31i32
             } else {
                 provide { std.rt.OffPoolTasks } {
@@ -1852,6 +1870,50 @@ priv fn sv_run_budget_child(mode: u64, budget: u64, limit: u64, grace_ns: i64) -
                         let stop = std.tasks.scope_token()
                         sv_budget_child_serve(fds.write, use_each, grace_ns, stop)
                     }
+                }
+            }
+        } else if mode == 6u64 || mode == 7u64 {
+            // Lower POOL_WIDTH_OFF to 1 with POOL_BASE_CAP_OFF kept and retry time elapsed: must recover and serve.
+            if !std.rt.sv_rt_lower_width_recoverable() {
+                32i32
+            } else {
+                provide { std.tasks.PoolTasks } {
+                    scope {
+                        let stop = std.tasks.scope_token()
+                        sv_budget_child_serve(fds.write, use_each, grace_ns, stop)
+                    }
+                }
+            }
+        } else {
+            // Normal-size pool with two workers held busy in another scope: size check must not refuse it.
+            provide { std.tasks.PoolTasks } {
+                let entered = std.sync.Atomic.new(0u64)
+                let release = std.sync.WaitFlag.new()
+                scope {
+                    let b1 = fork {
+                        let _ = entered.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        let _ = release.wait_timeout(4_000_000_000u64)
+                    }
+                    let b2 = fork {
+                        let _ = entered.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        let _ = release.wait_timeout(4_000_000_000u64)
+                    }
+                    let t_wait = std.rt.monotonic_ns()
+                    while entered.load(std.sync.Ordering.Acquire) < 2u64 && std.rt.monotonic_ns() - t_wait < 2_000_000_000u64 {
+                        sv_ms(1i64)
+                    }
+                    let c = if entered.load(std.sync.Ordering.Acquire) < 2u64 {
+                        33i32
+                    } else {
+                        scope {
+                            let stop = std.tasks.scope_token()
+                            sv_budget_child_serve(fds.write, use_each, grace_ns, stop)
+                        }
+                    }
+                    release.notify_all()
+                    b1.join_ok()
+                    b2.join_ok()
+                    c
                 }
             }
         }
@@ -1904,7 +1966,7 @@ test "serve: PoolTasks budget 2 refuses Net.serve and serve_each with grace, bud
     }
 }
 
-test "serve: GreenTasks at budget 2 is not refused, and OffPoolTasks with a full compute pool returns Invalid" {
+test "serve: GreenTasks at budget 2, lowered-width recovery, busy pool, and small-cap OffPoolTasks" {
     if std.os.target_os() >= 2u8 { return }
     let expect_invalid: i32 = 10i32 << 8i32
     provide { std.sys.Net.Live, std.test.TrapChild, std.os.Libc } {
@@ -1914,9 +1976,20 @@ test "serve: GreenTasks at budget 2 is not refused, and OffPoolTasks with a full
             let (st_ge, cli_ge, p_ge) = sv_run_budget_child(3u64, 2u64, 1u64, 1_000_000_000i64)?
             assert st_ge == 0i32 && cli_ge && p_ge != 0u16
         }
+        // OffPoolTasks with both compute-pool caps shrunk to 1 returns Invalid.
         let (st_os, cli_os, p_os) = sv_run_budget_child(4u64, 16u64, 2u64, 1_000_000_000i64)?
         assert st_os == expect_invalid && !cli_os && p_os == 0u16
         let (st_oe, _, _) = sv_run_budget_child(5u64, 16u64, 2u64, 1_000_000_000i64)?
         assert st_oe == expect_invalid
+        // Lowered POOL_WIDTH_OFF after a failed thread start (recoverable POOL_BASE_CAP_OFF): must serve.
+        let (st_rs, cli_rs, p_rs) = sv_run_budget_child(6u64, 16u64, 1u64, 1_000_000_000i64)?
+        assert st_rs == 0i32 && cli_rs && p_rs != 0u16
+        let (st_re, cli_re, p_re) = sv_run_budget_child(7u64, 16u64, 1u64, 1_000_000_000i64)?
+        assert st_re == 0i32 && cli_re && p_re != 0u16
+        // Normal-size pool with two workers held busy: not refused, serves and stops.
+        let (st_bs, cli_bs, p_bs) = sv_run_budget_child(8u64, 16u64, 2u64, 1_000_000_000i64)?
+        assert st_bs == 0i32 && cli_bs && p_bs != 0u16
+        let (st_be, cli_be, p_be) = sv_run_budget_child(9u64, 16u64, 2u64, 1_000_000_000i64)?
+        assert st_be == 0i32 && cli_be && p_be != 0u16
     }
 }
