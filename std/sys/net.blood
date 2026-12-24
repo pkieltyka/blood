@@ -581,11 +581,11 @@ priv fn net_no_timeout_flag(opt: i32) -> u64 {
     if opt == NET_SO_SNDTIMEO { std.rt.GREEN_FD_NO_SEND_TIMEOUT } else { std.rt.GREEN_FD_NO_RECV_TIMEOUT }
 }
 
-/// Asks the kernel for the socket's limit and remembers "none"; a failed question is not remembered.
+/// Asks the kernel for the socket's limit and remembers a proven "none", nothing else.
 /// `note` is the descriptor's note from before the question, or `.None` to remember nothing.
 priv fn net_ask_end_ns(raw: i32, opt: i32, note: Option<u64>) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
-    let end_ns = net_sock_timeout_end_ns(raw, opt)?
-    if end_ns is .None && note is .Some(seen) { std.rt.green_fd_note_put(raw, seen, net_no_timeout_flag(opt)) }
+    let (end_ns, no_limit) = net_sock_timeout_ask(raw, opt)?
+    if no_limit && note is .Some(seen) { std.rt.green_fd_note_put(raw, seen, net_no_timeout_flag(opt)) }
     end_ns
 }
 
@@ -976,13 +976,15 @@ pub layer std.sys.Net.Live: std.sys.Net {
         } else if (std.os.target() is .Linux | .MacOs) && net_may_nonblock_try() {
             try {
                 provide { std.os.Libc } {
-                    let slice_end = if net_should_cap_green_write(fd.borrow().raw_fd(), end - from > NET_GREEN_WRITE_CAP) {
-                        from + NET_GREEN_WRITE_CAP
-                    } else {
-                        end
-                    }
-                    let slice = tx.view_of()[from..slice_end];
-                    net_try_then_wait(fd, std.os.POLLOUT, 0) { flags => try send_with_flags(fd, slice, std.os.MSG_NOSIGNAL | flags) }?
+                    net_try_then_wait(fd, std.os.POLLOUT, 0) { flags =>
+                        // At each try: a sibling can make the socket non-blocking while this task yields or waits.
+                        let slice_end = if net_should_cap_green_write(fd.borrow().raw_fd(), end - from > NET_GREEN_WRITE_CAP) {
+                            from + NET_GREEN_WRITE_CAP
+                        } else {
+                            end
+                        }
+                        try send_with_flags(fd, tx.view_of()[from..slice_end], std.os.MSG_NOSIGNAL | flags)
+                    }?
                 }
             } catch {
                 std.os.Errno { code } => fail std.sys.io_of(code, ""),
@@ -1013,19 +1015,22 @@ pub layer std.sys.Net.Live: std.sys.Net {
             if net_may_nonblock_try() {
                 try {
                     provide { std.os.Libc } {
-                        let over_cap: bool = a.len > NET_GREEN_WRITE_CAP || b.len > NET_GREEN_WRITE_CAP - a.len;
-                        let (a_cap, b_cap): ([u8], [u8]) = if net_should_cap_green_write(fd.borrow().raw_fd(), over_cap) {
-                            if a.len >= NET_GREEN_WRITE_CAP {
-                                (a[0u64..NET_GREEN_WRITE_CAP], b[0u64..0u64])
+                        net_try_then_wait(fd, std.os.POLLOUT, 0) { flags =>
+                            // At each try, as in `send_from`.
+                            let over_cap: bool = a.len > NET_GREEN_WRITE_CAP || b.len > NET_GREEN_WRITE_CAP - a.len;
+                            let (a_cap, b_cap): ([u8], [u8]) = if net_should_cap_green_write(fd.borrow().raw_fd(), over_cap) {
+                                if a.len >= NET_GREEN_WRITE_CAP {
+                                    (a[0u64..NET_GREEN_WRITE_CAP], b[0u64..0u64])
+                                } else {
+                                    let rem: u64 = NET_GREEN_WRITE_CAP - a.len;
+                                    let b_len: u64 = if b.len > rem { rem } else { b.len };
+                                    (a, b[0u64..b_len])
+                                }
                             } else {
-                                let rem: u64 = NET_GREEN_WRITE_CAP - a.len;
-                                let b_len: u64 = if b.len > rem { rem } else { b.len };
-                                (a, b[0u64..b_len])
-                            }
-                        } else {
-                            (a, b)
-                        };
-                        net_try_then_wait(fd, std.os.POLLOUT, 0) { flags => try send_vectored2_flags(fd.borrow(), a_cap, b_cap, flags) }?
+                                (a, b)
+                            };
+                            try send_vectored2_flags(fd.borrow(), a_cap, b_cap, flags)
+                        }?
                     }
                 } catch {
                     std.os.Errno { code } => fail std.sys.io_of(code, ""),

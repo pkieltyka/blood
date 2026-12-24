@@ -253,8 +253,14 @@ priv const std.NET_SO_TYPE: i32 = match std.os.target() { .Linux => 3i32, .MacOs
 /// (`0.0`) timeout. Unexpected `getsockopt` errors (such as `EPERM` or `EBADF`) fail so an unreadable
 /// timeout never silently turns into an unlimited wait.
 priv fn std.net_sock_timeout_end_ns(raw: i32, opt: i32) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    std.net_sock_timeout_ask(raw, opt)?.0
+}
+
+/// [[std.net_sock_timeout_end_ns]], and whether the socket is known to have no timeout: `true` only when the
+/// kernel answered `0.0`, `false` for every other `.None`.
+priv fn std.net_sock_timeout_ask(raw: i32, opt: i32) -> (Option<u64>, bool) needs { std.os.Libc } fails { std.os.Errno } {
     if raw < 0i32 || std.os.target() is .Windows | .Wasm {
-        return .None
+        return (.None, false)
     }
     let (value, len): (std.os.SockValue, std.os.SockLen) = loop {
         let value: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
@@ -274,37 +280,37 @@ priv fn std.net_sock_timeout_end_ns(raw: i32, opt: i32) -> Option<u64> needs { s
         match got {
             .Done { value: pair } => break pair,
             .Again => continue,
-            .Err { code } => if code == std.os.ENOTSOCK || code == std.os.ENOPROTOOPT || code == std.os.EINVAL { return .None } else { fail std.os.Errno { code } },
+            .Err { code } => if code == std.os.ENOTSOCK || code == std.os.ENOPROTOOPT || code == std.os.EINVAL { return (.None, false) } else { fail std.os.Errno { code } },
         }
     }
     if len.len < 16u32 {
-        return Option.None
+        return (.None, false)
     }
     let s_lo: u32 = std.os.SockValue.load_u32_le(value, 0u64)
     let s_hi: u32 = std.os.SockValue.load_u32_le(value, 4u64)
     if s_hi >= 0x8000_0000u32 {
-        return Option.None
+        return (.None, false)
     }
     let sec: u64 = (s_hi.to_u64() << 32u64) | s_lo.to_u64()
     let u_lo: u32 = std.os.SockValue.load_u32_le(value, 8u64)
     let usec: u64 = if std.os.target() is .Linux {
         let u_hi: u32 = std.os.SockValue.load_u32_le(value, 12u64)
         if u_hi >= 0x8000_0000u32 {
-            return Option.None
+            return (.None, false)
         }
         (u_hi.to_u64() << 32u64) | u_lo.to_u64()
     } else {
         if u_lo >= 0x8000_0000u32 {
-            return Option.None
+            return (.None, false)
         }
         u_lo.to_u64()
     }
     if sec == 0u64 && usec == 0u64 {
-        return Option.None
+        return (.None, true)
     }
     let sec_ns: u64 = if sec > 18_446_744_073u64 { std.u64.MAX } else { sec * 1_000_000_000u64 }
     let usec_ns: u64 = if usec > 18_446_744_073_709_551u64 { std.u64.MAX } else { usec * 1_000u64 }
-    Option.Some(std.rt.add_sat_u64(std.rt.monotonic_ns(), std.rt.add_sat_u64(sec_ns, usec_ns)))
+    (.Some(std.rt.add_sat_u64(std.rt.monotonic_ns(), std.rt.add_sat_u64(sec_ns, usec_ns))), false)
 }
 
 /// Sets the Linux `SO_SNDTIMEO` of socket `raw`, which its `connect` keeps to as well, to `ns` rounded up
