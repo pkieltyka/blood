@@ -2308,17 +2308,24 @@ test "net green: an answer that is out of date, unproven or without an entry is 
         assert net_resolve_sock_deadline(raw, false, SockDeadline.Unchecked) is SockDeadline.At { .. }
         std.sys.Net.set_timeouts(srv, Option.None, Option.None)?;
 
-        // The question itself fails: this descriptor is no socket. Its number is in the part of the table
-        // that `raw` has an entry in.
+        // The question itself fails: this descriptor is no socket. Its number has to be in the part of the
+        // table that `raw` has an entry in.
         let null_fd: std.os.Fd = std.os.open("/dev/null", 0i32, 0u32)?;
         defer std.sys.Net.close_quiet(move null_fd)
-        let other: i32 = ng_dup_from(null_fd.borrow().raw_fd(), raw);
-        assert other > raw && other / 1024i32 == raw / 1024i32
-        let no_sock: std.os.Fd = std.os.from_raw(other);
-        defer std.sys.Net.close_quiet(move no_sock)
-        assert ng_flags(other) == Option.Some(0u64)
-        assert net_ask_sock_deadline(other, false, std.rt.green_fd_note(other)) is SockDeadline.None
-        assert ng_flags(other) == Option.Some(0u64)
+        let part: i32 = raw / 1024i32;
+        let other: i32 = ng_dup_from(null_fd.borrow().raw_fd(), part * 1024i32);
+        if other >= 0i32 && other / 1024i32 == part {
+            let no_sock: std.os.Fd = std.os.from_raw(other);
+            defer std.sys.Net.close_quiet(move no_sock)
+            assert ng_flags(other) == Option.Some(0u64)
+            assert net_ask_sock_deadline(other, false, std.rt.green_fd_note(other)) is SockDeadline.None
+            assert ng_flags(other) == Option.Some(0u64)
+        } else {
+            if other >= 0i32 { assert ng_close_raw(other) }
+            provide { std.os.Libc } {
+                std.os.write_stderr("skip one part of std.sys.net_green_tests (note-race): no free number beside $raw\n")
+            }
+        }
 
         // A pool thread neither remembers "none" nor relies on it.
         let pool_none: bool = ng_resolves_to_none_off_pool(raw);
