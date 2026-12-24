@@ -801,8 +801,9 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
 /// delivered: a cancelled task can take a waiting message and fill free buffer space, so a `send` may have
 /// written part of its bytes. In a scope that is already cancelled a call still waits up to 20 ms before it
 /// fails. Waits are checked in growing slices (an eighth of the time waited, 20 to 250 ms), so a call that
-/// has waited 2 s or more may notice a cancel up to 250 ms late. The descriptor stays open and blocking,
-/// and a `connect_fd` leaves its handshake under way.
+/// has waited 2 s or more may notice a cancel up to 250 ms late. On a `GreenTasks` carrier a cancel ends
+/// the call at once. The descriptor stays open and blocking, and a `connect_fd` leaves its handshake under
+/// way.
 ///
 /// A cancel does not end an `accept` whose connection went to another process, to a task outside any
 /// scope, or to one that uses another descriptor of the same listener; an `accept` on a descriptor above

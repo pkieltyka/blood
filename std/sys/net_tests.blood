@@ -3331,7 +3331,8 @@ priv fn timeouts_ms(ms: i64) -> Option<std.os.Timespec> { .Some(std.os.Timespec 
 
 /// The limit that the kernel holds for `raw`, in milliseconds rounded up, or 0 for none.
 priv fn timeouts_read_ms(raw: i32, is_send: bool) -> u64 {
-    match provide { std.os.Libc } { net_sock_timeout_end_ns(raw, is_send) } {
+    let opt = if is_send { NET_SO_SNDTIMEO } else { NET_SO_RCVTIMEO }
+    match try { provide { std.os.Libc } { net_sock_timeout_end_ns(raw, opt)? } } catch { std.os.Errno { .. } => .None } {
         .Some(end) => { let now = std.rt.monotonic_ns(); if end > now { (end - now + 999_999u64) / 1_000_000u64 } else { 1u64 } }
         .None => 0u64,
     }

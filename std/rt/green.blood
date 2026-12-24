@@ -1232,11 +1232,11 @@ priv fn green_prof_flush_counters() {
         || rt_state_get(STATE_HEAP_BYTES) != tls_get(TLS_PROF_FLUSHED_BYTES)
         || rt_state_get(STATE_BUFFER_COPIES) != tls_get(TLS_PROF_FLUSHED_COPIES);
     if !has_scalars { return () }
-    let lk: u8 = rt_prof_try_lock(PROF_LOCK_SPINS);
-    if lk == PROF_LOCK_ACQUIRED {
+    let lk = rt_prof_try_lock(PROF_LOCK_SPINS)
+    if lk is .Acquired {
         rt_prof_flush_scalars();
         rt_prof_unlock(0u32);
-    } else if lk == PROF_LOCK_TIMEOUT {
+    } else if lk is .Timeout {
         prof_mark_incomplete();
     }
 }
@@ -3881,7 +3881,7 @@ priv fn green_width() -> u64 {
     let limit: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire);
     let base_want: u64 = pool_base_want(cpu_count(), limit);
     let want: u64 = if limit == 0u64 {
-        let quota: u64 = cgroup_cpu_quota_cpus();
+        let (_, quota) = cgroup_limits(.PidsAndCpu)
         if quota > 0u64 && quota < base_want { quota } else { base_want }
     } else {
         base_want

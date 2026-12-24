@@ -3519,7 +3519,7 @@ test "green profiler: busy peer carrier marks snapshot incomplete; kernel sleep 
         }
         assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 0u64
         assert rt_prof_snapshot_allocs() is .Some
-        assert rt_prof_try_lock(PROF_LOCK_SPINS) == PROF_LOCK_ACQUIRED
+        assert rt_prof_try_lock(PROF_LOCK_SPINS) is .Acquired
         let gtbl_idle: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_SITES), std.sync.Ordering.Acquire)
         let cnt_idle: u64 = green_test_prof_site_count(gtbl_idle, 0x5678u64, 16u64)
         rt_prof_unlock(0u32)
@@ -3539,7 +3539,7 @@ test "green profiler: busy peer carrier marks snapshot incomplete; kernel sleep 
         assert std.rt.atomic_load_at<u64>(ctx + 24u64, std.sync.Ordering.Acquire) == 1u64
         assert std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst) == 0u64
         assert rt_prof_snapshot_allocs() is .Some
-        assert rt_prof_try_lock(PROF_LOCK_SPINS) == PROF_LOCK_ACQUIRED
+        assert rt_prof_try_lock(PROF_LOCK_SPINS) is .Acquired
         let gtbl_exit: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_SITES), std.sync.Ordering.Acquire)
         let cnt_exit: u64 = green_test_prof_site_count(gtbl_exit, 0x9ABCu64, 24u64)
         rt_prof_unlock(0u32)
@@ -3792,7 +3792,7 @@ test "green helpers: green_width reads BLOOD_THREADS, caches result, and leaves 
     let parent_scrub: bool = rt_scrub_enabled()
     let parent_nocache: bool = rt_nocache_enabled()
     let base_unset: u64 = pool_base_want(cpu_count(), 0u64)
-    let q: u64 = cgroup_cpu_quota_cpus()
+    let (_, q) = cgroup_limits(.PidsAndCpu)
     let want_unset: u64 = if q > 0u64 && q < base_unset { q } else { base_unset }
     let want_unset_eff: u64 = if want_unset < 1u64 { 1u64 } else { want_unset }
 
