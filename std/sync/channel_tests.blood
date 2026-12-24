@@ -4626,3 +4626,31 @@ test "Channel.recv_timeout: unringed initial probe materializes lazy budget" {
     assert nr_wait is .Timed
     Channel.release(move ch_nr)
 }
+
+test "Channel: chan_backoff inside run_batch_each on_done holds the thread without trapping or running a ready sibling" {
+    if !std.rt.green_platform_ok() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Process = std.sys.SystemProcess } {
+        scope {
+            let sib_ran = Atomic.new<u32>(0u32);
+            let sib = fork {
+                let _ = sib_ran.fetch_add(1u32, Ordering.AcqRel);
+                true
+            };
+            let saw_sib_during: u32 = 99u32;
+            let cmds: Vec<std.sys.Command> = Vec.new<std.sys.Command>();
+            cmds.push(std.sys.command("/nonexistent/blood-chan-backoff-batch-test"));
+            let out: Vec<std.sys.Output> = Vec.new<std.sys.Output>();
+            let prog = std.sys.batch_progress();
+            let _ = std.sys.run_batch_each(cmds, 1u64, mut out, mut prog, |_p: std.sys.BatchProgress, _o: std.sys.Output| -> bool {
+                let w = Atomic.new<u32>(0u32);
+                chan_backoff(atomic_addr_of(w), 0u32, 1_000u64);
+                let _ = Atomic.into_inner<u32>(move w);
+                saw_sib_during = sib_ran.load(Ordering.Acquire);
+                true
+            });
+            assert saw_sib_during == 0u32
+            assert sib.join_ok()
+            assert Atomic.into_inner(move sib_ran) == 1u32
+        }
+    }
+}

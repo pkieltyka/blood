@@ -332,7 +332,8 @@ pub const TLS_BYTES: u64 = 512u64;
 /// - bit 40: [[PROF_TLS_ACTIVE]] (reentrancy guard for profiler hooks, in `std/rt/buf.blood`)
 /// - bit 41: [[DEDICATED_THREAD_BIT]] (thread is a managed `std.sys.Thread` OS thread)
 /// - bit 42: [[TLS_FLAG_GREEN]] (carrier is running its root or a green task; clear in the scheduler loop)
-/// - bits 43..63: unused (zero)
+/// - bit 43: [[TLS_FLAG_BATCH]] (thread holds the `run_batch` signal mask; green switches trap)
+/// - bits 44..63: unused (zero)
 pub const TLS_FLAGS: u64 = 0u64;
 // compat: expires: 2027-01-20 (#4205) delete once .github/release/seed.json includes compiler-side TLS_FLAG_EXT_512 removal (seed > v0.0.22)
 /// Bit 32 of [[TLS_FLAGS]]: legacy 512-byte [[RtTls]] marker, strictly outside
@@ -342,6 +343,9 @@ priv const TLS_FLAG_EXT_512: u64 = 0x1_0000_0000
 /// Bit 42 of [[TLS_FLAGS]]: set while a `GreenTasks` carrier runs its root or a green task, and
 /// cleared while the carrier's scheduler loop runs so scheduler waits stay ordinary OS waits.
 pub const TLS_FLAG_GREEN: u64 = 1u64 << 42u64;
+/// Bit 43 of [[TLS_FLAGS]]: set while `std.sys.run_batch` holds its thread-wide signal mask so any
+/// green switch inside `on_done` or `launch` fails fast instead of leaking blocked signals to siblings.
+pub const TLS_FLAG_BATCH: u64 = 1u64 << 43u64;
 /// Bits 34..37 of [[TLS_FLAGS]]: bitmask of runtime pool, injector, scope-meta, and blocking locks
 /// already held by this thread on entry to an enclosing `rt_try_run` frame so nested
 /// `unwind_recover_self_locks` leaves them for the outer unlock (leaving bit 33 reserved).
