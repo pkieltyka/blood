@@ -1152,6 +1152,15 @@ pub fn green_io_wait(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
     req.result
 }
 
+/// [[green_io_wait]] for a wait that a cancelled scope does not end. The scope is masked for
+/// the length of the wait, as inside `defer`, so the answer is never [[GREEN_IO_CANCELLED]].
+@overflow(trap)
+pub fn green_io_wait_deaf(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
+    let prev: u64 = interrupt_mask_enter();
+    defer interrupt_mask_leave(prev);
+    green_io_wait(fd, dir, deadline_ns)
+}
+
 /// First half of the `std.os.close` hook (runs on any Linux thread, with or without `TLS_FLAG_GREEN`).
 /// Costs programs without green network waits at most three plain loads (pool page, table pointer,
 /// directory slot) with no store, lock, or syscall. Returns `true` if `fd`'s closing count was

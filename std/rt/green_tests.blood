@@ -5996,3 +5996,70 @@ test "green spread: failed munmap on helper trim keeps slab usable with its char
     if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
     assert st == 0i32
 }
+
+test "green_io_wait_deaf ignores scope cancellation while green_io_wait returns GREEN_IO_CANCELLED" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    let (st, msg) = green_test_child(|| -> () {
+        let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(5u32) };
+        let ok: bool = try {
+            provide { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.tasks.GreenTasks } {
+                let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 };
+                let _ = std.sys.ProcSys.pipe(mut fds)?;
+                let r_raw: i32 = fds.read;
+                let w_raw: i32 = fds.write;
+                defer {
+                    std.sys.close_raw(r_raw);
+                    std.sys.close_raw(w_raw)
+                };
+                let pre_done = std.sync.Atomic.new<u64>(0u64);
+                let mid_done = std.sync.Atomic.new<u64>(0u64);
+                scope {
+                    if !green_on_carrier() { return () }
+                    // Part A: pre-cancelled scope.
+                    let tok_a = std.tasks.scope_token();
+                    tok_a.cancel();
+                    assert green_io_wait(r_raw, GREEN_IO_READ | GREEN_IO_ONCE, 0u64) == GREEN_IO_CANCELLED
+                    let w1 = fork {
+                        std.sys.Clock.sleep(std.time.millis(20));
+                        assert pre_done.load(std.sync.Ordering.Acquire) == 0u64
+                        let _ = try std.os.write_raw_all(w_raw, b"a")
+                    };
+                    let r1: i64 = green_io_wait_deaf(r_raw, GREEN_IO_READ | GREEN_IO_ONCE, 0u64);
+                    pre_done.store(1u64, std.sync.Ordering.Release);
+                    std.tasks.Task.join_ok(move w1);
+                    assert r1 == GREEN_IO_READY
+                    assert cancel_scope_state() == CANCEL_SCOPE_CANCELLED
+                    let drain1: [u8; 1] = [0u8; 1];
+                    assert std.sys.read_raw(r_raw, mut drain1[..])? == 1u64
+                };
+                scope {
+                    if !green_on_carrier() { return () }
+                    // Part B: cancelled mid-wait.
+                    let tok_b = std.tasks.scope_token();
+                    let w2 = fork {
+                        std.sys.Clock.sleep(std.time.millis(10));
+                        tok_b.cancel();
+                        std.sys.Clock.sleep(std.time.millis(20));
+                        assert mid_done.load(std.sync.Ordering.Acquire) == 0u64
+                        let _ = try std.os.write_raw_all(w_raw, b"b")
+                    };
+                    let r2: i64 = green_io_wait_deaf(r_raw, GREEN_IO_READ | GREEN_IO_ONCE, 0u64);
+                    mid_done.store(1u64, std.sync.Ordering.Release);
+                    std.tasks.Task.join_ok(move w2);
+                    assert r2 == GREEN_IO_READY
+                    assert cancel_scope_state() == CANCEL_SCOPE_CANCELLED
+                    let drain2: [u8; 1] = [0u8; 1];
+                    assert std.sys.read_raw(r_raw, mut drain2[..])? == 1u64
+                };
+                let _ = std.sync.Atomic.into_inner<u64>(move pre_done);
+                let _ = std.sync.Atomic.into_inner<u64>(move mid_done);
+                true
+            }
+        } catch {
+            std.os.Errno { .. } => false,
+        };
+        assert ok
+    });
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
+}

@@ -646,7 +646,7 @@ test "IoChild read_stdout_within enters blocking once for timed reads and zero t
 
 /// Waits for a child between two probes of the calling thread's blocking generation.
 priv fn io_test_check_child_wait() -> i32 {
-    provide { std.sys.ProcSys } {
+    provide { std.os.Libc, std.sys.ProcSys } {
         let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 }
         let rc: i32 = try {
             std.sys.ProcSys.spawn_attrs(mut pid, "/bin/sh", .None, .None, ["/bin/sh", "-c", "exit 7"], [])?

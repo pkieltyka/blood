@@ -69,6 +69,9 @@ priv fn io_sleep_step(step_ns: u64) {
     if std.os.target() is .Windows | .Wasm || step_ns == 0u64 {
         return
     }
+    if std.rt.green_sleep_ns(step_ns) {
+        return
+    }
     let slice: u64 = std.rt.pool_host_wait_slice_ns()
     let sliced: bool = slice != 0u64 && slice < step_ns
     let budget: u64 = if sliced { slice } else { step_ns }

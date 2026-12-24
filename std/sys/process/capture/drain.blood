@@ -260,12 +260,50 @@ priv fn reap(mut child: std.sys.Child) -> std.sys.Exit needs { std.os.Libc, std.
     }
 }
 
+/// On a `GreenTasks` carrier: waits for `pid` with no time limit and without holding the
+/// carrier. Returns `None` when the host refused a look, so the caller makes its one blocking wait.
+priv fn wait_parked(pid: std.sys.SpawnPid) -> std.Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } {
+    let waiter: ProcExitWaitState = .Unopened
+    defer proc_exit_waiter_close(mut waiter)
+    loop {
+        let looked: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+            std.Result.Ok(poll_exit(pid)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match looked {
+            .Ok(.Some(value)) => break .Some(value),
+            .Err(_) => break .None,
+            .Ok(.None) => (),
+        }
+        if waiter is .Unopened {
+            match proc_exit_waiter_open(pid.value) {
+                .ProbeFirst(opened) => {
+                    waiter = opened
+                    continue
+                },
+                .Ready(opened) => {
+                    waiter = opened
+                },
+            }
+        }
+        proc_exit_waiter_step(mut waiter, std.u64.MAX)
+        continue
+    }
+}
+
 /// One blocking wait for `pid`, retrying `EINTR` so a signal never leaks a zombie: how it ended,
-/// `Unknown` when the host had no answer for it. A child can close its streams long before it exits,
-/// so the caller's `PoolTasks` runnable token goes to another carrier meanwhile.
-priv fn wait_blocking(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.sys.ProcSys } {
+/// `Unknown` when the host had no answer for it. On a Linux `GreenTasks` carrier parks via
+/// [[wait_parked]] instead of blocking the carrier thread; elsewhere hands the caller's `PoolTasks`
+/// runnable token to another carrier while waiting.
+priv fn wait_blocking(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
     if std.os.target() is .Windows { return std.sys.Exit.Unknown };
     if std.os.target() is .Wasm { return std.sys.Exit.Unknown };
+    if std.os.linux() && std.rt.green_on_carrier() {
+        if wait_parked(pid) is .Some(exit) {
+            return exit
+        }
+    };
     let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 };
     let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
     defer std.rt.exit_blocking(tok);
