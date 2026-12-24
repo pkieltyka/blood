@@ -122,9 +122,12 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 ///   `ENOPROTOOPT` on Windows. A cancel does not wake a `PoolTasks` handler blocked in `recv`, so
 ///   set connection timeouts with [[std.sys.Net.set_timeouts]]. For a Unix-domain socket or a
 ///   listener you opened yourself, use [[std.sys.Net.serve_each]] on one core.
-/// - **Refused layers.** Fails `IoKind.Invalid` (leaving no listener open) under VM fibers, inside
-///   a recoverable `@export`, on the serial [[std.tasks.Tasks.Deterministic]] layer, and when its
-///   helper task is forced inline (such as when no thread can start), even with a zero grace time.
+/// - **Refused layers.** Fails `IoKind.Invalid` (opening no listener) under VM fibers, inside a
+///   recoverable `@export`, on the serial [[std.tasks.Tasks.Deterministic]] layer, under
+///   [[std.tasks.PoolTasks]] (or `GreenTasks` running on it) when fewer than two detached pool
+///   workers besides the caller are available or can start, and when its helper task is forced
+///   inline, even with a zero grace time. That room check runs only at the start; other pool jobs
+///   can still use up the threads later.
 /// - **Slow clients, order, traps.** See [[std.sys.Net.serve_each]].
 /// - **Tested** on Linux only.
 pub fn std.sys.Net.serve(
@@ -139,18 +142,43 @@ pub fn std.sys.Net.serve(
     }
     let grace_ns: u64 = if grace.ns > 0 { grace.ns.to_u64() } else { 0u64 }
     let result: Option<std.sys.IoError> = scope {
-        let count = std.num.min<u64>(std.rt.carriers(), max_connections)
-        try {
-            let listeners = serve_listen(addr, options, count, max_connections)?
-            let r: Option<std.sys.IoError> = try {
-                serve_listeners(listeners, grace_ns, handle)?
-                Option.None
+        // Counts the compute pool (also under `OffPoolTasks`, giving `Invalid` if that pool is full).
+        if !std.rt.green_on_carrier() && std.rt.pool_detached_room() < 2u64 {
+            Option.Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs room for two detached workers besides the caller"))
+        } else if serve_fork_is_inline() {
+            Option.Some(std.sys.io(std.sys.IoKind.Invalid, "Tasks.fork runs inline"))
+        } else {
+            let count = std.num.min<u64>(std.rt.carriers(), max_connections)
+            try {
+                let listeners = serve_listen(addr, options, count, max_connections)?
+                let r: Option<std.sys.IoError> = try {
+                    serve_listeners(listeners, grace_ns, handle)?
+                    Option.None
+                } catch { e => Option.Some(e) }
+                serve_close_all(move listeners)
+                r
             } catch { e => Option.Some(e) }
-            serve_close_all(move listeners)
-            r
-        } catch { e => Option.Some(e) }
+        }
     }
     if result is .Some(e) { fail e }
+}
+
+/// Returns `true` when `fork` runs inline on the calling thread (such as native
+/// [[std.tasks.Tasks.Deterministic]] or a pool unable to start a worker thread).
+priv fn serve_fork_is_inline() -> bool needs { std.tasks.Tasks } {
+    let me = std.perf.thread_id()
+    let forked = std.sync.Atomic.new<u64>(0u64)
+    let inline = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        let probe = fork {
+            if forked.load(std.sync.Ordering.Acquire) == 0u64 && std.perf.thread_id() == me {
+                inline.store(1u64, std.sync.Ordering.Release)
+            }
+        }
+        forked.store(1u64, std.sync.Ordering.Release)
+        probe.join_ok()
+    }
+    inline.load(std.sync.Ordering.Acquire) != 0u64
 }
 
 /// Serves an open listener set across its carriers, closing every listener on stop and raising the
@@ -347,7 +375,10 @@ priv fn serve_stop(
 ///   Nothing cancels the handlers before the grace time ends, so let a second stop signal end the
 ///   process. The time runs from the cancel only: after an accept error the handlers finish without a
 ///   limit. It needs a task that runs beside the loop, so `grace` fails `IoKind.Invalid` under
-///   [[std.tasks.Tasks.Deterministic]], inside an `@export`, and when no thread can start.
+///   [[std.tasks.Tasks.Deterministic]], inside an `@export`, under [[std.tasks.PoolTasks]] (or
+///   `GreenTasks` running on it) when fewer than two detached pool workers besides the caller are
+///   available or can start, and when no thread can start. That room check runs only at the start;
+///   other pool jobs can still use up the threads later.
 /// - **Stop under [[std.tasks.PoolTasks]],** and under `GreenTasks` where that runs on `PoolTasks`,
 ///   such as on macOS and Windows. A cancel does not wake a blocked accept or `recv`. The
 ///   accept ends with the next connection, which is closed unanswered. To end it without one:
@@ -397,14 +428,19 @@ priv fn serve_grace(listener: std.os.Fd, max_connections: u64, grace_ns: u64, ha
     let inline = std.sync.Atomic.new<u64>(0u64)
     let me = std.perf.thread_id()
     let result: Option<std.sys.IoError> = scope {
-        let helper = fork { serve_hard_stop(hard, grace_ns, me, forked, inline, began, ended) }
-        forked.store(1u64, std.sync.Ordering.Release)
-        let r: Option<std.sys.IoError> = if !began.wait_cancel(.None) { .None } else if inline.load(std.sync.Ordering.Acquire) != 0u64 { .Some(std.sys.io(std.sys.IoKind.Invalid, "")) } else {
-            try { serve_run(listener, max_connections, hard.token(), handle)?; .None } catch { e => .Some(e) }
+        // Counts the compute pool (also under `OffPoolTasks`, giving `Invalid` if that pool is full).
+        if !std.rt.green_on_carrier() && std.rt.pool_detached_room() < 2u64 {
+            .Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs room for two detached workers besides the caller"))
+        } else {
+            let helper = fork { serve_hard_stop(hard, grace_ns, me, forked, inline, began, ended) }
+            forked.store(1u64, std.sync.Ordering.Release)
+            let r: Option<std.sys.IoError> = if !began.wait_cancel(.None) { .None } else if inline.load(std.sync.Ordering.Acquire) != 0u64 { .Some(std.sys.io(std.sys.IoKind.Invalid, "")) } else {
+                try { serve_run(listener, max_connections, hard.token(), handle)?; .None } catch { e => .Some(e) }
+            }
+            ended.notify_all()
+            helper.join_ok()
+            r
         }
-        ended.notify_all()
-        helper.join_ok()
-        r
     }
     std.tasks.CancelSource.close(move hard)
     if result is .Some(e) { fail e }
