@@ -3726,6 +3726,211 @@ test "Channel: a wait that ends by a cancel takes no wake away from the ones tha
     }
 }
 
+// ---- one item, one green receiver: the system wake that is left out ----
+
+/// Runs `body` in a child process with a fresh runtime and room for six pool threads, under an alarm.
+priv fn ch_green_child(body: || -> ()) {
+    if !std.rt.green_platform_ok() || std.rt.fibers_active() { return () }
+    let (status, report) = provide { std.os.Libc, std.test.TrapChild } {
+        try {
+            std.test.child_report(|| -> () {
+                let _ = std.test.TrapChild.alarm(20u32);
+                std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), 0u64, Ordering.SeqCst);
+                std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_LIMIT), 6u64, Ordering.SeqCst);
+                let worker_bits: u64 = std.rt.POOL_WORKER_BIT | std.rt.BLK_WORKER_BIT;
+                std.rt.tls_set(std.rt.TLS_FLAGS, std.rt.tls_get(std.rt.TLS_FLAGS) & (worker_bits ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+                body()
+            })?
+        } catch { std.os.Errno { .. } => (-1i32, "harness") }
+    };
+    if status != 0i32 { let _ = provide { std.os.Libc } { try std.os.eprint(report) } }
+    assert status == 0i32;
+}
+
+/// Waits until `done`. Looks often at first and then sleeps between looks, so on a busy machine the
+/// thread it waits for gets the core. Only the alarm of the child ends it otherwise.
+priv fn ch_until(done: || -> bool) {
+    let looks: u64 = 0u64;
+    while !done() {
+        looks = looks + 1u64;
+        if looks % 2_000u64 == 0u64 { provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.nanos(20_000)) } }
+    }
+}
+
+/// Waits until a system thread sleeps without time slices. In slices it finds an item by itself after
+/// some milliseconds, and a wake left out wrongly would not show.
+priv fn ch_wait_unsliced() { ch_until(|| std.rt.pool_host_wait_slice_ns() == 0u64) }
+
+/// Whether a system thread of this process sleeps in a system call whose first argument is `word`. For
+/// each thread the kernel shows the call's number and its arguments, or `running`.
+priv fn ch_some_thread_asleep_on(word: u64) -> bool {
+    let at: Vec<u8> = std.bytes.of_str(" 0x${std.text.fmt_hex_u64(word, 1u64)} ");
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        try {
+            for t in std.sys.Fs.list("/proc/self/task")? {
+                let raw: Vec<u8> = std.sys.Fs.read("/proc/self/task/${t.name}/syscall")?;
+                if std.bytes.find(raw[..], 0u64, raw.len(), at[..]) != raw.len() { return true }
+            }
+            false
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Waits until `n` receivers are counted as parked on `ch`.
+priv fn ch_wait_parked(ch: Channel<u64>, n: u32) {
+    let wp: u64 = chan_addrs<u64>(ch.ptr).wp;
+    ch_until(|| (std.rt.atomic_load_at<u32>(wp, Ordering.SeqCst) & CHAN_WAKE_PARK_MASK) == n * CHAN_WAKE_PARK_INC)
+}
+
+test "Channel: an item from a system thread reaches the one green receiver that is parked" {
+    ch_green_child(|| -> () {
+        let ch = Channel.new<u64>(1u64);
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let sender = fork { ch_wait_parked(ch, 1u32); ch.send(7u64).is_ok() };
+                let got: u64 = provide { std.tasks.GreenTasks } { scope { let t = fork { ch.recv() ?? 0u64 }; t.join_ok() } };
+                let sent: bool = sender.join_ok();
+                assert got == 7u64 && sent;
+            }
+        }
+        Channel.release<u64>(move ch);
+    })
+}
+
+test "Channel: with the green receiver's carrier busy, a parked system thread gets the item" {
+    ch_green_child(|| -> () {
+        let ch = Channel.new<u64>(2u64);
+        let taken = Atomic.new<u64>(0u64);
+        let word: u64 = chan_addrs<u64>(ch.ptr).ne;
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let system = fork { ch_wait_unsliced(); let got: u64 = ch.recv() ?? 0u64; taken.store(got, Ordering.Release); got };
+                let late: u64 = provide { std.tasks.GreenTasks } {
+                    scope {
+                        let green = fork { ch.recv() ?? 0u64 };
+                        // Runs on the same carrier after `green` has parked, and keeps it from running.
+                        let busy = fork {
+                            ch_wait_parked(ch, 2u32);
+                            // Counted is not asleep yet, and a thread still awake would see the item itself.
+                            ch_until(|| ch_some_thread_asleep_on(word));
+                            assert ch.send(1u64).is_ok();
+                            while taken.load(Ordering.Acquire) == 0u64 { ch_busy_ns(10_000u64) }
+                            assert ch.send(2u64).is_ok();
+                        };
+                        busy.join_ok();
+                        green.join_ok()
+                    }
+                };
+                assert system.join_ok() == 1u64 && late == 2u64;
+            }
+        }
+        Channel.release<u64>(move ch);
+    })
+}
+
+test "Channel: 2,000 times two items for a parked green receiver and a system thread that comes in" {
+    ch_green_child(|| -> () {
+        let rounds: u64 = 2_000u64;
+        let ch = Channel.new<u64>(4u64);
+        let go = Atomic.new<u64>(0u64);
+        let taken = Atomic.new<u64>(0u64);
+        let sum = Atomic.new<u64>(0u64);
+        let wp: u64 = chan_addrs<u64>(ch.ptr).wp;
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let system = fork {
+                    ch_wait_unsliced();
+                    for r in 0u64..rounds {
+                        ch_until(|| go.load(Ordering.Acquire) > r);
+                        match try { ch.recv()? } {
+                            .Ok(v) => { let _ = sum.fetch_add(v, Ordering.AcqRel); let _ = taken.fetch_add(1u64, Ordering.AcqRel); },
+                            .Err(_) => break (),
+                        }
+                    }
+                };
+                let sender = fork {
+                    for r in 0u64..rounds {
+                        ch_until(|| std.rt.atomic_load_at<u32>(wp, Ordering.SeqCst) >= CHAN_WAKE_PARK_INC);
+                        go.store(r + 1u64, Ordering.Release);
+                        for i in 0u64..(r * 7u64) % 1000u64 { let _ = std.u64.black_box(i); }
+                        assert ch.send(r).is_ok() && ch.send(r).is_ok();
+                        ch_until(|| taken.load(Ordering.Acquire) >= 2u64 * (r + 1u64));
+                    }
+                    ch.close();
+                };
+                provide { std.tasks.GreenTasks } {
+                    scope {
+                        let green = fork {
+                            loop {
+                                match try { ch.recv()? } {
+                                    .Ok(v) => { let _ = sum.fetch_add(v, Ordering.AcqRel); let _ = taken.fetch_add(1u64, Ordering.AcqRel); },
+                                    .Err(_) => break (),
+                                }
+                            }
+                        };
+                        green.join_ok();
+                    }
+                }
+                sender.join_ok();
+                system.join_ok();
+            }
+        }
+        assert taken.load(Ordering.Acquire) == 2u64 * rounds && sum.load(Ordering.Acquire) == rounds * (rounds - 1u64);
+        Channel.release<u64>(move ch);
+    })
+}
+
+/// A receive in a scope of its own that is cancelled about `ns` nanoseconds after `both` is set. An item
+/// it still got ends the wait of the other receiver by closing `ch`.
+priv fn ch_recv_cancelled_or_close(ch: Channel<u64>, both: Atomic<u64>, ns: u64) -> u64 needs { std.tasks.Tasks } {
+    let got: u64 = scope {
+        let tok = std.tasks.scope_token();
+        let t = fork { ch.recv() ?? 0u64 };
+        // On a carrier the receiver parks here.
+        let _ = std.rt.green_yield();
+        ch_until(|| both.load(Ordering.Acquire) != 0u64);
+        ch_busy_ns(ns);
+        tok.cancel();
+        t.join_ok()
+    };
+    if got != 0u64 { ch.close(); }
+    got
+}
+
+test "Channel: a cancelled wait takes no wake away between a green and a system receiver" {
+    ch_green_child(|| -> () {
+        for round in 1u64..=300u64 {
+            let ns: u64 = (round * 977u64) % 40_000u64;
+            // One item for two receivers. In one round of two the green one is cancelled, else the system one.
+            let green_goes: bool = round % 2u64 == 0u64;
+            let ch = Channel.new<u64>(1u64);
+            let both = Atomic.new<u64>(0u64);
+            let got: u64 = provide { std.tasks.PoolTasks } {
+                scope {
+                    let system = fork { ch_wait_unsliced(); if green_goes { ch.recv() ?? 0u64 } else { ch_recv_cancelled_or_close(ch, both, ns) } };
+                    // Item and cancel start from the moment both receivers are parked.
+                    let sender = fork {
+                        ch_wait_parked(ch, 2u32);
+                        both.store(1u64, Ordering.Release);
+                        ch_busy_ns(20_000u64);
+                        ch.send(round).is_ok()
+                    };
+                    let mine: u64 = provide { std.tasks.GreenTasks } {
+                        scope {
+                            let t = fork { if green_goes { ch_recv_cancelled_or_close(ch, both, ns) } else { ch.recv() ?? 0u64 } };
+                            t.join_ok()
+                        }
+                    };
+                    assert sender.join_ok();
+                    mine + system.join_ok()
+                }
+            };
+            assert got == round;
+            Channel.release<u64>(move ch);
+        }
+    })
+}
+
 test "Channel: a cancel ends recv, recv_timeout and send under VM fibers" (seed: u64) {
     if !std.rt.fibers_active() { return }
     std.tasks.fiber_seed(seed);

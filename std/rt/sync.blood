@@ -9747,7 +9747,8 @@ priv fn pool_blocking_retry_from_waiter(page: u64) {
 /// Waits for a `GreenTasks` child (`cell != 0`) or scope live count (`(live & LIVE_COUNT) < cap`):
 /// parks via [[park_point]] on `live`'s completion sequence word in the process-wide `GreenTable`,
 /// so both green tasks/root and remote system threads share one wait path without pulling
-/// `std/rt/green.blood`.
+/// `std/rt/green.blood`. A system thread counts itself in `GREEN_COMP_SYS_OFF` before it first reads the
+/// word (both `SeqCst`), so a task that ends either sees the count or has changed the word before that read.
 @overflow(trap)
 pub fn green_wait(live: u64, cell: u64, cap: u64) {
     if pool_waited(live, cell, cap) { return () }
@@ -9757,12 +9758,15 @@ pub fn green_wait(live: u64, cell: u64, cap: u64) {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
         return ()
     }
+    let counted: bool = !green_on_carrier();
+    if counted { let _ = std.rt.atomic_fetch_add_at<u32>(cw + GREEN_COMP_SYS_OFF, 1u32, std.sync.Ordering.SeqCst) }
     loop {
         let seq: u32 = std.rt.atomic_load_at<u32>(cw, std.sync.Ordering.SeqCst);
         if pool_waited(live, cell, cap) { break () }
         park_point(cw, seq, .None);
         continue
     }
+    if counted { let _ = std.rt.atomic_fetch_sub_at<u32>(cw + GREEN_COMP_SYS_OFF, 1u32, std.sync.Ordering.SeqCst) }
 }
 
 /// Waits for a native `PoolTasks`, `std.rt.OffPoolTasks`, or `GreenTasks` task on its spawning

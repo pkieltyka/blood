@@ -5,8 +5,8 @@ namespace blood.drive;
 /// Direct parks, raw wakes and native WaitLine operations, respectively.
 priv fn green_wait_sites(path: str) -> (u64, u64, u64) {
     // The carrier's idle word and one-time helper boot/state words use raw waits and wakes.
-    // Task completion reaches green waiters.
-    if path.ends_with("/rt/green.blood") { return (3, 3, 0) }
+    // Task completion wakes green waiters, and system threads when the slot counts one.
+    if path.ends_with("/rt/green.blood") { return (3, 4, 0) }
     // Pool control words, worker idle waits and park_point's system fallback.
     if path.ends_with("/rt/sync.blood") { return (14, 4, 0) }
     if path.ends_with("/rt/blocking.blood") { return (1, 0, 0) }
@@ -33,8 +33,9 @@ priv fn green_wait_sites(path: str) -> (u64, u64, u64) {
     if path.ends_with("/sys/pal/win/fs/dir.blood") { return (1, 0, 0) }
     // Intrinsics and their wrappers. Only the two wake wrappers dispatch to green.
     if path.ends_with("/sync/atomic.blood") { return (3, 4, 0) }
-    // In-flight ring slot publication and the recoverable export unwind (green disabled).
-    if path.ends_with("/sync/channel.blood") { return (1, 1, 0) }
+    // In-flight ring slot publication, the recoverable export unwind (green disabled) and "not empty"
+    // after its green wake.
+    if path.ends_with("/sync/channel.blood") { return (1, 2, 0) }
     // Leaf lock plus the system fallback after green_park_point.
     if path.ends_with("/sync/mutex.blood") { return (4, 1, 0) }
     // VM fiber only. Native callers use park_point.
