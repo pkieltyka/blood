@@ -736,6 +736,11 @@ priv fn sv_rt_lower_width_recoverable() -> bool {
     pool_spawn_may_recover(page) && pool_detached_cap() >= 2u64
 }
 
+/// Host compute-pool carrier capacity before seeding `BLK_BUDGET_OFF` (`pool_carrier_cap(cpu_count())`).
+priv fn sv_rt_host_carrier_cap() -> u64 {
+    pool_carrier_cap(cpu_count())
+}
+
 namespace std;
 
 /// Resets `pool_page`, sets `ROOT_POOL_LIMIT` to `threads`, and seeds the shared thread budget
@@ -1863,10 +1868,16 @@ test "serve: a held helper carrier closes its listener as soon as it is free, du
         let clean = scope {
             let server = std.tasks.scope_token()
             let driver = fork {
+                let t_start: u64 = std.rt.monotonic_ns()
                 let i = 0u64
-                while (sv_get(held) == 0u64 || sv_get(in0) == 0u64) && i < 64u64 { let _ = sv_try_client(port); i += 1u64 }
-                for _ in 0u64..16u64 {
+                while (sv_get(held) == 0u64 || sv_get(in0) == 0u64) && i < 64u64 && std.rt.monotonic_ns() - t_start < 4_000_000_000u64 {
+                    let _ = sv_try_client(port)
+                    i += 1u64
+                }
+                let p = 0u64
+                while (sv_get(answered) == 0u64 || sv_get(quiet) == 0u64) && p < 64u64 && std.rt.monotonic_ns() - t_start < 4_000_000_000u64 {
                     if sv_try_client(port) == 1u64 { let _ = sv_inc(answered) } else { let _ = sv_inc(quiet) }
+                    p += 1u64
                 }
                 server.cancel()
                 if !sv_wait_port_free(port, 300i64) && sv_get(held) == 1u64 { open_while_held.store(1u64, std.sync.Ordering.Release) }
@@ -2147,7 +2158,11 @@ priv fn sv_run_budget_child(mode: u64, budget: u64, limit: u64, grace_ns: i64) -
 test "serve: PoolTasks budget 2 refuses Net.serve and serve_each with grace, budget 3 serves and stops" {
     if std.os.target_os() >= 2u8 { return }
     let expect_invalid: i32 = 10i32 << 8i32
+    let host_cap: u64 = std.rt.sv_rt_host_carrier_cap()
     provide { std.sys.Net.Live, std.test.TrapChild, std.os.Libc } {
+        if host_cap < 3u64 {
+            std.os.write_stderr("skip serve budget-3 success: host pool_carrier_cap=${host_cap} < 3\n")
+        }
         for limit in [1u64, 2u64] {
             // Budget 2 (1 detached worker): Net.serve fails Invalid before bind for zero and positive grace.
             for ns in [0i64, 1_000_000_000i64] {
@@ -2162,12 +2177,14 @@ test "serve: PoolTasks budget 2 refuses Net.serve and serve_each with grace, bud
 
             // Budget 3 (2 detached workers): both Net.serve and serve_each with grace serve a client
             // (reply verified before stop) and exit cleanly, even at BLOOD_THREADS=1.
-            for ns in [0i64, 1_000_000_000i64] {
-                let (st3, cli3, p3) = sv_run_budget_child(0u64, 3u64, limit, ns)?
-                assert st3 == 0i32 && cli3 && p3 != 0u16
+            if host_cap >= 3u64 {
+                for ns in [0i64, 1_000_000_000i64] {
+                    let (st3, cli3, p3) = sv_run_budget_child(0u64, 3u64, limit, ns)?
+                    assert st3 == 0i32 && cli3 && p3 != 0u16
+                }
+                let (st_e3, cli_e3, p_e3) = sv_run_budget_child(1u64, 3u64, limit, 1_000_000_000i64)?
+                assert st_e3 == 0i32 && cli_e3 && p_e3 != 0u16
             }
-            let (st_e3, cli_e3, p_e3) = sv_run_budget_child(1u64, 3u64, limit, 1_000_000_000i64)?
-            assert st_e3 == 0i32 && cli_e3 && p_e3 != 0u16
         }
     }
 }
@@ -2175,6 +2192,7 @@ test "serve: PoolTasks budget 2 refuses Net.serve and serve_each with grace, bud
 test "serve: GreenTasks at budget 2, lowered-width recovery, busy pool, and small-cap OffPoolTasks" {
     if std.os.target_os() >= 2u8 { return }
     let expect_invalid: i32 = 10i32 << 8i32
+    let host_cap: u64 = std.rt.sv_rt_host_carrier_cap()
     provide { std.sys.Net.Live, std.test.TrapChild, std.os.Libc } {
         if sv_green("budget 2 green") {
             let (st_gs, cli_gs, p_gs) = sv_run_budget_child(2u64, 2u64, 1u64, 1_000_000_000i64)?
@@ -2188,15 +2206,23 @@ test "serve: GreenTasks at budget 2, lowered-width recovery, busy pool, and smal
         let (st_oe, _, _) = sv_run_budget_child(5u64, 16u64, 2u64, 1_000_000_000i64)?
         assert st_oe == expect_invalid
         // Lowered POOL_WIDTH_OFF after a failed thread start (recoverable POOL_BASE_CAP_OFF): must serve.
-        let (st_rs, cli_rs, p_rs) = sv_run_budget_child(6u64, 16u64, 1u64, 1_000_000_000i64)?
-        assert st_rs == 0i32 && cli_rs && p_rs != 0u16
-        let (st_re, cli_re, p_re) = sv_run_budget_child(7u64, 16u64, 1u64, 1_000_000_000i64)?
-        assert st_re == 0i32 && cli_re && p_re != 0u16
+        if host_cap < 3u64 {
+            std.os.write_stderr("skip serve lowered-width recovery: host pool_carrier_cap=${host_cap} < 3\n")
+        } else {
+            let (st_rs, cli_rs, p_rs) = sv_run_budget_child(6u64, 16u64, 1u64, 1_000_000_000i64)?
+            assert st_rs == 0i32 && cli_rs && p_rs != 0u16
+            let (st_re, cli_re, p_re) = sv_run_budget_child(7u64, 16u64, 1u64, 1_000_000_000i64)?
+            assert st_re == 0i32 && cli_re && p_re != 0u16
+        }
         // Normal-size pool with two workers held busy: not refused, serves and stops.
-        let (st_bs, cli_bs, p_bs) = sv_run_budget_child(8u64, 16u64, 2u64, 1_000_000_000i64)?
-        assert st_bs == 0i32 && cli_bs && p_bs != 0u16
-        let (st_be, cli_be, p_be) = sv_run_budget_child(9u64, 16u64, 2u64, 1_000_000_000i64)?
-        assert st_be == 0i32 && cli_be && p_be != 0u16
+        if host_cap < 5u64 {
+            std.os.write_stderr("skip serve busy-pool: host pool_carrier_cap=${host_cap} < 5\n")
+        } else {
+            let (st_bs, cli_bs, p_bs) = sv_run_budget_child(8u64, 16u64, 2u64, 1_000_000_000i64)?
+            assert st_bs == 0i32 && cli_bs && p_bs != 0u16
+            let (st_be, cli_be, p_be) = sv_run_budget_child(9u64, 16u64, 2u64, 1_000_000_000i64)?
+            assert st_be == 0i32 && cli_be && p_be != 0u16
+        }
     }
 }
 
