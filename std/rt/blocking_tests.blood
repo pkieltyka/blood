@@ -1690,6 +1690,26 @@ test "green_offload 12: forked child from carrier root with warm idle worker ret
                     } catch { std.os.Errno { .. } => -1i32 }
                 };
                 assert cst2 == 0i32
+                // Unlocked + deferred variant: a copied parent job must never be started by a
+                // deferred-worker retry in the child (`BLK_OWNER_PID_OFF != child_pid`).
+                let cst3: i32 = provide { std.test.TrapChild } {
+                    try {
+                        std.test.run_child(|| -> () {
+                            rtb_alarm(3u32);
+                            std.rt.atomic_store_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, 1u64, std.sync.Ordering.SeqCst);
+                            std.rt.atomic_store_at<u64>(page + BLK_SPAWN_RETRY_NS_OFF, 0u64, std.sync.Ordering.SeqCst);
+                            std.rt.atomic_store_at<u64>(page + BLK_SPAWN_BACKOFF_OFF, POOL_SPAWN_BACKOFF_MIN_NS, std.sync.Ordering.SeqCst);
+                            blocking_wake_capacity_at(page);
+                            let sleep_w = GreenOffloadLive { val: 0u64 };
+                            let sleep_a: u64 = green_offload_live_addr(sleep_w);
+                            park_point(sleep_a, 0u32, std.Option.Some(30_000_000u64));
+                            let _ = std.u64.black_box(sleep_a);
+                            if sib_ran.load(std.sync.Ordering.Acquire) != 0u64 { rtb_child_fail(63i32) }
+                            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0i32) }
+                        })?
+                    } catch { std.os.Errno { .. } => -1i32 }
+                };
+                assert cst3 == 0i32
                 assert !std.tasks.Task.join_ok(move sib)
                 assert std.sync.Atomic.into_inner<u64>(move sib_ran) == 0u64
             }

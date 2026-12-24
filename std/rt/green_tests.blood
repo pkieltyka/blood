@@ -2730,10 +2730,12 @@ test "green fairness: a root that only yields still serves timers and remote wak
     }
 }
 
-priv fn green_owed_blocking_worker_child(how: u64) {
-    // Fresh pool page with no rescue thread; a blocking worker exits before taking a queued job,
+priv fn green_owed_blocking_worker_child(how: u64, reset_page: bool) {
+    // Pool page with no rescue thread; a blocking worker exits before taking a queued job,
     // so only a waiting thread calling `pool_block_hint()` after a wait slice can start its replacement.
-    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+    if reset_page {
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+    }
     let page: u64 = pool_page()
     assert page != 0u64 && pool_state() == POOL_IDLE
     std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 8u64, std.sync.Ordering.SeqCst)
@@ -2811,9 +2813,121 @@ priv fn green_owed_blocking_worker_child(how: u64) {
 test "green idle: an idle carrier and a green system wait both call pool_block_hint to start owed blocking workers" {
     if !green_tests_ready("idle_owed_blocking_worker") { return }
     for how in 0..3u64 {
-        let (st, _) = green_test_child(|| -> () { green_owed_blocking_worker_child(how) })
+        let (st, _) = green_test_child(|| -> () { green_owed_blocking_worker_child(how, true) })
         assert st == 0i32
     }
+    // Same check when the parent mapped an empty `pool_page()` (`POOL_IDLE`, `BLK_OWNER_PID_OFF == 0`)
+    // before `fork()` and the child inherits it without resetting `ROOT_POOL_PAGE`.
+    let (st_fork, msg_fork) = green_test_child(|| -> () {
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+        let page: u64 = pool_page()
+        assert page != 0u64 && pool_state() == POOL_IDLE
+        let parent_pid: u64 = green_pid_u64()
+        assert std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) == parent_pid
+        assert std.rt.atomic_load_at<u64>(page + BLK_OWNER_PID_OFF, std.sync.Ordering.Acquire) == 0u64
+        let (cst, cmsg) = green_test_child(|| -> () {
+            assert std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) == parent_pid
+            assert green_pid_u64() != parent_pid
+            green_owed_blocking_worker_child(0u64, false)
+        })
+        if cst != 0i32 { provide { std.os.Libc } { std.os.write_stderr(cmsg) } }
+        assert cst == 0i32
+    })
+    if st_fork != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg_fork) } }
+    assert st_fork == 0i32
+}
+
+test "green idle: forked child starting its own PoolTasks lends permit while workers sleep in green waits" {
+    if !green_tests_ready("forked_child_own_pool_green_wait") { return }
+    let (st, msg) = green_test_child(|| -> () {
+        // Parent maps an empty `pool_page()` (`POOL_IDLE`, `POOL_BORN_PID_OFF == parent_pid`)
+        // and forks without starting a pool.
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+        tls_set(TLS_POOL_SLOT_PAGE, 0u64)
+        tls_set(TLS_POOL_SLOT_HINT, 0u64)
+        let page: u64 = pool_page()
+        assert page != 0u64 && pool_state() == POOL_IDLE
+        let parent_pid: u64 = green_pid_u64()
+        assert std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) == parent_pid
+
+        let (cst, cmsg) = green_test_child(|| -> () {
+            // Child inherits the parent's page (`POOL_BORN_PID_OFF == parent_pid != child_pid`) and
+            // starts its OWN 2-slot compute pool (`POOL_PID_OFF == child_pid`).
+            assert std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) == parent_pid
+            assert green_pid_u64() != parent_pid
+            let _ = rt_sanitize_flags()
+            std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 8u64, std.sync.Ordering.SeqCst)
+            pool_st(root_at(ROOT_POOL_CPUS), 2u64)
+            pool_st(root_at(ROOT_POOL_LIMIT), 2u64)
+            assert pool_start() == 2u64
+            assert std.rt.atomic_load_at<u64>(page + POOL_PID_OFF, std.sync.Ordering.Acquire) == green_pid_u64()
+            assert pool_ensure_first_worker_on(page)
+
+            let b: u64 = rt_alloc(256u64)
+            assert b != 0u64
+            for i in 0u64..32u64 { rt_store_u64(b, i * 8u64, 0u64) }
+            let live1: u64 = b
+            let live2: u64 = b + 64u64
+            let w1_ready: u64 = b + 128u64
+            let word: u64 = b + 192u64
+            std.rt.atomic_store_at<u64>(live1, 1u64, std.sync.Ordering.SeqCst)
+            std.rt.atomic_store_at<u64>(live2, 1u64, std.sync.Ordering.SeqCst)
+
+            // Job 1 occupies worker 1 (the sole other permit of the 2-slot pool) in a green wait.
+            let (c1, e1, p1) = rt_job_parts_fn(|| -> () {
+                let sc: u64 = green_sched_new()
+                assert sc != 0u64
+                assert green_sched_spawn(sc, || -> () {
+                    std.rt.atomic_store_at<u32>(w1_ready, 1u32, std.sync.Ordering.Release)
+                    while std.rt.atomic_load_at<u32>(word, std.sync.Ordering.Acquire) == 0u32 {
+                        park_point(word, 0u32, .None)
+                    }
+                })
+                let (ok, _) = green_sched_run_all(sc)
+                assert ok
+                green_sched_destroy(sc)
+            })
+            let _ = pool_fork(live1, c1, e1, p1)
+            let dl0: u64 = std.rt.monotonic_ns() + 3_000_000_000u64
+            while std.rt.atomic_load_at<u32>(w1_ready, std.sync.Ordering.Acquire) == 0u32 {
+                assert std.rt.monotonic_ns() < dl0
+                let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+            }
+
+            // Job 2 is queued on the pool to wake `word`; NO thread joins yet, so Job 2 can run
+            // ONLY if one of the two green carriers lends its run permit via `enter_blocking`.
+            let (c2, e2, p2) = rt_job_parts_fn(|| -> () {
+                std.rt.atomic_store_at<u32>(word, 1u32, std.sync.Ordering.SeqCst)
+                std.rt.wake_all_u32(word)
+            })
+            let _ = pool_fork(live2, c2, e2, p2)
+
+            // Main thread (slot 0) ALSO enters a green carrier and parks on `word`, bounded by 2.5 s.
+            let sc0: u64 = green_sched_new()
+            assert sc0 != 0u64
+            let deadline: u64 = std.rt.monotonic_ns() + 2_500_000_000u64
+            assert green_sched_spawn(sc0, || -> () {
+                while std.rt.atomic_load_at<u32>(word, std.sync.Ordering.Acquire) == 0u32 {
+                    assert std.rt.monotonic_ns() < deadline
+                    park_point(word, 0u32, .Some(200_000_000u64))
+                }
+            })
+            let (ok0, _) = green_sched_run_all(sc0)
+            assert ok0
+            green_sched_destroy(sc0)
+            assert std.rt.atomic_load_at<u32>(word, std.sync.Ordering.Acquire) == 1u32
+
+            pool_wait(live1, 0u64, 1u64)
+            pool_wait(live2, 0u64, 1u64)
+            let _ = std.u64.black_box(e1)
+            let _ = std.u64.black_box(e2)
+            rt_free(b)
+        })
+        if cst != 0i32 { provide { std.os.Libc } { std.os.write_stderr(cmsg) } }
+        assert cst == 0i32
+    })
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
 }
 
 priv fn green_pool_worker_token_after_idle_child() {

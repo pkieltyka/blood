@@ -60,6 +60,25 @@ priv const BLK_FAULT_WAKE_HOOK_OFF: u64 = 17688u64;
 /// Test-only fault injection: countdown of upcoming [[blocking_spawn_on]] calls that fail as if
 /// OS thread creation returned `EAGAIN` (`0` in production).
 priv const BLK_FAULT_SPAWN_OFF: u64 = 17696u64;
+/// Process ID that first admitted work to `page`'s blocking queue (`0` until first admission,
+/// stamped once under `BLK_LOCK_OFF`). Distinguishes an inherited parent blocking queue across
+/// `fork()` from an empty page inherited before any blocking work ran.
+pub const BLK_OWNER_PID_OFF: u64 = 17704u64;
+
+/// True when `page`'s blocking queue belongs to a different process (inherited across `fork()`).
+priv fn blocking_is_foreign(page: u64) -> bool {
+    if page == 0u64 || std.os.target_os() == 3u8 { return false }
+    let owner_pid: u64 = std.rt.atomic_load_at<u64>(page + BLK_OWNER_PID_OFF, std.sync.Ordering.Acquire);
+    owner_pid != 0u64 && owner_pid != std.os.current_pid().to_u64()
+}
+
+/// Stamps `BLK_OWNER_PID_OFF` once on first admission under `BLK_LOCK_OFF`.
+priv fn blocking_stamp_owner_pid_locked(page: u64) {
+    if std.os.target_os() == 3u8 { return () }
+    if std.rt.atomic_load_at<u64>(page + BLK_OWNER_PID_OFF, std.sync.Ordering.Relaxed) == 0u64 {
+        std.rt.atomic_store_at<u64>(page + BLK_OWNER_PID_OFF, std.os.current_pid().to_u64(), std.sync.Ordering.Release)
+    }
+}
 
 /// Heap FIFO node for `std.rt.OffPoolTasks` and [[green_offload]]: `{ next, code, live, pay, gen, green, env... }` (16-byte aligned payload).
 pub const BLK_NODE_NEXT: u64 = 0u64;
@@ -205,7 +224,10 @@ pub fn blocking_reserve_at(page: u64) -> bool {
     pool_lock_no_hint(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
     let reserved: u64 = pool_ld(page + BLK_RESERVED_OFF);
     let admit: bool = pool_ld(page + BLK_QUEUED_OFF) + reserved < BLOCKING_QUEUE_CAP;
-    if admit { pool_st(page + BLK_RESERVED_OFF, reserved + 1u64) }
+    if admit {
+        blocking_stamp_owner_pid_locked(page);
+        pool_st(page + BLK_RESERVED_OFF, reserved + 1u64)
+    }
     std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
     admit
 }
@@ -340,6 +362,7 @@ priv fn blocking_wake_capacity_with(page: u64, notify_starved: bool) {
         if notify_starved { blocking_wake_waiters_at(page) }
         return ()
     }
+    if blocking_is_foreign(page) { return () }
     // One reservation at a time: reserve one worker (`BLK_TOTAL_OFF` plus one budget unit) under
     // the lock, spawn it inside a trap firewall ([[blocking_spawn_guarded]], which rolls a failed or
     // trapped spawn back), and only then consider the next, so no trap can strand reservations.
