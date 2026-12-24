@@ -1948,4 +1948,94 @@ test "OffPoolTasks: forked child starts owed worker when parent paused after blo
     assert rtb_exited_zero(rtb_fork_deferred_probe(2u64))
 }
 
+test "green_offload 16: Dns.Live.resolve and green_offload on a helper carrier let a sibling on that carrier keep running" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(10u32);
+        rtb_child_fresh_rt();
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 2u64, std.sync.Ordering.SeqCst);
+        let _ = rtb_seed_budget(16u64);
+        let main_tid: u64 = std.perf.thread_id();
+        let slot0_given = std.sync.Atomic.new<u64>(0u64);
+        let slot1_given = std.sync.Atomic.new<u64>(0u64);
+        let slot0_ran = std.sync.Atomic.new<u64>(0u64);
+        let helper_slot = std.sync.Atomic.new<u64>(0u64);
+        let helper_tid = std.sync.Atomic.new<u64>(0u64);
+        let sib_ran = std.sync.Atomic.new<u64>(0u64);
+        let sib_slot = std.sync.Atomic.new<u64>(0u64);
+        let sib_tid = std.sync.Atomic.new<u64>(0u64);
+        let offload_ok_a = std.sync.Atomic.new<u64>(0u64);
+        let dns_ok_a = std.sync.Atomic.new<u64>(0u64);
+        provide { std.tasks.GreenTasks, std.sys.Dns.Live } {
+            scope {
+                assert std.rt.carriers() == 2u64
+                let tok = std.tasks.scope_token();
+                std.rt.spawn_each_on<u64>(
+                    2u64,
+                    tok,
+                    2u64,
+                    || -> Option<u64> {
+                        let s = std.rt.carrier_slot();
+                        if s == 0u64 {
+                            if slot0_given.swap(1u64, std.sync.Ordering.AcqRel) == 0u64 { .Some(0u64) } else { .None }
+                        } else if s == 1u64 {
+                            if slot1_given.swap(1u64, std.sync.Ordering.AcqRel) == 0u64 { .Some(1u64) } else { .None }
+                        } else {
+                            .None
+                        }
+                    },
+                    |move _item: u64| -> () {},
+                    |item: u64| -> () {
+                        if item == 0u64 {
+                            slot0_ran.store(1u64, std.sync.Ordering.Release);
+                            return ()
+                        }
+                        let hslot = std.rt.carrier_slot();
+                        let htid = std.perf.thread_id();
+                        helper_slot.store(hslot, std.sync.Ordering.Release);
+                        helper_tid.store(htid, std.sync.Ordering.Release);
+                        let offloaded = std.sync.WaitFlag.new();
+                        let gate = std.sync.WaitFlag.new();
+                        scope {
+                            let dns_task = fork {
+                                let did = green_offload(|| -> () {
+                                    offloaded.notify_all();
+                                    let _ = gate.wait_timeout(3_000_000_000u64)
+                                });
+                                let v4: Vec<str> = try { std.sys.Dns.resolve("127.0.0.1")? } catch { _ => Vec.new<str>() };
+                                let loc: Vec<str> = try { std.sys.Dns.resolve("localhost")? } catch { _ => Vec.new<str>() };
+                                let has_lo: bool = false;
+                                for a in loc {
+                                    if a == "127.0.0.1" || a == "::1" { has_lo = true }
+                                }
+                                if did { offload_ok_a.store(1u64, std.sync.Ordering.Release) }
+                                if v4 == ["127.0.0.1"] && has_lo { dns_ok_a.store(1u64, std.sync.Ordering.Release) }
+                            };
+                            let sib_task = fork {
+                                if offloaded.wait_timeout(3_000_000_000u64) {
+                                    sib_slot.store(std.rt.carrier_slot(), std.sync.Ordering.Release);
+                                    sib_tid.store(std.perf.thread_id(), std.sync.Ordering.Release);
+                                    sib_ran.store(1u64, std.sync.Ordering.Release)
+                                }
+                                gate.notify_all()
+                            };
+                            std.tasks.Task.join_ok(move dns_task);
+                            std.tasks.Task.join_ok(move sib_task)
+                        }
+                    },
+                )
+            }
+        }
+        assert slot0_ran.load(std.sync.Ordering.Acquire) == 1u64
+        let htid_v = helper_tid.load(std.sync.Ordering.Acquire);
+        assert helper_slot.load(std.sync.Ordering.Acquire) == 1u64 && htid_v != 0u64 && htid_v != main_tid
+        assert sib_ran.load(std.sync.Ordering.Acquire) == 1u64
+        assert sib_slot.load(std.sync.Ordering.Acquire) == 1u64 && sib_tid.load(std.sync.Ordering.Acquire) == htid_v
+        assert offload_ok_a.load(std.sync.Ordering.Acquire) == 1u64 && dns_ok_a.load(std.sync.Ordering.Acquire) == 1u64
+        assert blocking_counts().0 >= 1u64
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
 namespace std;
