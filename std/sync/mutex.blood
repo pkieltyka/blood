@@ -144,6 +144,7 @@ pub fn Mutex.is_poisoned<T: ?Discard + std.Portable>(m: Mutex<T>) -> bool {
 /// [[mutex_os_tid]] for the carrier root, off-carrier threads, and VM fibers.
 @inline
 priv fn mutex_self_tid() -> u64 {
+    if !std.rt.green_on_carrier() { return mutex_os_tid() }
     let gid = std.rt.green_self_task_id()
     if gid != 0u64 { gid } else { mutex_os_tid() }
 }

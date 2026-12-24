@@ -1187,8 +1187,9 @@ pub fn green_io_tick() {
 }
 
 /// True when the current native thread is executing on an active green carrier (`TLS_FLAG_GREEN`
-/// set). Always `false` under the BIR VM and on WebAssembly without reading TLS.
-@inline
+/// set). Always `false` under the BIR VM and on WebAssembly without reading TLS. Inlined always:
+/// every lock, fork and join of a pool program asks this, and a call would cost more than the answer.
+@inline(always)
 pub fn green_on_carrier() -> bool {
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return false }
     (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64
@@ -1206,7 +1207,7 @@ pub fn green_active_sched() -> u64 {
 /// Returns the running green child task's lock/scope identity (`TLS_GREEN_TASK | 1`, odd so it
 /// never collides with 16-aligned OS thread IDs), or `0` for the carrier root (`TLS_GREEN_TASK ==
 /// 0`), off a carrier, under the BIR VM, or on WebAssembly.
-@inline
+@inline(always)
 pub fn green_self_task_id() -> u64 {
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
     if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }

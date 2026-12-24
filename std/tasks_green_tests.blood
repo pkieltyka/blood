@@ -347,6 +347,49 @@ test "GreenTasks: PoolTasks/OffPoolTasks fork, pool/blocking joins, and wrong-la
     }
 }
 
+test "GreenTasks: the pool calls of std.rt refuse a carrier themselves, without the check of a layer" {
+    if !green_tasks_supported() { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
+            let live = std.sync.Atomic<u64>.new(1u64)
+            provide { std.tasks.GreenTasks } {
+                scope {
+                    let t = fork {
+                        let (code, env, pay) = job_parts(|| -> () { () })
+                        let _ = std.rt.pool_fork(std.rt.atomic_addr(live), code, env, pay)
+                    }
+                    t.join_ok()
+                }
+            }
+        })
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
+            let live = std.sync.Atomic<u64>.new(1u64)
+            provide { std.tasks.GreenTasks } {
+                scope {
+                    let t = fork {
+                        let (code, env, pay) = job_parts(|| -> () { () })
+                        let _ = std.rt.blocking_fork(std.rt.atomic_addr(live), code, env, pay)
+                    }
+                    t.join_ok()
+                }
+            }
+        })
+        // Nothing is left to wait for, so only the refusal can end these two.
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
+            let live = std.sync.Atomic<u64>.new(0u64)
+            provide { std.tasks.GreenTasks } {
+                scope { std.rt.pool_wait(std.rt.atomic_addr(live), 0u64, 1u64) }
+            }
+        })
+        std.test.expect_trap_kind(std.test.TrapKind.RequiresViolation, || -> () {
+            let live = std.sync.Atomic<u64>.new(0u64)
+            provide { std.tasks.GreenTasks } {
+                scope { std.rt.blocking_wait(std.rt.atomic_addr(live), 0u64, 1u64) }
+            }
+        })
+    }
+}
+
 test "GreenTasks: a PoolTasks system thread can join a green task handle" {
     if !green_tasks_supported() { return () }
     if provide { std.tasks.PoolTasks } { Tasks.carrier_limit() } < 2u64 { return () }
@@ -1318,6 +1361,28 @@ test "GreenTasks: green_fork_local guards trap at the call before scope exit" {
     assert (st2 & 127i32) == 0i32 && ((st2 >> 8i32) & 255i32) == 101i32 && msg2.contains("requires_violation") && msg2.contains("std.tasks.det_owner_check")
     let (st3, msg3) = green_test_child_report(|| -> () { gfl_trap_off_carrier() })
     assert (st3 & 127i32) == 0i32 && ((st3 >> 8i32) & 255i32) == 101i32 && msg3.contains("requires_violation") && msg3.contains("std.tasks.det_owner_check")
+}
+
+/// Forks through `PoolTasks` or `OffPoolTasks` on a thread that is no carrier, on a frame that a green
+/// scheduler owns.
+priv fn pool_fork_on_green_frame(off_pool: bool) {
+    provide { std.tasks.PoolTasks } {
+        let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .None)
+        frame.sched = 16u64
+        if off_pool {
+            provide { std.rt.OffPoolTasks } { let _ = Tasks.fork(frame, || -> () { () }).inner.task_id }
+        } else {
+            let _ = Tasks.fork(frame, || -> () { () }).inner.task_id
+        }
+    }
+}
+
+test "GreenTasks: PoolTasks and OffPoolTasks refuse a green frame off a carrier too" {
+    if !green_tasks_supported() { return () }
+    let (st1, msg1) = green_test_child_report(|| -> () { pool_fork_on_green_frame(false) })
+    assert (st1 & 127i32) == 0i32 && ((st1 >> 8i32) & 255i32) == 101i32 && msg1.contains("std.tasks.det_owner_check")
+    let (st2, msg2) = green_test_child_report(|| -> () { pool_fork_on_green_frame(true) })
+    assert (st2 & 127i32) == 0i32 && ((st2 >> 8i32) & 255i32) == 101i32 && msg2.contains("std.tasks.det_owner_check")
 }
 
 /// Builds a probe program using `entry_fn` (`probe_spawn_each_on` or `probe_spawn_each_spread`)

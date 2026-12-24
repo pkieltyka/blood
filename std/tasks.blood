@@ -2100,9 +2100,9 @@ priv fn native_join_raw(move task: Task<(), NoError>, wait: NativeWait) {
 /// A pool fork's id is its scope's live address: joining a raw task waits for the scope to drain,
 /// a boxed one for its box. Past `max_concurrency` the owner waits until a slot frees
 /// ([[native_take_slot]]). A job the pool cannot take (no carrier thread can start, memory ran out, or
-/// the spill queue is full) runs at once on this thread.
+/// the spill queue is full) runs at once on this thread. The layer's `fork` has already refused a
+/// green carrier and a green frame, before anything of the scope changed.
 priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
-    det_owner_check(!std.rt.green_on_carrier() && frame.sched == 0u64)
     let live_addr = cell_addr(frame.live)
     task_box_check((live_addr & std.rt.TASK_ID_SCHED_MASK) == 0u64)
     let cancel_addr = cell_addr(frame.cancel_cell)
@@ -2168,7 +2168,7 @@ priv fn pool_scope_exit(frame: ScopeFrame) {
             }
         }
     }
-    if live_v != 0u64 || (!std.rt.green_on_carrier() && std.rt.task_tls_read(std.rt.TLS_POOL_SLOT_HINT) == 1u64) {
+    if live_v != 0u64 || (std.rt.task_tls_read(std.rt.TLS_POOL_SLOT_HINT) == 1u64 && !std.rt.green_on_carrier()) {
         std.rt.pool_wait(live_addr, 0u64, 1u64)
     }
     if tracked || live_v != 0u64 {
@@ -2281,9 +2281,9 @@ priv fn blocking_admitted_check(admitted: bool) requires admitted {}
 /// producer, or waiting on it). A producer outside any blocking job instead queues the job behind
 /// the busy workers, so `fork(receiver)` followed by a send never runs the receiver before the send
 /// ([[std.rt.blocking_fork]]). A job whose worker failed to start and that no idle worker can take
-/// comes back unrun (`.SpawnFailed`) and runs on its producer too, never dropped.
+/// comes back unrun (`.SpawnFailed`) and runs on its producer too, never dropped. The layer's
+/// `fork` has already refused a green carrier and a green frame.
 priv fn blocking_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
-    det_owner_check(!std.rt.green_on_carrier() && frame.sched == 0u64)
     let live_addr = cell_addr(frame.live)
     task_box_check((live_addr & std.rt.TASK_ID_SCHED_MASK) == 0u64)
     let cancel_addr = cell_addr(frame.cancel_cell)
