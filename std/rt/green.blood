@@ -2193,6 +2193,7 @@ priv fn green_slots_keep_range(head: u64, lo: u64, hi: u64) -> (u64, u64) {
 /// retaining only the head slab (`GSCHED_SLABS_HEAD`).
 @overflow(trap)
 priv fn green_slabs_trim(sched: u64) {
+    if !std.os.linux() { return () }
     let slabs: u64 = rt_load_u64(sched, GSCHED_SLAB_COUNT);
     if slabs <= 1u64 { return () }
     if rt_load_u64(sched, GSCHED_FREE_COUNT) != slabs * GREEN_SLAB_STACKS { return () }
@@ -3803,7 +3804,7 @@ priv fn green_helper_report_boot(table: u64) {
 /// scheduler loop forever. Returns only if `green_sched_new()` fails (after reporting boot).
 @overflow(trap)
 priv fn green_helper_main(page: u64) {
-    if page == 0u64 { return () }
+    if !std.os.linux() || page == 0u64 { return () }
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     if table == 0u64 { return () }
     let sched: u64 = if green_fault_take(page, GREEN_FAULT_HELPER_SCHED_OFF) != 0u64 {
@@ -3835,7 +3836,7 @@ priv fn green_helper_main(page: u64) {
 /// (`0` to the configured width `- 1`). Later calls return the same number.
 @overflow(trap)
 pub fn green_helpers_ensure() -> u64 {
-    if !green_platform_ok() { return 0u64 }
+    if !std.os.linux() || !green_platform_ok() { return 0u64 }
     let page: u64 = pool_page();
     if page == 0u64 || !green_publish(page) { return 0u64 }
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
@@ -3916,6 +3917,7 @@ pub fn green_helpers_ensure() -> u64 {
 /// copy cannot be allocated. Traps when `k` is not below [[green_helpers_ensure]].
 @overflow(trap)
 pub fn green_helper_spawn(k: u64, live: u64, code: u64, raw_env: u64, pay: u64) -> bool {
+    if !std.os.linux() { return false }
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
     let table: u64 = if page != 0u64 {
         std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire)
