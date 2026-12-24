@@ -1399,10 +1399,10 @@ priv fn blocking_wake_green(live: u64) {
 
 /// Admits a single job from a `GreenTasks` carrier onto the cached blocking OS-thread pool when an
 /// idle worker exists or a new worker can be reserved below the pool's cap and shared OS-thread
-/// budget. Never books `BLK_SPAWN_DEFERRED_OFF`. If older jobs are already queued and take the new
-/// worker first, the green job can briefly wait behind them until a worker pops it or the 10 ms
-/// claim deadline reclaims it. Returns `(node, gen)` on admission, or `(0, 0)` on refusal with the
-/// pool's state unchanged.
+/// budget with no older job owed a deferred worker (`BLK_SPAWN_DEFERRED_OFF == 0`). Never books
+/// `BLK_SPAWN_DEFERRED_OFF`. The 10 ms claim deadline still bounds a starting worker that dies
+/// before popping the job, and a pool cap raised while older jobs are queued. Returns
+/// `(node, gen)` on admission, or `(0, 0)` on refusal with the pool's state unchanged.
 @overflow(trap)
 priv fn blocking_admit_green(live: u64, code: u64, env: u64, pay: u64) -> (u64, u64) {
     if std.os.target_os() == 3u8 { return (0u64, 0u64) }
@@ -1444,7 +1444,7 @@ priv fn blocking_admit_green(live: u64, code: u64, env: u64, pay: u64) -> (u64, 
         std.rt.atomic_store_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, 0u64, std.sync.Ordering.Release);
         let _ = std.rt.atomic_fetch_add_at<u32>(page + BLK_WAKE_OFF, 1u32, std.sync.Ordering.Release);
         wake_one = true
-    } else if total < base_cap && shared_budget_try_reserve(page) {
+    } else if pool_ld(page + BLK_SPAWN_DEFERRED_OFF) == 0u64 && total < base_cap && shared_budget_try_reserve(page) {
         std.rt.atomic_store_at<u64>(page + BLK_TOTAL_OFF, total + 1u64, std.sync.Ordering.SeqCst);
         need_spawn = true
     } else {
