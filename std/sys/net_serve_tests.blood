@@ -1885,18 +1885,20 @@ priv fn sv_run_budget_child(mode: u64, budget: u64, limit: u64, grace_ns: i64) -
                 }
             }
         } else {
-            // Normal-size pool with two workers held busy in another scope: size check must not refuse it.
+            // Normal-size pool with two workers held busy in another scope: configured capacity must
+            // stay unchanged (not drop as a free-place check would), and the server must not be refused.
             provide { std.tasks.PoolTasks } {
+                let cap_before = std.rt.pool_detached_cap()
                 let entered = std.sync.Atomic.new(0u64)
                 let release = std.sync.WaitFlag.new()
                 scope {
                     let b1 = fork {
                         let _ = entered.fetch_add(1u64, std.sync.Ordering.AcqRel)
-                        let _ = release.wait_timeout(4_000_000_000u64)
+                        release.wait_timeout(4_000_000_000u64)
                     }
                     let b2 = fork {
                         let _ = entered.fetch_add(1u64, std.sync.Ordering.AcqRel)
-                        let _ = release.wait_timeout(4_000_000_000u64)
+                        release.wait_timeout(4_000_000_000u64)
                     }
                     let t_wait = std.rt.monotonic_ns()
                     while entered.load(std.sync.Ordering.Acquire) < 2u64 && std.rt.monotonic_ns() - t_wait < 2_000_000_000u64 {
@@ -1904,6 +1906,8 @@ priv fn sv_run_budget_child(mode: u64, budget: u64, limit: u64, grace_ns: i64) -
                     }
                     let c = if entered.load(std.sync.Ordering.Acquire) < 2u64 {
                         33i32
+                    } else if std.rt.pool_detached_cap() != cap_before {
+                        34i32
                     } else {
                         scope {
                             let stop = std.tasks.scope_token()
@@ -1911,9 +1915,9 @@ priv fn sv_run_budget_child(mode: u64, budget: u64, limit: u64, grace_ns: i64) -
                         }
                     }
                     release.notify_all()
-                    b1.join_ok()
-                    b2.join_ok()
-                    c
+                    let ok1 = b1.join_ok()
+                    let ok2 = b2.join_ok()
+                    if !ok1 || !ok2 { 35i32 } else { c }
                 }
             }
         }
