@@ -234,9 +234,9 @@ bound).
 `GreenTasks` has lower medians than Go at every core count, though on 1 core the ranges overlap
 (27.2–30.4 vs 29.6–30.4 µs) and on 8 cores they meet at 32.8 µs (one 10 ms clock tick is 0.4 µs per
 connection here, so 31.6 against 32.8 µs is three ticks). `GreenTasks`'s median rises by 4.4 µs
-(+16 %) from 1 to 8 cores (above the single-core spread); profile before changing the shared cancel
-hub or slots vector. One `green` run saw a brief foreign-CPU burst (`foreign_pct=378`), giving the
-30.4 µs high end.
+(+16 %) from 1 to 8 cores (above the single-core spread); the profile below shows this is sparse
+per-core load rather than contention in `Net.serve`. One `green` run saw a brief foreign-CPU burst
+(`foreign_pct=378`), giving the 30.4 µs high end.
 
 ### `new` (1,000 new clients onto `echo-1000`; last first reply `first_max`, ms)
 
@@ -272,3 +272,29 @@ return it answers more requests on 1, 2 and 4 cores, with a lower p99 at every c
   connections, ~50 MiB total RSS).
 - **Idle non-polling:** verified on 1 and 4 carriers (`serve: a call at the top of a program, with
   no scope around it, does not poll (GreenTasks)` passed on PR #50).
+
+### Profile of `short` (1 vs 8 cores)
+
+Measured on `92e37fcbc63bc8441b8a40626883ff6c9a569c11` (`blood` 0.0.19 `#80086cc5`, `ulimit -n 65536`,
+2 s warm-up):
+
+- **Shared completion word is not the cause of the +4.4 µs:** five paired rounds in turns (10 s
+  window) comparing `std/rt/mem.blood` as-is against spreading `green_completion_word` with
+  `^ (live >> 24)` gave identical 8-core medians: `base` 32.0 [31.6–32.0] vs `xor` 32.0
+  [31.6–32.0] µs/connection (1 core: 27.6 [27.2–28.0] vs 27.2 [26.8–27.6] µs). `strace -f -c`
+  recorded 0 `eventfd` `write` calls across ~6,770 connections (zero cross-carrier wakes:
+  `spawn_each_local` waits on its per-carrier channel, not on `live`). `strace -f -e trace=futex`
+  confirmed the 7 helper carriers collided on one completion word (`base`) and spread across 8 words
+  (`xor`), but at 312 connections/s per core that caused no measurable cost.
+- **Cause of the +4.4 µs is sparse per-core load:** at 2,500 connections/s total, 8 cores handle
+  only 312 connections/s each (<1 % busy; mid-window frequencies dropped to 3.31–5.12 GHz on half
+  the cores under `powersave` while 1 core stayed at 5.49 GHz). Single-run rate controls: 1 core at
+  10,000/s took 27.0 µs/connection, 1 core at 2,500/s took 27.6 µs, 8 cores at 10,000/s (1,250/s
+  per core) dropped to 29.2 µs (`base`) / 28.6 µs (`xor`), and 1 core alone at 312/s rose to
+  36.0 µs/connection. Every syscall in `strace -f -c`—including thread-local `fcntl`,
+  `rt_sigprocmask` and `setsockopt`—slowed by 12–21 % per call on 8 cores at 2,500/s.
+- **Per-connection syscalls (25/connection, identical on 1 and 8 cores):** 10.0 `fcntl`, 2.0
+  waiterless `futex(FUTEX_WAKE_PRIVATE)` (99.9 % returning 0: 1.0 at task exit on the completion
+  word, 1.0 on the per-carrier `more` channel), 2.0 `rt_sigprocmask` (task start), 3.0 `epoll_wait`,
+  2.0 `accept4` (1 ok, 1 `EAGAIN`), 2.0 `recvfrom` (data + EOF), 1.0 `sendto`, 1.0 `close`, 1.0
+  `setsockopt`, and 1.0 `epoll_ctl`.
