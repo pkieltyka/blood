@@ -3744,10 +3744,10 @@ priv const SPAWN_EACH_TRAP_POLL_NS: u64 = 10_000_000u64
 ///   tasks then have no thread and the program hangs ([[GreenTasks]] has no such limit where it
 ///   runs on green threads). The native [[Tasks.Deterministic]] runs one item at a time.
 ///   [[GreenTasks]] suits many items that wait.
-/// - **Order on GreenTasks.** A new task runs at once, before tasks that are ready already. After 64
-///   items in a row whose `next` did not wait, 64 ready tasks get one turn each, and then the next 64
-///   items start. So a `run` that computes long before its first wait delays the ready tasks up to 64
-///   times that long.
+/// - **Order on GreenTasks.** On a green carrier each new item starts ahead of ready tasks. After 256
+///   consecutive immediate answers from `next`, this loop moves behind every ready task. Work before
+///   the first wait adds up across the burst, and several loops can each run a burst before a task
+///   gets its turn.
 /// - **Inside a recoverable `@export`** the loop wakes 100 times a second while `next` waits, to
 ///   notice a task that trapped. It then cancels the others and raises the trap once `next`
 ///   returns (unless `next` itself trapped or wakes on cancel).
@@ -3882,11 +3882,13 @@ priv fn spawn_each_local<T: ?Discard + std.Portable>(handlers: CancelToken, max_
         at_once = if frame.sched != 0u64 && more.len() > 0u64 { at_once + 1u64 } else { 0u64 }
         if at_once == SPAWN_EACH_BURST {
             at_once = 0u64
-            spawn_each_turns()
+            let _ = Tasks.yield_now(frame)
         }
         let got = try { more.recv()? } catch { std.sync.ChannelClosed {} => false }
         if !got { break }
     }
+    // Tasks that call this again and again with short lists never reach a whole burst.
+    if at_once >= SPAWN_EACH_BURST_END { let _ = Tasks.yield_now(frame) }
     let quiet = par_scope_exit_quiet(frame)
     par_scope_exit(accept)
     std.sync.Channel.release(move more)
@@ -3935,10 +3937,11 @@ priv fn spawn_each_scoped<T: ?Discard + std.Portable>(handlers: CancelToken, max
         at_once = if frame.sched != 0u64 && more.len() > 0u64 { at_once + 1u64 } else { 0u64 }
         if at_once == SPAWN_EACH_BURST {
             at_once = 0u64
-            spawn_each_turns()
+            let _ = Tasks.yield_now(frame)
         }
         if !spawn_each_more(more, live_addr, dispatch, accepting) { break }
     }
+    if at_once >= SPAWN_EACH_BURST_END { let _ = Tasks.yield_now(frame) }
     let quiet = par_scope_exit_quiet(frame)
     par_scope_exit(accept)
     if tracked {
@@ -3951,16 +3954,12 @@ priv fn spawn_each_scoped<T: ?Discard + std.Portable>(handlers: CancelToken, max
     task_box_check(quiet)
 }
 
-/// How many items whose `next` did not wait both loops start on a carrier before as many ready tasks
-/// get a turn ([[spawn_each_turns]]).
-priv const SPAWN_EACH_BURST: u64 = 64u64
-
-/// Lets [[SPAWN_EACH_BURST]] ready tasks of this carrier run, one turn each, and then the loop again. Going
-/// to the end of the ready queue would let all of them run: with 1,000 busy connections a server then
-/// takes only 64 new clients in about 8 ms.
-priv fn spawn_each_turns() {
-    for _ in 0u64..SPAWN_EACH_BURST { std.rt.green_yield_second() }
-}
+/// How many items whose `next` did not wait [[spawn_each_local]] and [[spawn_each_scoped]] start on a
+/// carrier before the loop goes behind every ready task. A server with 1,000 busy connections answers
+/// 1,000 new clients in about 55 ms, with 64 in about 120. A `run` that computes costs the others more.
+priv const SPAWN_EACH_BURST: u64 = 256u64
+/// A loop that ends after at least this many such answers in a row goes behind every ready task too.
+priv const SPAWN_EACH_BURST_END: u64 = 64u64
 
 /// Calls `next` in a scope of its own under `accepting`.
 priv fn spawn_each_next<T: ?Discard + std.Portable>(accepting: CancelToken, next: || -> Option<T> from {}) -> Option<T> needs { Tasks } {
