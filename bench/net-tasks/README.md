@@ -6,7 +6,7 @@ Opt-in, Linux x86-64: the packages are not workspace members and no CI job runs 
 | Path | What it is |
 |---|---|
 | `pool/handler.blood` | The connection handler of every Blood server here |
-| `server.blood` | The Blood server: `Net.serve_each`, under `GreenTasks` or `PoolTasks` |
+| `server.blood` | The Blood server: `Net.serve` (`green`) or `Net.serve_each` (`green-each`, `pool`) |
 | `../scheduler-eval/go/netserver` | The Go server: `net.TCPListener`, one goroutine per connection |
 | `client.blood`, `hist.blood` | The load client |
 | `run.blood` | Starts a server, loads it, reads `/proc`, prints one line per point |
@@ -29,16 +29,21 @@ timeouts. Go keeps the runtime's defaults for the garbage collector, stacks and 
 
 ## Servers and loads
 
-One-core servers run on CPU 2. The others may use CPUs 0 to 7 and 16 to 23, eight cores with two
-threads each. The client's workers have CPUs 8 to 15 to themselves. The numbers fit a machine with
-16 cores in this order; see the constants in `run.blood`.
+One-core servers run on CPU 2. The fixed-width multi-core servers (`green2`, `green4`, `green8`,
+`go2`, `go4`, `go8`) run on the first N of CPUs 0 to 7, one thread of each core. `go` and `pool` may
+use CPUs 0 to 7 and 16 to 23, eight cores with two threads each. The client's workers have CPUs 8 to
+15 to themselves. The numbers fit a machine with 16 cores in this order; see the constants in
+`run.blood`.
 
 | Server | |
 |---|---|
-| `green` | `GreenTasks`, one core |
+| `green` | `GreenTasks` with `Net.serve`, one core (`BLOOD_THREADS=1`) |
+| `green-each` | `GreenTasks` with `Net.serve_each`, one core (`BLOOD_THREADS=1`) |
+| `green2`, `green4`, `green8` | `GreenTasks` with `Net.serve`, `BLOOD_THREADS=N` on the first N of CPUs 0 to 7 |
 | `go1` | Go with `GOMAXPROCS=1`, one core |
-| `go` | Go with its default, eight cores |
-| `pool` | `PoolTasks`, eight cores. It holds about 250 connections, so only `echo-104` and `short` fit |
+| `go2`, `go4`, `go8` | Go with `GOMAXPROCS=N` on the first N of CPUs 0 to 7 |
+| `go` | Go with its default, eight cores (16 hardware threads) |
+| `pool` | `PoolTasks` with `Net.serve_each`, eight cores. It holds about 250 connections, so only `echo-104` and `short` fit |
 | `pool-before`, `pool-now` | `pool/main.blood` on one core, built with the `std` before and after |
 
 | Load | |
@@ -69,7 +74,7 @@ blood --frozen build --release bench.netpool.main -o BIN_DIR/pool-now
 
 `pool-before` is `bench.netpool.main` too, with the `std` of 60c24dd17b52511a87640942ba29cc56fb86b732,
 the upstream commit that `GreenTasks` sits on. There, delete the files directly in `bench/net-tasks` and
-leave that package out of `workspace.blood`: `serve_each` does not exist yet. The Go server, in
+leave that package out of `workspace.blood`: `serve` and `serve_each` do not exist yet. The Go server, in
 `bench/scheduler-eval/go`: `go build -o BIN_DIR/netserver ./netserver`.
 
 ## Run
