@@ -2452,13 +2452,14 @@ priv fn green_scope_exit(frame: ScopeFrame) {
 /// Runs every task of a scope on the thread that opened the outermost scope, each on its own stack.
 /// A task that waits (`join`, scope exit, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, `Latch`,
 /// `Barrier`, `CancelToken`, `Clock.Live.sleep`, `wait_any` over channels, timers and descriptors,
-/// `std.sys.Poll.Live.wait`, and blocking `std.sys.Net.Live` socket calls) hands the thread to a
+/// `std.sys.Poll.Live.wait`, blocking `std.sys.Net.Live` socket calls, and `std.sys.Dns.Live.resolve`
+/// when a blocking worker is free; cancel waits until the lookup returns) hands the thread to a
 /// sibling, so thousands of waiting tasks need no more threads. Tasks never run at the same time:
 /// use [[PoolTasks]] for CPU work.
 ///
 /// - Everything else holds the thread: computation, file calls (including `sendfile`'s fallback
-///   file read), `std.sys.run_batch`, `std.sys.Dns.resolve`, and C calls. A loop that spins on an
-///   atomic until a sibling changes it never ends.
+///   file read), `std.sys.run_batch`, `std.sys.Dns.Live.resolve` while all blocking workers are
+///   busy, and C calls. A loop that spins on an atomic until a sibling changes it never ends.
 /// - `width()` is 1, so `par_map` and `par_for` run items one after another; items that wait for
 ///   each other hang there and need `fork`.
 /// - A task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
