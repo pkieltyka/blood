@@ -388,6 +388,26 @@ priv fn linux_try_recv(fd: i32) -> std.Option<std.sys.Signal> needs { std.os.Epo
     }
 }
 
+/// On a Linux `GreenTasks` carrier: one wait for a signal on `fd` that parks the task, deaf to
+/// a cancel. The outer `None` means: wait as before.
+priv fn signal_wait_parked(fd: i32, timeout_ns: std.Option<u64>) -> std.Option<std.Option<std.sys.Signal>> needs { std.os.EpollSys } fails { std.sys.IoError } {
+    if !std.os.linux() || !std.rt.green_on_carrier() { return std.Option.None }
+    if timeout_ns is std.Option.Some { value: 0u64 } { return std.Option.None }
+    let dl: u64 = std.rt.green_io_deadline(timeout_ns);
+    if (timeout_ns is std.Option.Some) && dl == 0u64 { return std.Option.None }
+    let gr: i64 = std.rt.green_io_wait_deaf(fd, std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE, dl);
+    if gr == std.rt.GREEN_IO_READY {
+        return std.Option.Some { value: linux_try_recv(fd)? }
+    }
+    if gr == std.rt.GREEN_IO_TIMED_OUT {
+        return std.Option.Some { value: std.Option.None }
+    }
+    if gr == std.rt.GREEN_IO_CLOSED {
+        fail std.sys.io_of(std.os.EBADF, "")
+    }
+    std.Option.None
+}
+
 /// One pending Linux signal, waiting at most `timeout_ns` for one: a signal that already arrived
 /// is read without a syscall, and a timeout or a signal that ended the wait early answers `None`
 /// for the caller to wait again.
@@ -395,21 +415,24 @@ priv fn signal_linux_wait(fd: i32, timeout_ns: std.Option<u64>) -> std.Option<st
     if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") };
     match linux_try_recv(fd)? {
         std.Option.Some { value } => std.Option.Some { value },
-        std.Option.None {} => signal_wait_sliced(timeout_ns, |step: std.Option<u64>| -> SignalWaitStep {
-            let fds: std.os.PollBatch = std.os.poll_batch(fd, std.os.POLLIN);
-            let rc: i32 = try {
-                std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), std.sys.poll_timeout_ms(step))?
-            } catch {
-                std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
-            };
-            if rc > 0 {
-                .Done { value: linux_try_recv(fd)? }
-            } else if rc != 0 {
-                .Done { value: std.Option.None }
-            } else {
-                .Retry
-            }
-        })?,
+        std.Option.None {} => match signal_wait_parked(fd, timeout_ns)? {
+            std.Option.Some { value } => value,
+            std.Option.None {} => signal_wait_sliced(timeout_ns, |step: std.Option<u64>| -> SignalWaitStep {
+                let fds: std.os.PollBatch = std.os.poll_batch(fd, std.os.POLLIN);
+                let rc: i32 = try {
+                    std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), std.sys.poll_timeout_ms(step))?
+                } catch {
+                    std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+                };
+                if rc > 0 {
+                    .Done { value: linux_try_recv(fd)? }
+                } else if rc != 0 {
+                    .Done { value: std.Option.None }
+                } else {
+                    .Retry
+                }
+            })?,
+        },
     }
 }
 

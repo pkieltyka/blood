@@ -195,13 +195,33 @@ pub fn std.sys.pal_watch_linux_rm_watch(ifd: i32, wd: i32) needs { std.sys.Fs } 
 }
 
 /// Waits up to `timeout_ms` on the Linux watcher's `epoll` fd. Returns `true` when readable,
-/// `false` on timeout or `EINTR`.
+/// `false` on timeout or `EINTR`. On a Linux `GreenTasks` carrier, a non-zero timeout parks the
+/// task until `ep` is readable or the timeout passes (a cancel does not end the wait, and an
+/// unrelated signal handled while parked does not end the wait early with `false`).
 pub fn std.sys.pal_watch_linux_wait(ep: i32, timeout_ms: i32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        let wait_ms: i32 = timeout_ms;
+        if timeout_ms != 0i32 && std.rt.green_on_carrier() {
+            let dl: u64 = if timeout_ms < 0i32 {
+                0u64
+            } else {
+                std.rt.green_io_deadline(std.Option.Some { value: timeout_ms.to_u64() * 1_000_000u64 })
+            };
+            if timeout_ms < 0i32 || dl != 0u64 {
+                let gr: i64 = std.rt.green_io_wait_deaf(
+                    ep,
+                    std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE,
+                    dl,
+                );
+                if gr == std.rt.GREEN_IO_TIMED_OUT { return false }
+                if gr == std.rt.GREEN_IO_CLOSED { fail std.sys.io_of(std.os.EBADF, "epoll_wait") }
+                if gr == std.rt.GREEN_IO_READY { wait_ms = 0i32 }
+            }
+        }
         provide { LinuxInotifySys } {
             let evs: std.os.EpollEvents = std.os.EpollEvents { words: [0u32; 256] }
             let n: i32 = try {
-                LinuxInotifySys.epoll_wait(ep, mut evs, 8i32, timeout_ms)?
+                LinuxInotifySys.epoll_wait(ep, mut evs, 8i32, wait_ms)?
             } catch {
                 std.os.Errno { code } => {
                     if code == std.os.EINTR {
@@ -233,12 +253,16 @@ pub fn std.sys.pal_watch_linux_read(ifd: i32, mut buf: [u8]) -> i64 needs { std.
 }
 
 /// Closes both Linux watcher descriptors (`ep` and `ifd`). Safe on negative descriptors.
+/// Closes `ep` through `std.os.close` so any green task parked in [[std.sys.pal_watch_linux_wait]]
+/// wakes with `EBADF`.
 pub fn std.sys.pal_watch_linux_close(ifd: i32, ep: i32) needs { std.sys.Fs } {
     if std.os.target() is .Linux && std.sys.allows_native_watch() {
-        provide { LinuxInotifySys } {
-            if ep >= 0i32 {
-                let _ = try { LinuxInotifySys.close(ep)? } catch { std.os.Errno { .. } => 0i32 }
+        if ep >= 0i32 {
+            provide { std.os.Libc } {
+                std.os.close_quiet(move std.os.from_raw(ep))
             }
+        }
+        provide { LinuxInotifySys } {
             if ifd >= 0i32 {
                 let _ = try { LinuxInotifySys.close(ifd)? } catch { std.os.Errno { .. } => 0i32 }
             }
