@@ -88,8 +88,8 @@ test "spawn_each_in on GreenTasks: cancelling the enclosing scope reaches next a
 test "spawn_each_in on PoolTasks: cancelling the enclosing scope reaches next and the task, also after a grace time" { provide { PoolTasks } { si_hard(false); si_hard(true) } }
 
 priv fn si_note(order: std.sync.Mutex<std.Vec<u64>>, n: u64) { order.with { mut v => v.push(n) } }
-/// Three tasks are ready when 100 items arrive that never wait. Answers the order in which all of them
-/// ran: the items as 0 to 99, the tasks as 1000 to 1002.
+/// Three tasks are ready when 300 items arrive that never wait. Answers the order in which all of them
+/// ran: the items as 0 to 299, the tasks as 1000 to 1002.
 priv fn si_order() -> std.Vec<u64> needs { Tasks } {
     let order = std.sync.Mutex.new<std.Vec<u64>>(std.Vec.new())
     let s = si_seen()
@@ -97,7 +97,7 @@ priv fn si_order() -> std.Vec<u64> needs { Tasks } {
         let queued = [fork { si_note(order, 1000u64 + i) } for i in 0..3u64]
         spawn_each<SeItem>(200u64, || -> Option<SeItem> {
             let id = se_add(s.at, 1u64)
-            if id < 100u64 { .Some(SeItem { id }) } else { .None }
+            if id < 300u64 { .Some(SeItem { id }) } else { .None }
         }, |move item: SeItem| -> () { se_finish(move item, s.ended) }, |item: SeItem| -> () {
             si_note(order, item.id)
         })
@@ -105,10 +105,10 @@ priv fn si_order() -> std.Vec<u64> needs { Tasks } {
     }
     let got = std.sync.Mutex.into_inner(move order)
     // `se_finish` adds up the numbers from 1.
-    assert se_load(s.ended) == 5050u64
+    assert se_load(s.ended) == 45150u64
     got
 }
-test "spawn_each: on a carrier an item runs at once, and ready tasks get their turn after 64 items" {
+test "spawn_each: on a carrier an item runs at once, and ready tasks get their turn after 256 items" {
     if !std.rt.green_platform_ok() { return }
     provide { GreenTasks } {
         // From the carrier's root, and from one of its tasks.
@@ -117,12 +117,100 @@ test "spawn_each: on a carrier an item runs at once, and ready tasks get their t
             t.join_ok()
         }
         for got in [si_order(), move child] {
-            assert got.len() == 103u64
-            for i in 0..103u64 {
-                let want = if i < 64u64 { i } else if i < 67u64 { 936u64 + i } else { i - 3u64 }
+            assert got.len() == 303u64
+            for i in 0..303u64 {
+                let want = if i < 256u64 { i } else if i < 259u64 { 744u64 + i } else { i - 3u64 }
                 assert (got.get(i) ?? 9999u64) == want
             }
         }
+    }
+}
+
+/// Two loops on one carrier beside two ready tasks, which count their turns.
+priv struct SiTwo { first: std.sync.Atomic<u64>, second: std.sync.Atomic<u64>, stop: std.sync.Atomic<u64>, checked: std.sync.Atomic<u64>, missed: std.sync.Atomic<u64> }
+/// Takes one turn after the other until both loops are done.
+priv fn si_count_turns(s: SiTwo, turns: std.sync.Atomic<u64>) {
+    while se_load(s.stop) == 0u64 {
+        let _ = se_add(turns, 1u64)
+        let _ = std.rt.green_yield()
+    }
+}
+/// The next of 1,024 items that never wait. With `spread` only the loop of carrier 0 gets them.
+priv fn si_two_next(at: std.sync.Atomic<u64>, spread: bool) -> Option<u64> {
+    if spread && std.rt.carrier_slot() != 0u64 { return .None }
+    let id = se_add(at, 1u64)
+    if id < 1024u64 { .Some(id) } else { .None }
+}
+/// The last item of a burst notes the turns so far, the first item of the next burst compares.
+priv fn si_two_run(s: SiTwo, first: std.sync.Atomic<u64>, second: std.sync.Atomic<u64>, id: u64) {
+    if id % 256u64 == 255u64 {
+        first.store(se_load(s.first), std.sync.Ordering.Release)
+        second.store(se_load(s.second), std.sync.Ordering.Release)
+    } else if id % 256u64 == 0u64 && id > 0u64 {
+        let _ = se_add(s.checked, 1u64)
+        if se_load(s.first) == se_load(first) || se_load(s.second) == se_load(second) { let _ = se_add(s.missed, 1u64) }
+    }
+}
+priv fn si_two_loop(s: SiTwo, spread: bool) needs { Tasks } {
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let first = std.sync.Atomic.new<u64>(0u64)
+    let second = std.sync.Atomic.new<u64>(0u64)
+    if spread {
+        scope {
+            let all = scope_token()
+            std.rt.spawn_each_on<u64>(2u64, all, 8u64, || -> Option<u64> { si_two_next(at, true) }, |move _id: u64| -> () {}, |id: u64| -> () { si_two_run(s, first, second, id) })
+        }
+    } else {
+        spawn_each<u64>(8u64, || -> Option<u64> { si_two_next(at, false) }, |move _id: u64| -> () {}, |id: u64| -> () { si_two_run(s, first, second, id) })
+    }
+}
+priv fn si_two_loops(spread: bool) needs { Tasks } {
+    let s = SiTwo { first: std.sync.Atomic.new(0u64), second: std.sync.Atomic.new(0u64), stop: std.sync.Atomic.new(0u64), checked: std.sync.Atomic.new(0u64), missed: std.sync.Atomic.new(0u64) }
+    scope {
+        let one = fork { si_two_loop(s, spread) }
+        let two = fork { si_two_loop(s, spread) }
+        let a = fork { si_count_turns(s, s.first) }
+        let b = fork { si_count_turns(s, s.second) }
+        one.join_ok()
+        two.join_ok()
+        s.stop.store(1u64, std.sync.Ordering.Release)
+        a.join_ok()
+        b.join_ok()
+    }
+    assert se_load(s.checked) == 6u64
+    assert se_load(s.missed) == 0u64
+}
+test "spawn_each: with two loops on a carrier every ready task gets a turn between two bursts of a loop" {
+    if !std.rt.green_platform_ok() { return }
+    provide { GreenTasks } {
+        si_two_loops(false)
+        if std.rt.carriers() >= 2u64 { si_two_loops(true) }
+    }
+}
+
+/// Whether a task that is ready runs while `spawn_each` starts `n` items that never wait and ends.
+priv fn si_sibling_ran(n: u64) -> bool needs { Tasks } {
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let ran = std.sync.Atomic.new<u64>(0u64)
+    let before = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        let sibling = fork { let _ = se_add(ran, 1u64) }
+        spawn_each<u64>(8u64, || -> Option<u64> {
+            let id = se_add(at, 1u64)
+            if id < n { .Some(id) } else { .None }
+        }, |move _id: u64| -> () {}, |_id: u64| -> () {})
+        before.store(se_load(ran), std.sync.Ordering.Release)
+        sibling.join_ok()
+    }
+    se_load(before) == 1u64
+}
+test "spawn_each: a short list on a carrier gives ready tasks a turn at its end, from 63 items on" {
+    if !std.rt.green_platform_ok() { return }
+    provide { GreenTasks } {
+        // The end of the list is the 64th answer.
+        assert si_sibling_ran(63u64)
+        assert si_sibling_ran(200u64)
+        assert !si_sibling_ran(62u64)
     }
 }
 
