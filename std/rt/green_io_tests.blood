@@ -935,6 +935,163 @@ test "green io: GREEN_IO_ONCE holds until the last waiter has left, whichever wa
     }
 }
 
+/// Counts how often `task` stands in `sched`'s ready queue.
+priv fn gio_times_ready(sched: u64, task: u64) -> u64 {
+    let n: u64 = 0u64;
+    let cur: u64 = rt_load_u64(sched, GSCHED_READY_HEAD);
+    while cur != 0u64 {
+        if cur == task { n += 1u64 }
+        cur = rt_load_u64(cur, GTASK_NEXT)
+    }
+    n
+}
+
+test "green io: an event wakes its task without a look at the others in the bucket" {
+    if !gio_supported() { return () }
+    let (st, _) = gio_child(|| -> () {
+        let sched: u64 = green_sched_new();
+        assert sched != 0u64
+        defer green_sched_destroy(sched)
+        let (a, b) = gio_socketpair();
+        let me = GioWord {};
+        let me_a: u64 = gio_word_addr(me);
+        // Two entries in front of the task's own: the first on a page that will allow no access.
+        let area: u64 = 65536u64;
+        let decoy: u64 = provide { RtSys } {
+            RtSys.mmap(0u64, 2u64 * area, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64)
+        };
+        assert decoy != 0u64 && decoy != MAP_FAILED
+        let next: u64 = decoy + area;
+        assert green_sched_spawn(sched, || -> () {
+            std.rt.atomic_store_at<u64>(me_a, green_current_waiter(sched), std.sync.Ordering.Release);
+            assert green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(2_000_000_000u64))) == GREEN_IO_READY
+            gio_expect_byte(a, 0x01u8)
+        })
+        assert green_sched_spawn(sched, || -> () {
+            let task: u64 = std.rt.atomic_load_at<u64>(me_a, std.sync.Ordering.Acquire);
+            let bkt: u64 = std.rt.atomic_load_at<u64>(task + GTASK_WAIT_BUCKET, std.sync.Ordering.Acquire);
+            assert bkt != 0u64
+            let head: u64 = rt_load_u64(bkt, GBKT_HEAD);
+            rt_store_u64(decoy, GTASK_WAIT_NEXT, next);
+            rt_store_u64(next, GTASK_WAIT_PREV, decoy);
+            rt_store_u64(next, GTASK_WAIT_NEXT, head);
+            rt_store_u64(head, GTASK_WAIT_PREV, next);
+            rt_store_u64(bkt, GBKT_HEAD, decoy);
+            assert provide { RtSys } { RtSys.mprotect(decoy, area, PROT_NONE) } == 0i32
+            assert gio_try_send_byte(b, 0x01u8) == 1i64
+            assert green_poller_poll_now(sched) == 1u64
+            assert std.rt.atomic_load_at<u64>(task + GTASK_WAIT_BUCKET, std.sync.Ordering.Acquire) == 0u64
+            assert gio_times_ready(sched, task) == 1u64
+            assert provide { RtSys } { RtSys.mprotect(decoy, area, PROT_READ | PROT_WRITE) } == 0i32
+            green_bucket_unlink_locked(bkt, next);
+            green_bucket_unlink_locked(bkt, decoy)
+        })
+        let (ok, _) = green_sched_run_all(sched);
+        assert ok
+        gio_close_std(a);
+        gio_close_std(b)
+    });
+    assert st == 0i32
+}
+
+test "green io: an event leaves a task alone that is still listed but parked on something else" {
+    if !gio_supported() { return () }
+    let sched: u64 = green_sched_new();
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    let (a, b) = gio_socketpair();
+    defer { gio_close_std(a); gio_close_std(b) }
+    // 256 words in a row reach every bucket, so one shares the bucket of any other word.
+    let words: u64 = rt_alloc(4096u64);
+    assert words != 0u64
+    defer rt_free(words)
+    for same_bucket in [false, true] {
+        let me = GioWord {};
+        let me_a: u64 = gio_word_addr(me);
+        let lock = GioWord {};
+        let lock_at: u64 = gio_word_addr(lock);
+        // Does what a wait does in its cleanup when it has to wait for a lock.
+        assert green_sched_spawn(sched, || -> () {
+            let page: u64 = rt_load_u64(sched, GSCHED_PAGE);
+            let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+            let (ep, _) = green_poller_ensure(sched);
+            let entry: u64 = green_fd_entry_get_or_alloc(table, a);
+            let word = GreenIoWord {};
+            let word_a: u64 = green_io_word_addr(word);
+            let waiter = GreenIoWaiter { word_a, dir: GREEN_IO_READ, task: green_current_waiter(sched) };
+            let w_a: u64 = green_io_waiter_addr(waiter);
+            let lock_a: u64 = words;
+            while (green_bucket_for(table, lock_a) == green_bucket_for(table, word_a)) != same_bucket { lock_a += 4u64 }
+            assert lock_a < words + 2048u64
+            std.rt.atomic_store_at<u32>(lock_a, 0u32, std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u64>(lock_at, lock_a, std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u64>(me_a, green_current_waiter(sched), std.sync.Ordering.Release);
+            green_spin_lock(entry + GFD_LOCK);
+            green_io_waiter_link_locked(entry, w_a, GREEN_IO_READ);
+            assert green_io_entry_sync_epoll_locked(sched, entry, a, ep) == 0i32
+            green_spin_unlock(entry + GFD_LOCK);
+            rt_store_u64(sched, GSCHED_IO_WAITERS, rt_load_u64(sched, GSCHED_IO_WAITERS) + 1u64);
+            std.rt.park_point(lock_a, 0u32, .Some(2_000_000_000u64));
+            rt_store_u64(sched, GSCHED_IO_WAITERS, rt_load_u64(sched, GSCHED_IO_WAITERS) - 1u64);
+            // Woken by the lock, and the event was not lost.
+            assert std.rt.atomic_load_at<u32>(lock_a, std.sync.Ordering.Acquire) == 1u32
+            assert std.rt.atomic_load_at<u32>(word_a, std.sync.Ordering.Acquire) == 1u32
+            assert rt_load_u64(w_a, GIOW_STATUS) == GREEN_IO_READY.to_u64()
+            assert std.rt.atomic_load_at<u32>(w_a + GIOW_LINKED, std.sync.Ordering.Acquire) == 0u32
+            gio_expect_byte(a, 0x01u8)
+        })
+        assert green_sched_spawn(sched, || -> () {
+            let task: u64 = std.rt.atomic_load_at<u64>(me_a, std.sync.Ordering.Acquire);
+            let lock_a: u64 = std.rt.atomic_load_at<u64>(lock_at, std.sync.Ordering.Acquire);
+            assert gio_try_send_byte(b, 0x01u8) == 1i64
+            assert green_poller_poll_now(sched) == 1u64
+            assert rt_load_u64(task, GTASK_WAIT_ADDR) == lock_a
+            assert std.rt.atomic_load_at<u64>(task + GTASK_STATE, std.sync.Ordering.Acquire) == GREEN_TASK_PARKED
+            assert gio_times_ready(sched, task) == 0u64
+            std.rt.atomic_store_at<u32>(lock_a, 1u32, std.sync.Ordering.Release);
+            std.rt.wake_all_u32(lock_a)
+        })
+        let (ok, _) = green_sched_run_all(sched);
+        assert ok
+    }
+}
+
+test "green io: an event after a cancel does not queue the woken task a second time" {
+    if !gio_supported() { return () }
+    let sched: u64 = green_sched_new();
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    let (a, b) = gio_socketpair();
+    defer { gio_close_std(a); gio_close_std(b) }
+    let src = std.tasks.CancelSource.new();
+    let tok = src.token();
+    let me = GioWord {};
+    let me_a: u64 = gio_word_addr(me);
+    let res = GioWord {};
+    let res_a: u64 = gio_word_addr(res);
+    assert green_sched_spawn(sched, || -> () {
+        let prev = std.rt.exchange_scope(.Some(tok));
+        defer { let _ = std.rt.exchange_scope(.Some(prev)) }
+        std.rt.atomic_store_at<u64>(me_a, green_current_waiter(sched), std.sync.Ordering.Release);
+        let r: i64 = green_io_wait(a, GREEN_IO_READ, green_io_deadline(.Some(2_000_000_000u64)));
+        std.rt.atomic_store_at<u64>(res_a, r.to_u64(), std.sync.Ordering.Release)
+    })
+    assert green_sched_spawn(sched, || -> () {
+        let task: u64 = std.rt.atomic_load_at<u64>(me_a, std.sync.Ordering.Acquire);
+        src.cancel();
+        assert gio_times_ready(sched, task) == 1u64
+        // Still listed on the socket, but no longer parked.
+        assert gio_try_send_byte(b, 0x01u8) == 1i64
+        assert green_poller_poll_now(sched) == 1u64
+        assert gio_times_ready(sched, task) == 1u64
+    })
+    let (ok, _) = green_sched_run_all(sched);
+    assert ok
+    assert std.rt.atomic_load_at<u64>(res_a, std.sync.Ordering.Acquire) == GREEN_IO_READY.to_u64()
+    std.tasks.CancelSource.close(move src);
+    gio_expect_byte(a, 0x01u8)
+}
+
 test "green io: a timeout and a cancel remove the registration, and the next wait works" {
     if !gio_supported() { return () }
     let sched: u64 = green_sched_new();
