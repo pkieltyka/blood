@@ -46,7 +46,7 @@ Write tasks so that these cannot happen:
 - **Deep recursion:** a task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
 - **Pool work inside a green scope traps:** a `PoolTasks` or `OffPoolTasks` fork, and a join of their handles, finished ones too. A `par_map` on `PoolTasks` in there traps as well, except where the pool has one worker (`BLOOD_THREADS=1` or one CPU): it then forks nothing.
 - A cancel does not wake a `fork` that waits for a place in a full `max_concurrency` scope.
-- **Sockets on a carrier:** a cancelled scope wakes a waiting `Net.Live` call with `std.os.ECANCELED` (unlike `SO_RCVTIMEO`/`SO_SNDTIMEO`, which fail `WouldBlock`, or `Net.connect` timeouts, which fail `TimedOut`). After a cancelled or timed-out `send`, part of the data may already be out, so close the connection. Accept on one carrier per listener: while one carrier accepts, a second thread on the same listener can get `WouldBlock` or block in `accept` with all its tasks.
+- **Sockets on a carrier:** a cancelled scope wakes a waiting `Net.Live` call with `std.os.ECANCELED` (a socket's own time limit fails `WouldBlock`, a `Net.connect` timeout `TimedOut`). After a cancelled or timed-out `send`, part of the data may already be out, so close the connection. Set socket limits with `Net.set_timeouts`: one set by native code may go unseen, and the wait never ends. Accept on one carrier per listener: while one carrier accepts, a second thread on the same listener can get `WouldBlock` or block in `accept` with all its tasks.
 
 **Not supported, and nothing stops you:**
 - Closing a watched descriptor with C `close`/`dup2`, not `Net.close` or `std.os.close`: a waiting task may never wake. Nor may a thread close a descriptor another thread still uses (`Net.close(move fd)` prevents this for owned handles).
@@ -55,8 +55,8 @@ Write tasks so that these cannot happen:
 - A process `fork()` in three cases. From inside a green task: the child loses the waiting siblings. From the outer scope's own code while tasks wait: the child loses them, and hangs if it waits for one. Do not fork while green tasks wait, from another thread too, or with a lookup in progress. From process 1 of a namespace into a new process namespace while green tasks start for the first time: the child waits forever. In any other child forked during that first start, green tasks are off and `PoolTasks` runs.
 
 Three rare limits:
-- If C code gave the thread its own signal stack, it is kept. One below about 12 KiB, or one that its owner has freed or turned off, can lose the `possible stack overflow` text; the program still ends with `SIGSEGV`.
-- An open descriptor that a task has waited on can count against `fs.epoll.max_user_watches`. Past that limit waits fail with `ENOSPC`.
+- If C code gave the thread its own signal stack, it is kept. One below about 12 KiB, or freed or turned off by its owner, can lose the `possible stack overflow` text; the program still ends with `SIGSEGV`.
+- An open descriptor that a task has waited on can count against `fs.epoll.max_user_watches`. Past it waits fail with `ENOSPC`.
 - If the system clock stops, fails or jumps, a sleep can end early or late. When the thread goes idle, it still ends.
 
 ## Servers

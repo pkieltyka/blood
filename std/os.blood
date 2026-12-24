@@ -347,6 +347,8 @@ pub fn std.os.into_raw(move fd: std.os.Fd) -> i32 {
 /// the parent process handed it over (`0` for standard input). The caller promises nothing else
 /// owns `raw`; two `Fd`s for one descriptor close it twice.
 pub fn std.os.from_raw(raw: i32) -> std.os.Fd {
+    // Std knows nothing about a file that comes from outside, whatever it remembers for the number.
+    std.rt.green_fd_note_drop(raw)
     std.os.Fd { raw }
 }
 

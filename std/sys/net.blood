@@ -166,6 +166,12 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// inherited it has them too. On Linux the receive limit of a listener also ends a waiting
     /// `accept`, and a connection starts with the limits of its listener. Layers that do not override this op fail `std.os.ENOTSUP`; WASM
     /// fails `std.os.ENOSYS`. Tested on Linux only.
+    ///
+    /// On a `GreenTasks` carrier std may remember that a socket has no limit, once a wait has found none,
+    /// until the descriptor is closed or `set_timeouts` is called on it. A limit that native code sets
+    /// with `setsockopt`, or that is set through a duplicate of the socket or by another process that
+    /// shares it, is then not seen, and a wait it should have ended can last for ever. Set limits with
+    /// this call, on this descriptor.
     fn set_timeouts(_fd: std.os.Fd, _recv: Option<std.os.Timespec>, _send: Option<std.os.Timespec>) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
@@ -387,7 +393,10 @@ priv fn net_set_timeout(fd: std.os.Fd, name: i32, us: i64) fails { std.os.Errno 
         return
     }
     let value = NetTimeval { sec: us / 1_000_000i64, usec: us % 1_000_000i64 }
-    provide { NetHostSys } { let _ = NetHostSys.setsockopt_timeval(fd.borrow().raw_fd(), std.os.SOL_SOCKET, name, value, 16u32)? }
+    let raw: i32 = fd.borrow().raw_fd()
+    // After the system call, so that no wait stores what it read before it.
+    defer std.rt.green_fd_note_drop(raw)
+    provide { NetHostSys } { let _ = NetHostSys.setsockopt_timeval(raw, std.os.SOL_SOCKET, name, value, 16u32)? }
 }
 
 priv fn posix_join_multicast_v4(raw: i32, mreq: NetIpMreq) fails { std.os.Errno } {
@@ -550,6 +559,28 @@ priv fn net_may_nonblock_try() -> bool {
     net_wait_is_watched() || net_green_on_linux()
 }
 
+/// When a green task's wait on `raw` ends for the socket's limit `opt` (`NET_SO_SNDTIMEO` or
+/// `NET_SO_RCVTIMEO`), or `.None`. A Linux green carrier does not ask again for a descriptor that had no
+/// limit ([[std.rt.green_fd_note]]); one that has a limit is asked at every wait.
+priv fn net_green_end_ns(raw: i32, opt: i32) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    let note: Option<u64> = if net_green_on_linux() { std.rt.green_fd_note(raw) } else { .None }
+    if note is .Some(seen) && (seen & net_no_timeout_flag(opt)) != 0 { return .None }
+    net_ask_end_ns(raw, opt, note)?
+}
+
+@inline
+priv fn net_no_timeout_flag(opt: i32) -> u64 {
+    if opt == NET_SO_SNDTIMEO { std.rt.GREEN_FD_NO_SEND_TIMEOUT } else { std.rt.GREEN_FD_NO_RECV_TIMEOUT }
+}
+
+/// Asks the kernel for the socket's limit and remembers "none"; a failed question is not remembered.
+/// `note` is the descriptor's note from before the question, or `.None` to remember nothing.
+priv fn net_ask_end_ns(raw: i32, opt: i32, note: Option<u64>) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    let end_ns = net_sock_timeout_end_ns(raw, opt)?
+    if end_ns is .None && note is .Some(seen) { std.rt.green_fd_note_put(raw, seen, net_no_timeout_flag(opt)) }
+    end_ns
+}
+
 /// Waits for `dir` on `raw` until `end_ns` on the active Linux green carrier and answers `true` when it is
 /// ready. Fails `EAGAIN` once `end_ns` has passed, and answers `false` when there is no carrier to wait on, so
 /// the caller goes on to its OS wait path.
@@ -577,7 +608,7 @@ priv fn net_green_accept_loop(raw: i32, take: () -> Result<std.os.Fd, std.os.Err
             .Err(e) => if !net_posix_is_eagain(e.code) { fail e },
         }
         if !asked {
-            end_ns = net_sock_timeout_end_ns(raw, NET_SO_RCVTIMEO)?
+            end_ns = net_green_end_ns(raw, NET_SO_RCVTIMEO)?
             asked = true
         }
         if !net_green_ready(raw, std.rt.GREEN_IO_READ, end_ns)? { break .None }
@@ -718,7 +749,7 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
         fail std.os.Errno { code: std.os.EAGAIN }
     }
     if bstate is .Blocking && net_green_on_linux() {
-        let end_ns = net_sock_timeout_end_ns(raw, opt)?
+        let end_ns = net_green_end_ns(raw, opt)?
         while net_green_ready(raw, if events == std.os.POLLOUT { std.rt.GREEN_IO_WRITE } else { std.rt.GREEN_IO_READ }, end_ns)? {
             match attempt(now) {
                 .Ok(done) => return done,
