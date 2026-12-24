@@ -6285,3 +6285,138 @@ test "green_io_wait_deaf ignores scope cancellation while green_io_wait returns 
     if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
     assert st == 0i32
 }
+
+priv fn green_comp_slot_of(page: u64, table: u64, live: u64) -> u64 {
+    let w: u64 = green_completion_word(page, live)
+    let base: u64 = table + GTBL_COMP_OFF
+    assert w >= base
+    let diff: u64 = w - base
+    assert (diff % GREEN_COMP_STRIDE) == 0u64
+    let slot: u64 = diff / GREEN_COMP_STRIDE
+    assert slot < GREEN_COMP_SLOTS
+    slot
+}
+
+priv fn green_test_wait_u64_ge_alarm(addr: u64, want: u64) {
+    while std.rt.atomic_load_at<u64>(addr, std.sync.Ordering.Acquire) < want {
+        let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+    }
+}
+
+priv fn green_comp_record_and_park(
+    page: u64,
+    slot_idx: u64,
+    addrs_a: u64,
+    words_a: u64,
+    arrived_a: u64,
+    gate_a: u64,
+) {
+    let local_live = SpikeProbe {}
+    let a: u64 = spike_probe_addr(local_live)
+    let w: u64 = green_completion_word(page, a)
+    std.rt.atomic_store_at<u64>(addrs_a + slot_idx * 8u64, a, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(words_a + slot_idx * 8u64, w, std.sync.Ordering.Release)
+    let _ = std.rt.atomic_fetch_add_at<u64>(arrived_a, 1u64, std.sync.Ordering.AcqRel)
+    while std.rt.atomic_load_at<u32>(gate_a, std.sync.Ordering.Acquire) == 0u32 {
+        let _ = green_park_point(gate_a, 0u32, std.Option.None)
+    }
+    let _ = std.u64.black_box(a)
+}
+
+test "green_completion_word spreads 64 stacks, 8 slabs, and unaligned 64-stack walks" {
+    if !green_tests_ready("comp_word_arith") { return }
+    let (st, msg) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        assert page != 0u64 && green_publish(page)
+        let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire)
+        assert table != 0u64
+        let aligned: u64 = 0x4000_0000u64 + 0x1240u64
+        let stack_mask: u64 = 0u64
+        for i in 0u64..64u64 {
+            let slot: u64 = green_comp_slot_of(page, table, aligned + i * GREEN_STACK_BYTES)
+            stack_mask = stack_mask | (1u64 << slot)
+        }
+        assert stack_mask == 0xFFFF_FFFF_FFFF_FFFFu64
+
+        let slab_mask: u64 = 0u64
+        for s in 0u64..8u64 {
+            let slot: u64 = green_comp_slot_of(page, table, aligned + s * GREEN_SLAB_BYTES)
+            slab_mask = slab_mask | (1u64 << slot)
+        }
+        assert std.u64.popcount(slab_mask) == 8u64
+
+        let unaligned: u64 = 0x5f80_0000u64 + 0x1240u64
+        let unaligned_mask: u64 = 0u64
+        for i in 0u64..64u64 {
+            let slot: u64 = green_comp_slot_of(page, table, unaligned + i * GREEN_STACK_BYTES)
+            unaligned_mask = unaligned_mask | (1u64 << slot)
+        }
+        assert std.u64.popcount(unaligned_mask) >= 32u64
+    })
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
+}
+
+test "green_completion_word separates parked locals across real helper carriers" {
+    if !green_tests_ready("comp_word_helpers") { return }
+    let (st, msg) = green_test_child(|| -> () {
+        let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(10u32) }
+        green_test_reset_child_env("4")
+        green_test_seed_budget(16u64)
+        let page: u64 = pool_page()
+        assert green_helpers_ensure() == 3u64
+        let addrs_a: u64 = green_test_u64s_new(5u64)
+        let words_a: u64 = green_test_u64s_new(5u64)
+        defer rt_free(addrs_a)
+        defer rt_free(words_a)
+        let live = SpikeProbe {}
+        let live_a: u64 = spike_probe_addr(live)
+        let arrived = SpikeProbe {}
+        let arrived_a: u64 = spike_probe_addr(arrived)
+        let gate = SpikeProbe {}
+        let gate_a: u64 = spike_probe_addr(gate)
+        for k in 0u64..3u64 {
+            assert green_test_spawn_on_helper(k, live_a, || -> () {
+                green_comp_record_and_park(page, k, addrs_a, words_a, arrived_a, gate_a)
+            })
+        }
+        green_test_wait_u64_ge_alarm(arrived_a, 3u64)
+        let w0: u64 = std.rt.atomic_load_at<u64>(words_a + 0u64, std.sync.Ordering.Acquire)
+        let w1: u64 = std.rt.atomic_load_at<u64>(words_a + 8u64, std.sync.Ordering.Acquire)
+        let w2: u64 = std.rt.atomic_load_at<u64>(words_a + 16u64, std.sync.Ordering.Acquire)
+        assert w0 != 0u64 && w1 != 0u64 && w2 != 0u64
+        let spread: bool = w0 != w1 || w0 != w2 || w1 != w2
+        if !spread {
+            // Even if all three helper slabs happened to alias (e.g. 1 GiB spacing), three
+            // consecutive stacks on helper 0 straddle at most one 16 MiB boundary, so at least
+            // two of the three must land in distinct completion words.
+            for extra in 3u64..5u64 {
+                assert green_test_spawn_on_helper(0u64, live_a, || -> () {
+                    green_comp_record_and_park(page, extra, addrs_a, words_a, arrived_a, gate_a)
+                })
+            }
+            green_test_wait_u64_ge_alarm(arrived_a, 5u64)
+            let w3: u64 = std.rt.atomic_load_at<u64>(words_a + 24u64, std.sync.Ordering.Acquire)
+            let w4: u64 = std.rt.atomic_load_at<u64>(words_a + 32u64, std.sync.Ordering.Acquire)
+            assert w3 != 0u64 && w4 != 0u64
+            spread = w0 != w3 || w0 != w4 || w3 != w4
+        }
+        std.rt.atomic_store_at<u32>(gate_a, 1u32, std.sync.Ordering.Release)
+        green_wake_u32(gate_a, true)
+        green_test_wait_live_zero(live_a)
+        if !spread {
+            provide { std.os.Libc } {
+                for i in 0u64..5u64 {
+                    let a: u64 = std.rt.atomic_load_at<u64>(addrs_a + i * 8u64, std.sync.Ordering.Acquire)
+                    let w: u64 = std.rt.atomic_load_at<u64>(words_a + i * 8u64, std.sync.Ordering.Acquire)
+                    let ah: str = std.text.fmt_hex_u64(a, 0u64)
+                    let wh: str = std.text.fmt_hex_u64(w, 0u64)
+                    std.os.write_stderr("comp_word[${i}]: addr=0x${ah} word=0x${wh}\n")
+                }
+            }
+        }
+        assert spread
+    })
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
+}

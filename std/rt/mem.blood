@@ -1212,12 +1212,15 @@ pub fn green_fd_note_drop(fd: i32) {
 
 /// Returns the address of the completion sequence `u32` word in `page`'s published `GreenTable`
 /// keyed by a scope's `live` address, or `0` if green has not published a table.
+/// Mixes cache-line bits (`>> 6`), stack number (`>> 18`, 256 KiB stacks), and slab number
+/// (`>> 24`, 16 MiB slabs of 64 stacks) so scopes at equal offsets on different stacks or
+/// different carrier slabs spread across the 64-word table.
 @overflow(wrap)
 pub fn green_completion_word(page: u64, live: u64) -> u64 {
     if page == 0u64 { return 0u64 }
     let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     if table == 0u64 { return 0u64 }
-    let idx: u64 = ((live >> 6u64) ^ (live >> 14u64)) & (GREEN_COMP_SLOTS - 1u64);
+    let idx: u64 = ((live >> 6u64) ^ (live >> 18u64) ^ (live >> 24u64)) & (GREEN_COMP_SLOTS - 1u64);
     table + GTBL_COMP_OFF + idx * GREEN_COMP_STRIDE
 }
 
