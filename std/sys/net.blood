@@ -659,21 +659,11 @@ priv fn net_green_wait_with_dl(
     (rc, resolved)
 }
 
-/// Sets or clears `O_NONBLOCK` on the blocking descriptor `raw`. `flags` are its flags when they are known,
-/// which saves reading them.
-@inline
-priv fn net_set_mode(raw: i32, flags: Option<i32>, nonblocking: bool) needs { std.os.Libc } fails { std.os.Errno } {
-    match flags {
-        .Some(fl) => fcntl_put_flags(raw, if nonblocking { fl | std.os.O_NONBLOCK } else { fl })?,
-        .None => std.os.fcntl_nonblocking(raw, nonblocking)?,
-    }
-}
-
 /// Runs a blocking-socket `accept` or `accept_nonblocking` on a Linux green carrier without an
 /// `enter_blocking` bracket: temporarily sets `O_NONBLOCK` around each syscall, restores blocking
 /// mode unconditionally before returning, failing, or waiting, and parks on `green_io_wait` with
 /// `SO_RCVTIMEO` on `EAGAIN`. `blocking_flags` are the flags of `raw` that the caller has just read, without
-/// `O_NONBLOCK`; another flag that changes during one try is written back.
+/// `O_NONBLOCK`. The restore reads them again, so that a flag another thread sets during the syscall survives.
 /// Returns `Option.None` if `green_io_wait` reports `GREEN_IO_OFF`.
 priv fn net_green_accept_loop(
     listener: std.os.Fd,
@@ -685,8 +675,11 @@ priv fn net_green_accept_loop(
     let flags: Option<i32> = Option.Some(blocking_flags);
     loop {
         let got: Result<std.os.Fd, std.os.Errno> = {
-            net_set_mode(raw, flags, true)?;
-            defer { let _ = try net_set_mode(raw, flags, false) }
+            match flags {
+                .Some(fl) => fcntl_put_flags(raw, fl | std.os.O_NONBLOCK)?,
+                .None => std.os.fcntl_nonblocking(raw, true)?,
+            };
+            defer { let _ = try std.os.fcntl_nonblocking(raw, false) }
             try {
                 Result.Ok(if nonblocking_client {
                     std.os.accept_nonblocking(listener)?
