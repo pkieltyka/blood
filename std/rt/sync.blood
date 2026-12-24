@@ -1435,6 +1435,25 @@ pub fn pool_carrier_limit() -> u64 {
     pool_carrier_limit_on(pool_at(0))
 }
 
+/// Detached compute-pool worker capacity besides slot 0 allowed by `max(POOL_BASE_CAP_OFF,
+/// POOL_WIDTH_OFF)` and the whole shared OS-thread budget (`BLK_BUDGET_OFF`, where `0` means no
+/// limit). Starts the pool on first use (like [[pool_carrier_limit]]) without inspecting busy
+/// workers, queues, or used budget units; returns `0` when the pool does not run.
+@overflow(trap)
+pub fn pool_detached_cap() -> u64 {
+    if !pool_running() { let _ = pool_start() }
+    if !pool_running() { return 0u64 }
+    let page: u64 = pool_at(0);
+    if page == 0u64 { return 0u64 }
+    let w: u64 = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire);
+    let base: u64 = std.rt.atomic_load_at<u64>(page + POOL_BASE_CAP_OFF, std.sync.Ordering.Acquire);
+    let cap: u64 = if base > w { base } else { w };
+    let cw: u64 = if cap > POOL_MAX_SLOTS { POOL_MAX_SLOTS } else { cap };
+    let budget: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.SeqCst);
+    let total: u64 = if budget == 0u64 || budget > cw { cw } else { budget };
+    sub_sat_u64(total, 1u64)
+}
+
 /// Effective runnable-token target on running `page`, clamped by live (non-dead) carrier capacity.
 @overflow(wrap)
 priv fn pool_effective_width_on(page: u64) -> u64 {
