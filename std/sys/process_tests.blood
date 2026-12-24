@@ -4403,10 +4403,13 @@ test "GreenTasks: Process.run without timeout parks carrier while sibling counts
                     }
                 };
                 let ok: bool = try {
-                    let out: std.sys.Output = std.sys.Process.run(sh_null("sleep 0.2; exit 7"))?;
-                    if out.status is .Code { code: 7u8 } { code_got.store(1u64, std.sync.Ordering.Release) }
-                    true
+                    let _ = std.sys.Process.run(sh_null("sleep 0.2; exit 7"))?;
+                    false
                 } catch {
+                    std.sys.Nonzero { output } => {
+                        if output.status is .Code { code: 7u8 } { code_got.store(1u64, std.sync.Ordering.Release) }
+                        true
+                    },
                     std.sys.IoError { .. } => false,
                 };
                 done.store(1u64, std.sync.Ordering.Release);
@@ -4441,9 +4444,10 @@ test "GreenTasks: Process.run with timeout succeeds and kills timed-out child wh
                 let cmd1: std.sys.Command = sh_null("sleep 0.2; exit 3");
                 cmd1.timeout_ns = 2_000_000_000u64;
                 let ok1: bool = try {
-                    let out1: std.sys.Output = std.sys.Process.run(cmd1)?;
-                    out1.status is .Code { code: 3u8 }
+                    let _ = std.sys.Process.run(cmd1)?;
+                    false
                 } catch {
+                    std.sys.Nonzero { output } => output.status is .Code { code: 3u8 },
                     std.sys.IoError { .. } => false,
                 };
                 done1.store(1u64, std.sync.Ordering.Release);
@@ -4465,6 +4469,7 @@ test "GreenTasks: Process.run with timeout succeeds and kills timed-out child wh
                     false
                 } catch {
                     std.sys.IoError { kind, .. } => kind is .TimedOut,
+                    std.sys.Nonzero { .. } => false,
                 };
                 let elapsed: u64 = std.rt.monotonic_ns() - t0;
                 done2.store(1u64, std.sync.Ordering.Release);
@@ -4504,9 +4509,10 @@ test "GreenTasks: Process.run ignores scope cancellation during and before the w
                 };
                 let t0: u64 = std.rt.monotonic_ns();
                 let ok1: bool = try {
-                    let out: std.sys.Output = std.sys.Process.run(sh_null("sleep 0.2; exit 9"))?;
-                    out.status is .Code { code: 9u8 }
+                    let _ = std.sys.Process.run(sh_null("sleep 0.2; exit 9"))?;
+                    false
                 } catch {
+                    std.sys.Nonzero { output } => output.status is .Code { code: 9u8 },
                     std.sys.IoError { .. } => false,
                 };
                 let dt1: u64 = std.rt.monotonic_ns() - t0;
@@ -4528,9 +4534,10 @@ test "GreenTasks: Process.run ignores scope cancellation during and before the w
                 };
                 let t0: u64 = std.rt.monotonic_ns();
                 let ok2: bool = try {
-                    let out: std.sys.Output = std.sys.Process.run(sh_null("sleep 0.2; exit 11"))?;
-                    out.status is .Code { code: 11u8 }
+                    let _ = std.sys.Process.run(sh_null("sleep 0.2; exit 11"))?;
+                    false
                 } catch {
+                    std.sys.Nonzero { output } => output.status is .Code { code: 11u8 },
                     std.sys.IoError { .. } => false,
                 };
                 let dt2: u64 = std.rt.monotonic_ns() - t0;
@@ -4563,9 +4570,10 @@ test "GreenTasks: child exit waiter in Fallback mode sleeps green while sibling 
                     }
                 };
                 let ok: bool = try {
-                    let out: std.sys.Output = std.sys.Process.run(sh_null("sleep 0.2; exit 5"))?;
-                    out.status is .Code { code: 5u8 }
+                    let _ = std.sys.Process.run(sh_null("sleep 0.2; exit 5"))?;
+                    false
                 } catch {
+                    std.sys.Nonzero { output } => output.status is .Code { code: 5u8 },
                     std.sys.IoError { .. } => false,
                 };
                 done.store(1u64, std.sync.Ordering.Release);
@@ -4593,6 +4601,7 @@ test "GreenTasks: 100 tasks each run a 50 ms child concurrently on one carrier" 
                             out.status is .Code { code: 0u8 }
                         } catch {
                             std.sys.IoError { .. } => false,
+                            std.sys.Nonzero { .. } => false,
                         };
                         if ok { let _ = passed.fetch_add(1u64, std.sync.Ordering.SeqCst) }
                         1u64
@@ -4613,7 +4622,7 @@ test "GreenTasks: 100 tasks each run a 50 ms child concurrently on one carrier" 
 
 priv fn proc_raw_sh(script: str) -> std.sys.RawCommand {
     let argv: Vec<std.bytes.Bytes> = [];
-    for word in ["/bin/sh", "-c", script] {
+    for word in ["/bin/sh", "-c", script.clone()] {
         let one = std.bytes.Bytes.with_capacity(word.len());
         one.push_str(word);
         argv.push(move one)

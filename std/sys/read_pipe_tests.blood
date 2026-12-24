@@ -236,7 +236,11 @@ test "GreenTasks: read_fd_within parks carrier on pipe, honors timeout, and read
                                     }
                                 }
                                 let buf = std.bytes.Bytes.new()
-                                let n: u64 = std.sys.read_fd_within(r_raw, "pipe", mut buf, 2_000_000_000u64, false)?
+                                let n: u64 = try {
+                                    std.sys.read_fd_within(r_raw, "pipe", mut buf, 2_000_000_000u64, false)?
+                                } catch {
+                                    std.sys.IoError { .. } => 0u64,
+                                }
                                 done1.store(1u64, std.sync.Ordering.Release)
                                 std.tasks.Task.join_ok(move writer)
                                 std.tasks.Task.join_ok(move sib1)

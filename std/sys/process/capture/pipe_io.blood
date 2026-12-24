@@ -184,10 +184,12 @@ priv fn pipe_wait_two_parked(
             std.sys.Poll.register(mut p, target_fd, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?;
             std.sys.Poll.register(mut p, sibling_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?;
             let events: std.Vec<std.sys.PollEvent> = std.Vec.new();
-            let n: u64 = {
-                let prev_mask: u64 = std.rt.interrupt_mask_enter();
-                defer std.rt.interrupt_mask_leave(prev_mask);
-                std.sys.Poll.wait(mut p, mut events, wait_ns)?
+            let prev_mask: u64 = std.rt.interrupt_mask_enter();
+            let wait_res: std.Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut p, mut events, wait_ns);
+            std.rt.interrupt_mask_leave(prev_mask);
+            let n: u64 = match wait_res {
+                .Ok(v) => v,
+                .Err(err) => fail err,
             };
             let target_ready: bool = false;
             let sibling_ready: bool = false;
