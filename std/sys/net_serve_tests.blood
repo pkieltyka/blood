@@ -1549,3 +1549,88 @@ test "serve: under PoolTasks 200 connections are served and the handler's recv b
         assert clean && sv_get(delayed_ok) == 1u64 && sv_get(blocking_ok) == 201u64 && sv_get(n.good) == 200u64 && sv_get(would_block) == 0u64 && port != 0u16 && sv_port_free(port)
     }
 }
+
+/// A handler that holds helper carrier 1 without waiting. With `first_wait` it waits once before,
+/// so that carrier's next accept is waiting.
+priv fn sv_hold_handler(conn: std.os.Fd, first_wait: bool, claim: std.sync.Atomic<u64>, held: std.sync.Atomic<u64>, go: std.sync.Atomic<u64>) needs { std.sys.Net, std.tasks.Tasks } {
+    if std.rt.carrier_slot() == 1u64 {
+        let (_, won) = claim.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won {
+            if first_wait { sv_ms(30i64) }
+            let t0 = std.rt.monotonic_ns()
+            held.store(1u64, std.sync.Ordering.Release)
+            while sv_get(go) == 0u64 && std.rt.monotonic_ns() - t0 < 6_000_000_000u64 { }
+            held.store(2u64, std.sync.Ordering.Release)
+            return
+        }
+    }
+    sv_echo(conn)
+}
+
+/// One client with a receive limit: 1 answered, 0 no answer in time.
+priv fn sv_try_client(port: u16) -> u64 needs { std.sys.Net } {
+    try {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        std.sys.Net.set_timeouts(c, .Some(std.os.Timespec { sec: 0, nsec: 150_000_000 }), .None)?
+        std.sys.Net.send(c, [7u8])?
+        let rx = std.bytes.Bytes.new()
+        if std.sys.Net.recv(c, mut rx)? == 1u64 { 1u64 } else { 0u64 }
+    } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+/// Slot 0: the first handler waits for `release`, the others echo. Slot 1: `sv_hold_handler`, held after one wait.
+priv fn sv_mixed_hold_handler(conn: std.os.Fd, claim0: std.sync.Atomic<u64>, in0: std.sync.Atomic<u64>, release: std.sync.WaitFlag, claim: std.sync.Atomic<u64>, held: std.sync.Atomic<u64>, go: std.sync.Atomic<u64>) needs { std.sys.Net, std.tasks.Tasks } {
+    if std.rt.carrier_slot() == 0u64 {
+        let (_, won) = claim0.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won {
+            in0.store(1u64, std.sync.Ordering.Release)
+            let _ = release.wait_timeout(10_000_000_000u64)
+            in0.store(2u64, std.sync.Ordering.Release)
+            return
+        }
+    }
+    sv_hold_handler(conn, true, claim, held, go)
+}
+
+test "serve: a held helper carrier closes its listener as soon as it is free, during the grace time" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_two_carriers("serve: held helper carrier") { return }
+        let ls = serve_listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 2u64, 64u64)?
+        let port = ls.port
+        let claim0 = std.sync.Atomic.new(0u64)
+        let in0 = std.sync.Atomic.new(0u64)
+        let release = std.sync.WaitFlag.new()
+        let claim = std.sync.Atomic.new(0u64)
+        let held = std.sync.Atomic.new(0u64)
+        let go = std.sync.Atomic.new(0u64)
+        let answered = std.sync.Atomic.new(0u64)
+        let quiet = std.sync.Atomic.new(0u64)
+        let open_while_held = std.sync.Atomic.new(0u64)
+        let freed_in_grace = std.sync.Atomic.new(0u64)
+        let clean = scope {
+            let server = std.tasks.scope_token()
+            let driver = fork {
+                let i = 0u64
+                while (sv_get(held) == 0u64 || sv_get(in0) == 0u64) && i < 64u64 { let _ = sv_try_client(port); i += 1u64 }
+                for _ in 0u64..16u64 {
+                    if sv_try_client(port) == 1u64 { let _ = sv_inc(answered) } else { let _ = sv_inc(quiet) }
+                }
+                server.cancel()
+                if !sv_wait_port_free(port, 300i64) && sv_get(held) == 1u64 { open_while_held.store(1u64, std.sync.Ordering.Release) }
+                go.store(1u64, std.sync.Ordering.Release)
+                if sv_wait_port_free(port, 1000i64) && sv_get(in0) == 1u64 { freed_in_grace.store(1u64, std.sync.Ordering.Release) }
+                release.notify_all()
+            }
+            let ok = try {
+                serve_listeners(ls, 20_000_000_000u64) { conn => sv_mixed_hold_handler(conn, claim0, in0, release, claim, held, go) }?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            driver.join_ok()
+            ok
+        }
+        serve_close_all(move ls)
+        assert clean && sv_get(answered) > 0u64 && sv_get(quiet) > 0u64
+        assert sv_get(open_while_held) == 1u64 && sv_get(freed_in_grace) == 1u64 && sv_port_free(port)
+    }
+}
