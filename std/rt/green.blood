@@ -124,7 +124,7 @@ priv const GFD_WRITE_HEAD: u64 = 40u64;
 /// The scheduler whose epoll holds a registration of this number, or `0`. A registration outlives the
 /// wait that made it: with no waiter it is disarmed (`GFD_ARMED == 0`) and reports nothing.
 priv const GFD_HOLDER: u64 = 48u64;
-// The last word, at offset 56, is [[GFD_NOTE]] in `mem.blood`.
+// The last word, at offset 56, is [[GFD_NOTE]] in `green/hook.blood`.
 
 /// Stack-allocated waiter node linked into a `GreenFdEntry`'s read or write list while parked.
 @repr(C) @interior_mut
@@ -217,7 +217,7 @@ priv const GREEN_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i64 = 16i64;
 priv const GREEN_PROC_EINTR_MAX: u64 = 16u64;
 priv const GREEN_PROC_STATUS_MAX_BYTES: u64 = 65536u64;
 
-/// Pool-page green line (`GREEN_LINE_OFF = POOL_HOOK_OFF + 1024 = 48128`, defined in `mem.blood`).
+/// Pool-page green line (`GREEN_LINE_OFF = POOL_HOOK_OFF + 1024 = 48128`, defined in `green/hook.blood`).
 /// Untouched by pool startup; holds process-wide green publication words (line 0), stack-slab
 /// probes & VMA mapping budget (line 1), and test-only fault-injection knobs (line 2).
 priv const GREEN_SLOT_FP_OFF: u64 = GREEN_LINE_OFF + 0u64;
@@ -325,7 +325,7 @@ priv const GTBL_BUCKETS_OFF: u64 = 0u64;
 /// Process-wide recycled `GreenSched` free list inside the `MADV_WIPEONFORK` table (`GreenSched`
 /// records are never freed so late remote notifications to `GSCHED_SLEEP_SEQ` remain benign
 /// spurious wakes, and a forked child sees an unlocked empty free list). `GTBL_RECYCLE_OFF`,
-/// `GTBL_PROCESS_EPOCH_OFF`, `GTBL_FD_DIR_OFF`, and `GTBL_BYTES` live in `std/rt/mem.blood`.
+/// `GTBL_PROCESS_EPOCH_OFF`, `GTBL_FD_DIR_OFF`, and `GTBL_BYTES` live in `std/rt/green/hook.blood`.
 priv const GTBL_RECYCLE_LOCK: u64 = GTBL_RECYCLE_OFF + 0u64;
 priv const GTBL_RECYCLE_HEAD: u64 = GTBL_RECYCLE_OFF + 8u64;
 

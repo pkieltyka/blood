@@ -25,9 +25,9 @@ pub const GREEN_LINE_OFF: u64 = 48128u64;
 pub const GREEN_HOOK_CODE_OFF: u64 = GREEN_LINE_OFF + 16u64;
 pub const GREEN_TABLE_OFF: u64 = GREEN_LINE_OFF + 24u64;
 
-/// Shared `GreenTable` layout constants (defined here so `green_completion_word`, `green_io_close_begin`
-/// in `mem.blood`, and `green_wait` in `sync.blood` never pull `std/rt/green.blood` into programs
-/// without green).
+/// Shared `GreenTable` layout constants (defined here so [[green_completion_word]],
+/// [[green_io_close_begin]] and [[green_wait]] never pull `std/rt/green.blood` into programs without
+/// green).
 pub const GREEN_BUCKETS: u64 = 256u64;
 pub const GREEN_BUCKET_STRIDE: u64 = 64u64;
 pub const GREEN_COMP_SLOTS: u64 = 64u64;
@@ -247,7 +247,7 @@ pub fn green_wake_u32(addr: u64, all: bool) -> u64 {
 /// Dispatches a green-thread park on `*addr == expect` (with optional `timeout_ns`) when running
 /// on an active green carrier (`TLS_FLAG_GREEN` set and green hook published on the pool page).
 /// Returns `true` if handled on the green carrier (including an immediate `Some(0)` timeout), or
-/// `false` if the caller should fall through to its ordinary system wait. Lives in `std/rt/mem.blood`
+/// `false` if the caller should fall through to its ordinary system wait. Lives in this file
 /// so `park_point`, user `Mutex`, and `Clock.Live.sleep` share one VM/Wasm-safe dispatch without
 /// referencing `std/rt/green.blood`.
 @overflow(trap)
@@ -270,7 +270,7 @@ pub fn green_park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> 
 
 /// Computes an absolute deadline on the active green carrier's monotonic clock (`GSCHED_CLOCK_NOW`),
 /// or returns `0` for `None` or off a carrier (`0` = untimed; `1` = already due for `.Some(0)`).
-/// Lives in `std/rt/mem.blood` so `std.sys.Net` and `std.sys.Poll` never reference `green.blood`.
+/// Lives in this file so `std.sys.Net` and `std.sys.Poll` never reference `green.blood`.
 @overflow(trap)
 pub fn green_io_deadline(timeout_ns: std.Option<u64>) -> u64 {
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
