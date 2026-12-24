@@ -246,10 +246,10 @@ priv const std.NET_SO_TYPE: i32 = match std.os.target() { .Linux => 3i32, .MacOs
 /// Reads the socket's `SO_SNDTIMEO` (`is_send`) or `SO_RCVTIMEO` timeout through `getsockopt` and
 /// answers the monotonic instant it expires at, or `Option.None` on Windows or WASM, a negative
 /// descriptor, a `getsockopt` error (`ENOTSOCK`, `EINVAL`), a negative timeout value, or an unset
-/// (`0.0`) timeout.
-priv fn std.net_sock_timeout_end_ns(raw: i32, is_send: bool) -> Option<u64> needs { std.os.Libc } {
+/// (`0.0`) timeout. The second result is `true` only for that last case: the socket has no limit.
+priv fn std.net_sock_timeout_end_ns(raw: i32, is_send: bool) -> (Option<u64>, bool) needs { std.os.Libc } {
     if raw < 0i32 || std.os.target() is .Windows | .Wasm {
-        return Option.None
+        return (Option.None, false)
     }
     let opt: i32 = if is_send { std.NET_SO_SNDTIMEO } else { std.NET_SO_RCVTIMEO }
     let (value, len): (std.os.SockValue, std.os.SockLen) = loop {
@@ -270,37 +270,37 @@ priv fn std.net_sock_timeout_end_ns(raw: i32, is_send: bool) -> Option<u64> need
         match got {
             .Done { value: pair } => break pair,
             .Again => continue,
-            .Err { .. } => return Option.None,
+            .Err { .. } => return (Option.None, false),
         }
     }
     if len.len < 16u32 {
-        return Option.None
+        return (Option.None, false)
     }
     let s_lo: u32 = std.os.SockValue.load_u32_le(value, 0u64)
     let s_hi: u32 = std.os.SockValue.load_u32_le(value, 4u64)
     if s_hi >= 0x8000_0000u32 {
-        return Option.None
+        return (Option.None, false)
     }
     let sec: u64 = (s_hi.to_u64() << 32u64) | s_lo.to_u64()
     let u_lo: u32 = std.os.SockValue.load_u32_le(value, 8u64)
     let usec: u64 = if std.os.target() is .Linux {
         let u_hi: u32 = std.os.SockValue.load_u32_le(value, 12u64)
         if u_hi >= 0x8000_0000u32 {
-            return Option.None
+            return (Option.None, false)
         }
         (u_hi.to_u64() << 32u64) | u_lo.to_u64()
     } else {
         if u_lo >= 0x8000_0000u32 {
-            return Option.None
+            return (Option.None, false)
         }
         u_lo.to_u64()
     }
     if sec == 0u64 && usec == 0u64 {
-        return Option.None
+        return (Option.None, true)
     }
     let sec_ns: u64 = if sec > 18_446_744_073u64 { std.u64.MAX } else { sec * 1_000_000_000u64 }
     let usec_ns: u64 = if usec > 18_446_744_073_709_551u64 { std.u64.MAX } else { usec * 1_000u64 }
-    Option.Some(std.rt.add_sat_u64(std.rt.monotonic_ns(), std.rt.add_sat_u64(sec_ns, usec_ns)))
+    (Option.Some(std.rt.add_sat_u64(std.rt.monotonic_ns(), std.rt.add_sat_u64(sec_ns, usec_ns))), false)
 }
 
 /// Private libc seam for Linux `accept4(2)` (via `syscall(2)` so Darwin `-O0` links carry zero
@@ -792,7 +792,7 @@ pub fn std.os.tcp_listen_with(
         fail std.os.Errno { code: std.os.ENOPROTOOPT }
     }
     let raw: i32 = socket_for_family(addr.family(), std.os.SOCK_STREAM)?
-    let fd: std.os.Fd = std.os.Fd { raw }
+    let fd: std.os.Fd = std.os.from_raw(raw)
     let setup_err: Option<i32> = try {
         tcp_bind_listen(fd, addr, options)?
         .None
@@ -892,7 +892,7 @@ priv fn accept_with(listener: std.os.Fd, want_nonblock: bool) -> std.os.Fd needs
             break (value, family == std.os.AF_INET || family == std.os.AF_INET6)
         }
     }
-    let client = std.os.Fd { raw: accepted.raw }
+    let client = std.os.from_raw(accepted.raw)
     errdefer std.os.close_quiet(move client)
     if !accepted.cloexec {
         set_cloexec(accepted.raw)?
@@ -1681,7 +1681,7 @@ priv fn tcp_connect_start_posix_sa(
     namelen: u32,
     already_nonblock: bool,
 ) -> std.os.TcpConnectStart needs { std.os.Libc } fails { std.os.Errno } {
-    let fd: std.os.Fd = std.os.Fd { raw }
+    let fd: std.os.Fd = std.os.from_raw(raw)
     let connected: bool = false
     let setup_err: Option<i32> = try {
         let done: bool = connect_start_nonblocking_sa(raw, sin, namelen, already_nonblock)?
@@ -1864,7 +1864,7 @@ priv fn std.connect_fd_at(fd: std.os.Fd, addr: std.sys.SocketAddr, sliced: bool)
             }
             if std.os.target() is .Linux | .MacOs {
                 if net_posix_is_confirmed_blocking(raw) {
-                    let snd_end: Option<u64> = if std.os.target() is .Linux { std.net_sock_timeout_end_ns(raw, true) } else { Option.None }
+                    let snd_end: Option<u64> = if std.os.target() is .Linux { std.net_sock_timeout_end_ns(raw, true).0 } else { Option.None }
                     std.os.fcntl_nonblocking(raw, true)?
                     let restored: bool = false
                     defer { if !restored { let _ = try std.os.fcntl_nonblocking(raw, false) } }

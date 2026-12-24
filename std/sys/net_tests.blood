@@ -2606,7 +2606,7 @@ test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_slic
             }
         }
         provide { std.os.Libc } {
-            assert net_sock_timeout_end_ns(raw, false) is Option.None
+            assert net_sock_timeout_end_ns(raw, false).0 is Option.None
             assert !net_posix_is_waitable(probe_raw, 0u8)
             assert net_posix_is_waitable(raw, 0u8)
             assert !net_posix_is_waitable(bound_raw, 0u8)
@@ -2622,7 +2622,7 @@ test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_slic
                 NetTestSockOptSys.setsockopt(raw, std.os.SOL_SOCKET, NET_SO_RCVTIMEO, val, 16u32)?
             };
             let before: u64 = std.rt.monotonic_ns();
-            let end_opt: Option<u64> = net_sock_timeout_end_ns(raw, false);
+            let end_opt: Option<u64> = net_sock_timeout_end_ns(raw, false).0;
             let end_ns: u64 = match end_opt {
                 Option.Some(end) => end,
                 Option.None => fail std.os.Errno { code: std.os.EAGAIN },
@@ -2638,7 +2638,7 @@ test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_slic
             let _ = provide { NetTestSockOptSys } {
                 NetTestSockOptSys.setsockopt(raw, std.os.SOL_SOCKET, NET_SO_RCVTIMEO, zero, 16u32)?
             };
-            assert net_sock_timeout_end_ns(raw, false) is Option.None
+            assert net_sock_timeout_end_ns(raw, false).0 is Option.None
         }
         assert WIN_SLICED_SEND_CAP == 65536u64
         let sliced_err: Option<i32> = try {
@@ -2793,7 +2793,7 @@ test "net_wait_slice_deadline skips SO_RCVTIMEO only for macOS accept (b2184)" {
         let port: u16 = std.sys.Net.local_port(listener)?;
         let raw: i32 = listener.borrow().raw_fd();
         net_b2184_set_rcvtimeo_50ms(raw)?;
-        assert net_sock_timeout_end_ns(raw, false) is Option.Some(_);
+        assert net_sock_timeout_end_ns(raw, false).0 is Option.Some(_);
         assert net_b2184_wait_result(raw, 0u8, 0u64, std.os.Os.Linux) is Result.Ok(Option.None);
         match net_b2184_wait_result(raw, 5u8, 10_000_000u64, std.os.Os.MacOs) {
             Result.Err(code) => assert code == std.os.EAGAIN,
@@ -2815,7 +2815,7 @@ priv fn timeouts_ms(ms: i64) -> Option<std.os.Timespec> { .Some(std.os.Timespec 
 
 /// The limit that the kernel holds for `raw`, in milliseconds rounded up, or 0 for none.
 priv fn timeouts_read_ms(raw: i32, is_send: bool) -> u64 {
-    match provide { std.os.Libc } { net_sock_timeout_end_ns(raw, is_send) } {
+    match provide { std.os.Libc } { net_sock_timeout_end_ns(raw, is_send).0 } {
         .Some(end) => { let now = std.rt.monotonic_ns(); if end > now { (end - now + 999_999u64) / 1_000_000u64 } else { 1u64 } }
         .None => 0u64,
     }

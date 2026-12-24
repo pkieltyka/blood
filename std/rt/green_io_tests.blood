@@ -901,6 +901,53 @@ test "green io: a wait with GREEN_IO_ONCE leaves no registration, and a plain wa
     }
 }
 
+priv fn gio_entry_u32(fd: i32, off: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(gio_entry(fd) + off, std.sync.Ordering.Relaxed)
+}
+
+test "green io: a close drops the note of its number twice and leaves the word of GREEN_IO_ONCE beside it" {
+    if !gio_supported() { return () }
+    let sched: u64 = green_sched_new();
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    let (a, b) = gio_socketpair();
+    defer { gio_close_std(a); gio_close_std(b) }
+    gio_round(sched, a, b, 0x01u8);
+    let clean: Option<u64> = green_fd_note(a);
+    assert clean is .Some(_)
+    let start: u64 = clean ?? 0u64;
+    assert (start & 15u64) == 0u64
+    assert green_sched_spawn(sched, || -> () {
+        assert green_io_wait(a, GREEN_IO_READ | GREEN_IO_ONCE, green_io_deadline(.Some(2_000_000_000u64))) == GREEN_IO_READY
+    })
+    assert green_sched_spawn(sched, || -> () {
+        // The other task is parked.
+        assert rt_load_u64(gio_entry(a), GFD_READ_HEAD) != 0u64
+        assert gio_entry_u32(a, GFD_CLOSING) == 0u32 && gio_entry_u32(a, GFD_ONCE) == 1u32
+        assert green_fd_note(a) == clean
+        assert gio_try_send_byte(b, 0x02u8) == 1i64
+    })
+    let (ok, _) = green_sched_run_all(sched);
+    assert ok
+    gio_expect_byte(a, 0x02u8);
+    assert gio_entry_u32(a, GFD_ONCE) == 1u32 && green_fd_note(a) == clean
+
+    // A stale answer is refused, a fresh one kept.
+    green_fd_note_put(a, start + 16u64, GREEN_FD_NO_SEND_TIMEOUT);
+    assert green_fd_note(a) == clean
+    green_fd_note_put(a, start, GREEN_FD_NO_RECV_TIMEOUT);
+    assert green_fd_note(a) == .Some(start | GREEN_FD_NO_RECV_TIMEOUT)
+
+    assert green_io_close_begin(a)
+    assert gio_entry_u32(a, GFD_CLOSING) == 1u32 && gio_entry_u32(a, GFD_ONCE) == 1u32
+    assert green_fd_note(a) == .Some(start + 16u64)
+    // A task that asked while the old file was still open.
+    green_fd_note_put(a, start + 16u64, GREEN_FD_NO_RECV_TIMEOUT);
+    green_io_close_end(a);
+    assert gio_entry_u32(a, GFD_CLOSING) == 0u32 && gio_entry_u32(a, GFD_ONCE) == 1u32
+    assert green_fd_note(a) == .Some(start + 32u64)
+}
+
 test "green io: GREEN_IO_ONCE holds until the last waiter has left, whichever wait came first" {
     if !gio_supported() { return () }
     let sched: u64 = green_sched_new();
