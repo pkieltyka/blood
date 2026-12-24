@@ -1,0 +1,193 @@
+/// `blood bench` measurements for issue #10 step 2c: `std.rt.green_offload` round-trip cost
+/// against direct `std.sys.Fs` calls from a `GreenTasks` carrier root.
+/// Uses `namespace std.tasks` (while remaining inside `std/` so `std.rt.*` is accessible)
+/// because `blood bench`'s generated driver runs in the user realm and cannot name `std.rt.*`.
+namespace std.tasks;
+
+/// Empty `green_offload` job with a warm idle blocking worker and no sibling tasks on the carrier.
+pub fn bench_green_offload_idle(mut b: std.perf.Bencher) -> u64 {
+    let ok: u64 = 0u64
+    provide { std.tasks.GreenTasks } {
+        scope {
+            if std.rt.green_on_carrier() {
+                let _ = std.rt.green_offload(|| -> () {})
+                for _ in 0u64..200u64 {
+                    if std.rt.blocking_counts().1 >= 1u64 { break }
+                    let _ = try std.tasks.sleep(std.time.millis(1))
+                }
+            }
+            while b.step() {
+                if std.rt.green_offload(|| -> () {}) { ok = ok.wrapping_add(1u64) }
+            }
+        }
+    }
+    ok
+}
+
+/// Empty `green_offload` job with a warm idle worker while a yielding sibling keeps the carrier busy.
+pub fn bench_green_offload_busy_sibling(mut b: std.perf.Bencher) -> u64 {
+    let ok: u64 = 0u64
+    let stop = std.sync.Atomic.new<u64>(0u64)
+    let ticks = std.sync.Atomic.new<u64>(0u64)
+    provide { std.tasks.GreenTasks } {
+        scope {
+            if std.rt.green_on_carrier() {
+                let _ = std.rt.green_offload(|| -> () {})
+                for _ in 0u64..200u64 {
+                    if std.rt.blocking_counts().1 >= 1u64 { break }
+                    let _ = try std.tasks.sleep(std.time.millis(1))
+                }
+            }
+            let sib = fork {
+                while stop.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = ticks.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    let _ = std.rt.green_yield()
+                }
+                1u64
+            }
+            while b.step() {
+                if std.rt.green_offload(|| -> () {}) { ok = ok.wrapping_add(1u64) }
+            }
+            stop.store(1u64, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join_ok(move sib)
+        }
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move stop)
+    ok.wrapping_add(std.sync.Atomic.into_inner<u64>(move ticks))
+}
+
+/// Direct `Fs.read_at` of 4 KiB from the page cache on a `GreenTasks` carrier.
+pub fn bench_fs_read_at_4k_cached(mut b: std.perf.Bencher) -> u64 {
+    let sum: u64 = 0u64
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.GreenTasks } {
+        let ok: bool = try {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_bench_read4k")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let path: str = std.path.join(std.r#test.TempDir.path(td), "page.bin")
+            let data: Vec<u8> = Vec.new<u8>()
+            for i in 0u64..4096u64 { data.push((i & 255u64).to_u8()) }
+            std.sys.Fs.write(path, data)?
+            let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.close_quiet(move fd)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+            let _ = std.sys.Fs.read_at(fd, 0u64, 4096u64, mut buf)?
+            b.set_bytes_per_iter(4096u64)
+            scope {
+                while b.step() {
+                    buf.clear()
+                    let got: u64 = try { std.sys.Fs.read_at(fd, 0u64, 4096u64, mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+                    sum = sum.wrapping_add(got)
+                }
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { sum = 0u64 }
+    }
+    sum
+}
+
+/// Direct `Fs.sync(.Stable)` after a 4 KiB `Fs.write_at` on a real disk (`TempDir` under `/tmp`).
+/// Each timed iteration includes `Fs.write_at(4 KiB)` so every `Fs.sync` flushes dirty data.
+pub fn bench_fs_sync_4k_disk(mut b: std.perf.Bencher) -> u64 {
+    let sum: u64 = 0u64
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.GreenTasks } {
+        let ok: bool = try {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_bench_sync4k")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let path: str = std.path.join(std.r#test.TempDir.path(td), "sync.bin")
+            let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+            defer std.sys.close_quiet(move fd)
+            let payload: Vec<u8> = Vec.new<u8>()
+            for i in 0u64..4096u64 { payload.push(((i * 7u64) & 255u64).to_u8()) }
+            b.set_bytes_per_iter(4096u64)
+            scope {
+                while b.step() {
+                    let wrote: u64 = try {
+                        let n: u64 = std.sys.Fs.write_at(fd, 0u64, payload.view_of())?
+                        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                        n
+                    } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    sum = sum.wrapping_add(wrote)
+                }
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { sum = 0u64 }
+    }
+    sum
+}
+
+/// Direct `Fs.remove_tree` of 1,000 empty files on a `GreenTasks` carrier.
+/// Each timed iteration includes creating the directory and 1,000 empty files before `remove_tree`.
+pub fn bench_fs_remove_tree_1000(mut b: std.perf.Bencher) -> u64 {
+    let sum: u64 = 0u64
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.GreenTasks } {
+        let ok: bool = try {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_bench_rmtree")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let tree: str = std.path.join(std.r#test.TempDir.path(td), "tree")
+            let files: Vec<str> = Vec.new<str>()
+            for i in 0u64..1000u64 { files.push(std.path.join(tree, "f$i")) }
+            scope {
+                while b.step() {
+                    let done: u64 = try {
+                        std.sys.Fs.create_dir(tree)?
+                        for f in files {
+                            let fd: std.os.Fd = std.sys.Fs.open(f, .CreateNew)?
+                            std.sys.Fs.close(move fd)?
+                        }
+                        std.sys.Fs.remove_tree(tree)?
+                        1u64
+                    } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    sum = sum.wrapping_add(done)
+                }
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { sum = 0u64 }
+    }
+    sum
+}
+
+/// Direct `Fs.make_dir_all` eight levels deep on a `GreenTasks` carrier.
+/// Each timed iteration includes `Fs.remove_tree` of the top created directory to reset state.
+pub fn bench_fs_make_dir_all_8(mut b: std.perf.Bencher) -> u64 {
+    let sum: u64 = 0u64
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.GreenTasks } {
+        let ok: bool = try {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_bench_mkdir8")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let root: str = std.path.join(std.r#test.TempDir.path(td), "d0")
+            let deep: str = std.path.join(root, "d1/d2/d3/d4/d5/d6/d7")
+            scope {
+                while b.step() {
+                    let done: u64 = try {
+                        std.sys.Fs.make_dir_all(deep)?
+                        std.sys.Fs.remove_tree(root)?
+                        1u64
+                    } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    sum = sum.wrapping_add(done)
+                }
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { sum = 0u64 }
+    }
+    sum
+}
+
+namespace std;
