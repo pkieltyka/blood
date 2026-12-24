@@ -105,7 +105,9 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 /// - **Stop.** Cancelling the calling scope's [[std.tasks.scope_token]] closes every listener
 ///   (resetting connections still queued in their backlogs). Running handlers keep `grace` time
 ///   counted from when the stop is seen, then are cancelled too; a zero or negative `grace` cancels
-///   them at once. `serve` returns when the last handler has ended.
+///   them at once. `serve` returns when the last handler has ended. A non-yielding handler on the
+///   caller's carrier holds that carrier's helper task too, delaying the listener sweep and grace
+///   timer.
 /// - **Errors.** Transient accept errors follow [[std.sys.Net.serve_each]]. A fatal accept error on
 ///   any carrier stops the whole server like a cancel: every listener closes, running handlers keep
 ///   their `grace` time before cancellation, and the first fatal error is raised after the last
@@ -114,11 +116,12 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 ///   `PoolTasks`, such as macOS and Windows), `serve` opens one non-blocking listener and checks
 ///   for a cancel every 10 ms so an idle server stops without another connection; on macOS and
 ///   Windows accepted sockets are switched back to blocking mode, and `reuse_port: true` fails
-///   `ENOPROTOOPT` on Windows. For a Unix-domain socket or a listener you opened yourself, use
-///   [[std.sys.Net.serve_each]] on one core.
+///   `ENOPROTOOPT` on Windows. A cancel does not wake a `PoolTasks` handler blocked in `recv`, so
+///   set connection timeouts with [[std.sys.Net.set_timeouts]]. For a Unix-domain socket or a
+///   listener you opened yourself, use [[std.sys.Net.serve_each]] on one core.
 /// - **Refused layers.** Fails `IoKind.Invalid` (leaving no listener open) under VM fibers, inside
-///   a recoverable `@export`, and on the serial [[std.tasks.Tasks.Deterministic]] layer, even with
-///   a zero grace time.
+///   a recoverable `@export`, on the serial [[std.tasks.Tasks.Deterministic]] layer, and when its
+///   helper task is forced inline (such as when no thread can start), even with a zero grace time.
 /// - **Slow clients, order, traps.** See [[std.sys.Net.serve_each]].
 /// - **Tested** on Linux only.
 pub fn std.sys.Net.serve(

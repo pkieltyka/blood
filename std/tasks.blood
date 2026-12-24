@@ -2490,8 +2490,9 @@ priv fn green_scope_exit(frame: ScopeFrame) {
 /// `Barrier`, `CancelToken`, `Clock.Live.sleep`, `wait_any` over channels, timers and descriptors,
 /// `std.sys.Poll.Live.wait`, blocking `std.sys.Net.Live` socket calls, and `std.sys.Dns.Live.resolve`
 /// when a blocking worker is free; cancel waits until the lookup returns) hands the thread to a
-/// sibling, so thousands of waiting tasks need no more threads. Tasks never run at the same time:
-/// use [[PoolTasks]] for CPU work.
+/// sibling, so thousands of waiting tasks need no more threads. Tasks on one carrier never run at
+/// the same time ([[std.sys.Net.serve]] runs handlers across carriers): use [[PoolTasks]] for CPU
+/// work.
 ///
 /// - Everything else holds the thread: computation, file calls (including `sendfile`'s fallback
 ///   file read), `std.sys.run_batch`, `std.sys.Dns.Live.resolve` while all blocking workers are

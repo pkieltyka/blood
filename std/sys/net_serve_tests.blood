@@ -708,6 +708,7 @@ priv fn sv_child_set_threads(threads: u64) {
 priv struct SvCountAcceptState {
     priv listens: std.sync.Atomic<u64>,
     priv accepts: std.sync.Atomic<u64>,
+    priv accept_slots: std.sync.Atomic<u64>,
     priv port: std.sync.Atomic<u64>,
     priv ready: std.sync.WaitFlag,
 }
@@ -716,6 +717,7 @@ priv fn sv_count_accept_new() -> std.sync.Shared<SvCountAcceptState> {
     std.sync.Shared.new<SvCountAcceptState>(SvCountAcceptState {
         listens: std.sync.Atomic.new(0u64),
         accepts: std.sync.Atomic.new(0u64),
+        accept_slots: std.sync.Atomic.new(0u64),
         port: std.sync.Atomic.new(0u64),
         ready: std.sync.WaitFlag.new(),
     })
@@ -727,6 +729,10 @@ priv fn sv_count_listens(state: std.sync.Shared<SvCountAcceptState>) -> u64 {
 
 priv fn sv_count_accepts(state: std.sync.Shared<SvCountAcceptState>) -> u64 {
     std.sync.Shared.with<SvCountAcceptState, u64>(state, |st: SvCountAcceptState| -> u64 { st.accepts.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn sv_count_accept_slots(state: std.sync.Shared<SvCountAcceptState>) -> u64 {
+    std.sync.Shared.with<SvCountAcceptState, u64>(state, |st: SvCountAcceptState| -> u64 { st.accept_slots.load(std.sync.Ordering.Acquire) })
 }
 
 priv fn sv_count_port(state: std.sync.Shared<SvCountAcceptState>) -> u16 {
@@ -753,8 +759,10 @@ priv layer SvCountAcceptNet(move state: std.sync.Shared<SvCountAcceptState>): st
         fd
     }
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let slot: u64 = std.rt.carrier_slot()
         std.sync.Shared.with<SvCountAcceptState, ()>(state, |st: SvCountAcceptState| -> () {
             let _ = st.accepts.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            if slot < 64u64 { let _ = st.accept_slots.fetch_or(1u64 << slot, std.sync.Ordering.AcqRel) }
         })
         std.sys.Net.accept(listener)?
     }
@@ -771,6 +779,7 @@ priv fn sv_child_no_poll(threads: u64) needs { std.sys.Net, std.test.Asserts } {
     let cli_ok = std.sync.Atomic.new(0u64)
     let idle_accepts = std.sync.Atomic.new(0u64)
     let idle_listens = std.sync.Atomic.new(0u64)
+    let idle_slots = std.sync.Atomic.new(0u64)
     let served = std.sync.Atomic.new(0u64)
     let on_before = std.sync.Atomic.new(0u64)
     let serve_ok = std.sync.Atomic.new(0u64)
@@ -791,6 +800,7 @@ priv fn sv_child_no_poll(threads: u64) needs { std.sys.Net, std.test.Asserts } {
                     sv_ms(300i64)
                     idle_listens.store(sv_count_listens(state), std.sync.Ordering.Release)
                     idle_accepts.store(sv_count_accepts(state), std.sync.Ordering.Release)
+                    idle_slots.store(sv_count_accept_slots(state), std.sync.Ordering.Release)
                     if port != 0u16 && sv_client(port, 42u8) {
                         cli_ok.store(1u64, std.sync.Ordering.Release)
                     } else {
@@ -821,10 +831,11 @@ priv fn sv_child_no_poll(threads: u64) needs { std.sys.Net, std.test.Asserts } {
     let port = sv_count_port(state)
     let listens = sv_get(idle_listens)
     let accepts = sv_get(idle_accepts)
+    let want_mask: u64 = (1u64 << threads) - 1u64
     assert sv_get(on_before) == 0u64
     assert sv_get(serve_ok) == 1u64
     assert sv_get(cli_ok) == 1u64 && sv_get(served) == 1u64
-    assert listens == threads && accepts >= 1u64 && accepts <= listens
+    assert listens == threads && accepts == listens && sv_get(idle_slots) == want_mask
     assert port != 0u16 && sv_port_free(port)
 }
 
@@ -1056,8 +1067,10 @@ test "serve: a fatal accept error on one carrier ends all, and a handler on anot
         let cancelled_at = std.sync.Atomic.new(0u64)
         let port_freed = std.sync.Atomic.new(0u64)
         let freed_at = std.sync.Atomic.new(0u64)
+        let driver_timed_out = std.sync.Atomic.new(0u64)
         let grace_ns: u64 = 300_000_000u64
         let got_invalid = scope {
+            let outer = std.tasks.scope_token()
             let driver = fork {
                 let conns: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
                 let i = 0u64
@@ -1076,7 +1089,8 @@ test "serve: a fatal accept error on one carrier ends all, and a handler on anot
                 while std.sync.Shared.with<SvFailSlotState, u64>(fail_state, |st: SvFailSlotState| -> u64 { st.fired.load(std.sync.Ordering.Acquire) }) == 0u64 && std.rt.monotonic_ns() - tw < 2_000_000_000u64 {
                     sv_ms(5i64)
                 }
-                if sv_wait_port_free(port, 1000i64) {
+                let did_fire = std.sync.Shared.with<SvFailSlotState, u64>(fail_state, |st: SvFailSlotState| -> u64 { st.fired.load(std.sync.Ordering.Acquire) })
+                if did_fire != 0u64 && sv_wait_port_free(port, 1000i64) {
                     freed_at.store(std.rt.monotonic_ns(), std.sync.Ordering.Release)
                     port_freed.store(1u64, std.sync.Ordering.Release)
                 }
@@ -1084,6 +1098,10 @@ test "serve: a fatal accept error on one carrier ends all, and a handler on anot
                 let tc = std.rt.monotonic_ns()
                 while sv_get(got_ecanceled) == 0u64 && std.rt.monotonic_ns() - tc < 3_000_000_000u64 {
                     sv_ms(10i64)
+                }
+                if did_fire == 0u64 || sv_get(port_freed) == 0u64 || sv_get(got_ecanceled) == 0u64 {
+                    driver_timed_out.store(1u64, std.sync.Ordering.Release)
+                    outer.cancel()
                 }
                 for c in move conns { std.sys.Net.close_quiet(move c) }
             }
@@ -1117,10 +1135,12 @@ test "serve: a fatal accept error on one carrier ends all, and a handler on anot
             invalid
         }
         serve_close_all(move ls)
+        let fired_n = std.sync.Shared.with<SvFailSlotState, u64>(fail_state, |st: SvFailSlotState| -> u64 { st.fired.load(std.sync.Ordering.Acquire) })
         let failed_at = std.sync.Shared.with<SvFailSlotState, u64>(fail_state, |st: SvFailSlotState| -> u64 { st.failed_at.load(std.sync.Ordering.Acquire) })
         let c_at = sv_get(cancelled_at)
         let f_at = sv_get(freed_at)
-        assert got_invalid && sv_get(got_ecanceled) == 1u64 && sv_get(port_freed) == 1u64
+        assert sv_get(driver_timed_out) == 0u64 && fired_n == 1u64 && got_invalid
+        assert sv_get(got_ecanceled) == 1u64 && sv_get(port_freed) == 1u64
         assert f_at < c_at && c_at >= failed_at && c_at - failed_at >= grace_ns && c_at - failed_at < 5_000_000_000u64
         assert sv_port_free(port)
     }
@@ -1196,8 +1216,10 @@ test "serve: a handler that ignores the cancel keeps no other handler past the g
             ok
         }
         serve_close_all(move ls)
-        let took = sv_get(ended1_at) - sv_get(fired)
-        assert clean && sv_get(ecanceled1) == 1u64 && sv_get(port_freed) == 1u64
+        let e1 = sv_get(ended1_at)
+        let f0 = sv_get(fired)
+        assert clean && sv_get(ecanceled1) == 1u64 && sv_get(port_freed) == 1u64 && e1 >= f0
+        let took = e1 - f0
         assert took >= grace_ns && took < 3_000_000_000u64 && sv_port_free(port)
     }
 }
@@ -1263,6 +1285,10 @@ priv fn sv_serve_stop_inside(n: SvCount) -> u16 needs { std.tasks.Tasks, std.sys
         }
         scope {
             let server = std.tasks.scope_token()
+            let done_flag = std.sync.WaitFlag.new()
+            let watchdog = fork {
+                if !done_flag.wait_timeout(3_000_000_000u64) { server.cancel() }
+            }
             let h = state.share()
             let _ = provide { SvCountAcceptNet(move h) } {
                 try {
@@ -1273,6 +1299,8 @@ priv fn sv_serve_stop_inside(n: SvCount) -> u16 needs { std.tasks.Tasks, std.sys
                     let _ = sv_inc(n.done)
                 }
             }
+            done_flag.notify_all()
+            watchdog.join_ok()
         }
         c.join_ok()
     }
@@ -1438,11 +1466,21 @@ test "serve: under PoolTasks a cancel ends an idle server without one more conne
     }
 }
 
+priv fn sv_fd_is_blocking(fd: std.os.Fd) -> bool {
+    if std.os.target_os() >= 2u8 { return true }
+    let raw: i32 = fd.borrow().raw_fd()
+    provide { std.os.Libc } {
+        try { (std.os.Libc.fcntl(raw, std.os.F_GETFL, 0i32)? & std.os.O_NONBLOCK) == 0i32 } catch { std.os.Errno { .. } => false }
+    }
+}
+
 test "serve: under PoolTasks 200 connections are served and the handler's recv blocks" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live } {
         let state = sv_count_accept_new()
         defer std.sync.Shared.release<SvCountAcceptState>(move state)
         let n = sv_count()
+        let in_handler = std.sync.WaitFlag.new()
+        let blocking_ok = std.sync.Atomic.new(0u64)
         let delayed_ok = std.sync.Atomic.new(0u64)
         let would_block = std.sync.Atomic.new(0u64)
         let clean = scope {
@@ -1450,14 +1488,15 @@ test "serve: under PoolTasks 200 connections are served and the handler's recv b
             let driver = fork {
                 if !sv_count_wait_ready(state, 3_000_000_000u64) { server.cancel(); return }
                 let port = sv_count_port(state)
-                // Connect and pause 40 ms before sending so the handler's recv must block.
+                // Connect, wait for the handler to enter before recv, then pause 20 ms so recv must block.
                 let slow_ok = try {
                     let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
                     defer std.sys.Net.close_quiet(move c)
-                    sv_ms(40i64)
+                    let entered = in_handler.wait_timeout(3_000_000_000u64)
+                    sv_ms(20i64)
                     std.sys.Net.send(c, [99u8])?
                     let rx = std.bytes.Bytes.new()
-                    std.sys.Net.recv(c, mut rx)? == 1u64 && rx.view_of().eq([99u8])
+                    entered && std.sys.Net.recv(c, mut rx)? == 1u64 && rx.view_of().eq([99u8])
                 } catch { std.sys.IoError { .. } => false }
                 if slow_ok { delayed_ok.store(1u64, std.sync.Ordering.Release) }
                 scope {
@@ -1474,6 +1513,8 @@ test "serve: under PoolTasks 200 connections are served and the handler's recv b
             let ok = provide { SvCountAcceptNet(move h) } {
                 try {
                     std.sys.Net.serve(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 8u64) { conn =>
+                        if sv_fd_is_blocking(conn) { let _ = sv_inc(blocking_ok) }
+                        in_handler.notify_all()
                         let rx = std.bytes.Bytes.new()
                         try {
                             while std.sys.Net.recv(conn, mut rx)? > 0u64 {
@@ -1491,6 +1532,6 @@ test "serve: under PoolTasks 200 connections are served and the handler's recv b
             ok
         }
         let port = sv_count_port(state)
-        assert clean && sv_get(delayed_ok) == 1u64 && sv_get(n.good) == 200u64 && sv_get(would_block) == 0u64 && port != 0u16 && sv_port_free(port)
+        assert clean && sv_get(delayed_ok) == 1u64 && sv_get(blocking_ok) == 201u64 && sv_get(n.good) == 200u64 && sv_get(would_block) == 0u64 && port != 0u16 && sv_port_free(port)
     }
 }

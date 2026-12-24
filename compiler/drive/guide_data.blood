@@ -568,7 +568,7 @@ provide { std.tasks.GreenTasks } {
 }
 ```
 
-**Use it** for many tasks that mostly wait for each other, a channel, a lock, a timer or a socket. **Use `PoolTasks`** for CPU work: green tasks never run at the same time. Keep one outer scope open instead of opening one per item: each outermost scope sets up and frees its stacks.
+**Use it** for many tasks that mostly wait for each other, a channel, a lock, a timer or a socket. **Use `PoolTasks`** for CPU work: tasks on one carrier never run concurrently (`Net.serve` uses several). Keep one outer scope open instead of opening one per item: each outermost scope sets up and frees its stacks.
 
 These waits switch tasks: `Task.join`, scope exit, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, `Latch`, `Barrier`, `CancelToken`, `std.tasks.sleep`, `Clock.Live` sleeps, `wait_any` (channels, timers, descriptors), `std.sys.Poll.Live.wait`, blocking `std.sys.Net.Live` (`accept`, `connect`, `send`, `recv`, `send_to`, `recv_from`), and `std.sys.Dns.Live.resolve` when a blocking worker is free (cancel waits for it). After 16 ready socket or `Poll.Live.wait` calls without switching, a task yields once so siblings and quiet descriptors run; blocking sends slice to 256 KiB per write (non-blocking `send_from`/`send_vectored2` do not and may hold the thread). Everything else holds the thread: computation, file calls (`sendfile`'s fallback read too), `std.sys.run_batch`, `Dns.Live.resolve` when all blocking workers are busy, and C calls.
 
@@ -594,7 +594,7 @@ Three rare limits:
 - If the system clock stops, fails or jumps, a sleep can end early or late. When the thread goes idle, it still ends.
 
 ## Servers
-`std.sys.Net.serve(addr, std.sys.ListenOptions {}, 10_000u64, std.time.seconds(10)) { conn => ... }?` listens on every core, handles each connection in a task (at most 10,000 at once), then closes it. Examples: `blood show --docs std.sys.Net.serve`.
+`std.sys.Net.serve(addr, std.sys.ListenOptions {}, 10_000u64, std.time.seconds(10)) { conn => ... }?` listens across green carriers (up to the limit), handles each connection in a task (at most 10,000 at once), then closes it. Examples: `blood show --docs std.sys.Net.serve`.
 - **Stop:** cancel the calling scope's `scope_token()`. The listeners close; handlers are cancelled after the grace time (fourth argument).
 - **A listener of your own:** `Net.serve_each(listener, ...)`, on one core. Under `PoolTasks`, or `GreenTasks` running on it, a cancel wakes no blocked `accept` or `recv` there: make it non-blocking, and limit `recv` with `Net.set_timeouts` (on Linux `accept` too).
 - Don't `fork` per `accept`: it can't own the `Fd`. Other items: `std.tasks.spawn_each`.
