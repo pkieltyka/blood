@@ -1,12 +1,41 @@
 /// A server's accept loop on top of [[std.tasks.spawn_each]] and [[std.rt.spawn_each_on]].
 namespace std;
 
-/// One listener per serving carrier, each in its own mutex slot so whichever task observes a stop
-/// first can close it without blocking the others.
-priv linear struct ServeListeners {
+/// One listening TCP socket per carrier that will serve, created by [[std.sys.Listeners.listen]],
+/// served once by [[std.sys.Listeners.serve]], and released by [[std.sys.Listeners.close]].
+///
+/// `port` holds the real bound port, including when `addr` used port `0`. A listening socket
+/// accepts connections into its kernel backlog before `serve` starts, so callers do not need a
+/// separate readiness signal once `listen` has returned.
+///
+/// ```blood
+/// fn serve_and_tell(ready: std.sync.Channel<u16>, stop: std.sync.WaitFlag) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+///     defer ready.close()                           // whoever waits for the port also learns of a failed listen
+///     let listeners = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4096 }, 10_000u64)?
+///     let _ = ready.send(listeners.port)            // clients may connect from here on
+///     let ended = scope {
+///         let server = std.tasks.scope_token()
+///         let stopper = fork { if stop.wait_cancel(.None) { server.cancel() } }
+///         let r = try listeners.serve(std.time.seconds(10)) { conn => let _ = try std.sys.Net.send(conn, b"hello\n") }
+///         server.cancel()
+///         stopper.join_ok()
+///         r
+///     }
+///     std.sys.Listeners.close(move listeners)
+///     ended?
+/// }
+/// ```
+///
+/// Run that example under [[std.tasks.GreenTasks]] (or a concurrent pool with room): where `fork`
+/// runs inline, `stopper` waits before `serve` starts. `listen`, `serve`, and `close` must all run
+/// under the same [[std.sys.Net]] provider, including for a set that is never served: the value
+/// holds that provider's descriptors and does not carry the provider.
+pub struct std.sys.Listeners {
     priv slots: Vec<std.sync.Mutex<Option<std.os.Fd>>>,
-    priv port: u16,
+    /// The real bound port, including the ephemeral port chosen when `addr` used port `0`.
+    pub port: u16,
     priv limit: u64,
+    priv claimed: std.sync.Atomic<u64>,
 }
 
 /// Opens `count` blocking listeners on `addr`, enabling `reuse_port` when `count > 1`. If `addr`
@@ -17,7 +46,7 @@ priv fn serve_listen(
     options: std.sys.ListenOptions,
     count: u64,
     limit: u64,
-) -> ServeListeners needs { std.sys.Net } fails { std.sys.IoError } requires count > 0u64 && count <= limit {
+) -> std.sys.Listeners needs { std.sys.Net } fails { std.sys.IoError } requires count > 0u64 && count <= limit {
     let opts = std.sys.ListenOptions {
         reuse_addr: options.reuse_addr,
         reuse_port: if count > 1u64 { true } else { options.reuse_port },
@@ -50,7 +79,21 @@ priv fn serve_listen(
         serve_close_slots(move slots)
         fail e
     }
-    ServeListeners { slots: move slots, port, limit }
+    std.sys.listeners_new(move slots, port, limit)
+}
+
+priv fn std.sys.listeners_new(
+    move slots: Vec<std.sync.Mutex<Option<std.os.Fd>>>,
+    port: u16,
+    limit: u64,
+) -> std.sys.Listeners {
+    std.sys.Listeners { slots: move slots, port, limit, claimed: std.sync.Atomic.new(0u64) }
+}
+
+priv fn std.sys.listeners_into_slots(move listeners: std.sys.Listeners) -> Vec<std.sync.Mutex<Option<std.os.Fd>>> {
+    let std.sys.Listeners { slots, port: _, limit: _, claimed } = move listeners
+    let _ = std.sync.Atomic.into_inner(move claimed)
+    move slots
 }
 
 /// Closes every listener still held in `slots` and frees the slot vector.
@@ -63,9 +106,80 @@ priv fn serve_close_slots(move slots: Vec<std.sync.Mutex<Option<std.os.Fd>>>) ne
 }
 
 /// Takes every slot apart and closes any listener that was never closed during serving.
-priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
-    let ServeListeners { slots, port: _, limit: _ } = move listeners
-    serve_close_slots(move slots)
+priv fn serve_close_all(move listeners: std.sys.Listeners) needs { std.sys.Net } {
+    serve_close_slots(std.sys.listeners_into_slots(move listeners))
+}
+
+/// Why a server cannot run from here, or `.None`. Call it inside the serving scope.
+priv fn serve_refusal() -> Option<std.sys.IoError> needs { std.tasks.Tasks } {
+    // Checks the compute pool's configured capacity (also under `OffPoolTasks`).
+    if !std.rt.green_on_carrier() && std.rt.pool_detached_cap() < 2u64 {
+        Option.Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs capacity for two detached workers besides the caller"))
+    } else if serve_fork_is_inline() {
+        Option.Some(std.sys.io(std.sys.IoKind.Invalid, "Tasks.fork runs inline"))
+    } else {
+        Option.None
+    }
+}
+
+/// Opens listening TCP sockets on `addr` for [[std.sys.Listeners.serve]]: `min(carriers, max_connections)`
+/// listeners, where `carriers` is the count of the [[std.tasks.Tasks]] provider in effect here
+/// (a set of one stays one even if served later from a wider group). `max_connections` is given
+/// here because it bounds how many listeners are opened. Enables `reuse_port` when opening more
+/// than one listener, as in [[std.sys.Net.serve]]. Fails `IoKind.Invalid` under VM fibers or
+/// inside a recoverable `@export`.
+pub fn std.sys.Listeners.listen(
+    addr: std.sys.SocketAddr,
+    options: std.sys.ListenOptions,
+    max_connections: u64,
+) -> std.sys.Listeners needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } requires max_connections > 0u64 {
+    if std.rt.fibers_active() || std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    let count = std.num.min<u64>(std.rt.carriers(), max_connections)
+    serve_listen(addr, options, count, max_connections)?
+}
+
+/// Serves connections on `l`, calling `handle(conn)` in a task of its own for each connection and
+/// closing `conn` when `handle` returns. See [[std.sys.Net.serve]] for connection shares, stopping,
+/// grace time, errors, and provider limits.
+///
+/// Whether serving runs on green carriers or on the pool is decided here, not at `listen`. Call
+/// `serve` where at least as many carriers are available as `listen` counted (not inside a handler
+/// of another server). Each `Listeners` value can be served at most once:
+/// - **Refused before claiming** (VM fibers, `@export`, insufficient pool capacity, inline `fork`,
+///   or fewer carriers than listeners): `l` is untouched and its listeners stay open, so it can
+///   still be served from the right place or closed.
+/// - **The call that claimed `l`** releases these listeners on every return, including on failure
+///   (non-blocking setup failure, fatal accept error, or a helper task forced inline).
+/// - **A second `serve` on the same `l`** fails `IoKind.Invalid` without touching any listener,
+///   both while the first is serving and after it has returned.
+pub fn std.sys.Listeners.serve(
+    l: std.sys.Listeners,
+    grace: std.time.Duration = std.time.Duration { ns: 0 },
+    handle: |std.os.Fd| -> () from {},
+) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    if std.rt.fibers_active() || std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    let grace_ns: u64 = if grace.ns > 0 { grace.ns.to_u64() } else { 0u64 }
+    let result: Option<std.sys.IoError> = scope {
+        if serve_refusal() is .Some(e) {
+            Option.Some(e)
+        } else {
+            try {
+                serve_listeners(l, grace_ns, handle)?
+                Option.None
+            } catch { e => Option.Some(e) }
+        }
+    }
+    if result is .Some(e) { fail e }
+}
+
+/// Releases every listener still open in `l` (resetting connections still queued in their backlogs)
+/// and consumes `l`. Must run under the same [[std.sys.Net]] provider as `listen`.
+pub fn std.sys.Listeners.close(move l: std.sys.Listeners) needs { std.sys.Net } {
+    serve_close_all(move l)
 }
 
 /// A multi-core TCP server: opens its own listeners on `addr`, one per carrier (at most
@@ -134,6 +248,8 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 ///   threads (a `stopper`, for example) need their own on top, otherwise clients wait (with
 ///   `GreenTasks` on green threads this does not arise).
 /// - **Slow clients, order, traps.** See [[std.sys.Net.serve_each]].
+/// - **Port and readiness.** For the port, or to know that the server listens, see
+///   [[std.sys.Listeners]].
 /// - **Tested** on Linux only.
 pub fn std.sys.Net.serve(
     addr: std.sys.SocketAddr,
@@ -147,11 +263,8 @@ pub fn std.sys.Net.serve(
     }
     let grace_ns: u64 = if grace.ns > 0 { grace.ns.to_u64() } else { 0u64 }
     let result: Option<std.sys.IoError> = scope {
-        // Checks the compute pool's configured capacity (also under `OffPoolTasks`).
-        if !std.rt.green_on_carrier() && std.rt.pool_detached_cap() < 2u64 {
-            Option.Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs capacity for two detached workers besides the caller"))
-        } else if serve_fork_is_inline() {
-            Option.Some(std.sys.io(std.sys.IoKind.Invalid, "Tasks.fork runs inline"))
+        if serve_refusal() is .Some(e) {
+            Option.Some(e)
         } else {
             let count = std.num.min<u64>(std.rt.carriers(), max_connections)
             try {
@@ -189,7 +302,7 @@ priv fn serve_fork_is_inline() -> bool needs { std.tasks.Tasks } {
 /// Serves an open listener set across its carriers, closing every listener on stop and raising the
 /// first setup, inline-helper, or fatal accept error.
 priv fn serve_listeners(
-    listeners: ServeListeners,
+    listeners: std.sys.Listeners,
     grace_ns: u64,
     handle: |std.os.Fd| -> () from {},
 ) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
@@ -208,7 +321,9 @@ priv fn serve_listeners(
     let me = std.perf.thread_id()
     let (close_on_exit, result): (bool, Option<std.sys.IoError>) = scope {
         if std.rt.carriers() < count {
-            (false, Option.Some(std.sys.io(std.sys.IoKind.Invalid, "")))
+            (false, Option.Some(std.sys.io(std.sys.IoKind.Invalid, "fewer carriers than listeners")))
+        } else if listeners.claimed.swap(1u64, std.sync.Ordering.AcqRel) != 0u64 {
+            (false, Option.Some(std.sys.io(std.sys.IoKind.Invalid, "these listeners were served already")))
         } else {
             let poll = !(std.os.linux() && std.rt.green_on_carrier())
             let own = !poll && serve_native_fds(slots)
