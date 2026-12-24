@@ -195,3 +195,99 @@ test "ReadPipeChild read_within enters blocking once for timed reads and zero ti
         if std.rt.pool_width() >= 2 { assert rc == 0 } else { assert rc == 0 || rc == 100 }
     }
 }
+
+test "GreenTasks: read_fd_within parks carrier on pipe, honors timeout, and reads plain file at once" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_rp_green")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let fpath: str = std.path.join(std.r#test.TempDir.path(td), "plain.txt")
+        std.sys.write_text(fpath, "plain-file")?
+
+        let (st, report): (i32, str) = provide { std.test.TrapChild } {
+            try {
+                std.test.child_report(|| -> () {
+                    let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(6u32) }
+                    let ok: bool = try {
+                        provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.GreenTasks } {
+                            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+                            let _ = std.sys.ProcSys.pipe(mut fds)?
+                            let r_raw: i32 = fds.read
+                            let w_raw: i32 = fds.write
+                            defer {
+                                std.sys.close_raw(r_raw)
+                                std.sys.close_raw(w_raw)
+                            }
+                            let done1 = std.sync.Atomic.new<u64>(0u64)
+                            let ticks1 = std.sync.Atomic.new<u64>(0u64)
+                            let done2 = std.sync.Atomic.new<u64>(0u64)
+                            let ticks2 = std.sync.Atomic.new<u64>(0u64)
+                            scope {
+                                if !std.rt.green_on_carrier() { return () }
+                                // 1. Pipe written after 200 ms: sibling counts >= 50 and payload lands.
+                                let writer = fork {
+                                    std.sys.Clock.sleep(std.time.millis(200))
+                                    let _ = try std.os.write_raw_all(w_raw, b"hello-pipe")
+                                }
+                                let sib1 = fork {
+                                    while done1.load(std.sync.Ordering.Acquire) == 0u64 {
+                                        let _ = ticks1.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                        std.sys.Clock.sleep(std.time.millis(1))
+                                    }
+                                }
+                                let buf = std.bytes.Bytes.new()
+                                let n: u64 = std.sys.read_fd_within(r_raw, "pipe", mut buf, 2_000_000_000u64, false)?
+                                done1.store(1u64, std.sync.Ordering.Release)
+                                std.tasks.Task.join_ok(move writer)
+                                std.tasks.Task.join_ok(move sib1)
+                                assert n == 10u64 && buf.view_of().eq(b"hello-pipe")
+                                assert ticks1.load(std.sync.Ordering.Acquire) >= 50u64
+
+                                // 2. Silent pipe with 50 ms limit: fails TimedOut at limit while sibling counts.
+                                let sib2 = fork {
+                                    while done2.load(std.sync.Ordering.Acquire) == 0u64 {
+                                        let _ = ticks2.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                        std.sys.Clock.sleep(std.time.millis(1))
+                                    }
+                                }
+                                let t0: u64 = std.rt.monotonic_ns()
+                                let timed_out: bool = try {
+                                    let _ = std.sys.read_fd_within(r_raw, "pipe", mut buf, 50_000_000u64, false)?
+                                    false
+                                } catch {
+                                    std.sys.IoError { kind, .. } => kind is .TimedOut,
+                                }
+                                let dt: u64 = std.rt.monotonic_ns() - t0
+                                done2.store(1u64, std.sync.Ordering.Release)
+                                std.tasks.Task.join_ok(move sib2)
+                                assert timed_out && dt >= 40_000_000u64 && dt < 1_000_000_000u64
+                                assert ticks2.load(std.sync.Ordering.Acquire) >= 15u64
+
+                                // 3. Plain regular file (epoll returns EPERM): falls through and reads at once.
+                                let ffd: std.os.Fd = std.sys.Fs.open(fpath.clone(), .Read)?
+                                defer std.sys.close_quiet(move ffd)
+                                let fbuf = std.bytes.Bytes.new()
+                                let fn_read: u64 = std.sys.read_fd_within(ffd.borrow().raw_fd(), fpath.clone(), mut fbuf, 500_000_000u64, false)?
+                                assert fn_read == 10u64 && fbuf.view_of().eq(b"plain-file")
+                            }
+                            let _ = std.sync.Atomic.into_inner<u64>(move done1)
+                            let _ = std.sync.Atomic.into_inner<u64>(move ticks1)
+                            let _ = std.sync.Atomic.into_inner<u64>(move done2)
+                            let _ = std.sync.Atomic.into_inner<u64>(move ticks2)
+                            true
+                        }
+                    } catch {
+                        std.os.Errno { .. } => false,
+                        std.sys.IoError { .. } => false,
+                    }
+                    assert ok
+                })?
+            } catch {
+                std.os.Errno { .. } => (-1i32, "harness"),
+            }
+        }
+        let ok: bool = (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 0i32
+        if !ok { let _ = try std.os.eprint(report) }
+        assert ok
+    }
+}

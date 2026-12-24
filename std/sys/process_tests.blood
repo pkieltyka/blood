@@ -4610,3 +4610,99 @@ test "GreenTasks: 100 tasks each run a 50 ms child concurrently on one carrier" 
         let _ = std.sync.Atomic.into_inner<u64>(move passed)
     })
 }
+
+priv fn proc_raw_sh(script: str) -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = [];
+    for word in ["/bin/sh", "-c", script] {
+        let one = std.bytes.Bytes.with_capacity(word.len());
+        one.push_str(word);
+        argv.push(move one)
+    }
+    std.sys.RawCommand.new(move argv)
+}
+
+test "GreenTasks: ReadPipeChild.read_some and single-stream PipeChild.read_some park carrier while sibling counts" {
+    proc_green_watchdog(8u32, || -> () {
+        let done1 = std.sync.Atomic.new<u64>(0u64);
+        let ticks1 = std.sync.Atomic.new<u64>(0u64);
+        let done2 = std.sync.Atomic.new<u64>(0u64);
+        let ticks2 = std.sync.Atomic.new<u64>(0u64);
+        provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.GreenTasks } {
+            scope {
+                if !std.rt.green_on_carrier() { return }
+                // 1. ReadPipeChild.read_some on a child that writes after 200 ms.
+                let sib1 = fork {
+                    while done1.load(std.sync.Ordering.Acquire) == 0u64 {
+                        let _ = ticks1.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    }
+                };
+                let ok1: bool = try {
+                    let rc: std.sys.ReadPipeChild = std.sys.spawn_stdout_raw(
+                        proc_raw_sh("sleep 0.2; printf 'rp-ok'"),
+                        std.sys.SpawnOptions {
+                            stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true,
+                        },
+                    )?;
+                    let buf = std.bytes.Bytes.new();
+                    let read_ok: bool = try {
+                        while rc.read_some(mut buf)? > 0u64 {}
+                        buf.view_of().eq(b"rp-ok")
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    };
+                    if !read_ok {
+                        std.sys.ReadPipeChild.abort(move rc);
+                        false
+                    } else {
+                        let ex: std.sys.Exit = std.sys.ReadPipeChild.close(move rc)?;
+                        ex is .Code { code: 0u8 }
+                    }
+                } catch {
+                    std.sys.IoError { .. } => false,
+                };
+                done1.store(1u64, std.sync.Ordering.Release);
+                std.tasks.Task.join_ok(move sib1);
+                assert ok1 && ticks1.load(std.sync.Ordering.Acquire) >= 50u64
+
+                // 2. PipeChild.read_some with only stdout piped (stderr Null).
+                let sib2 = fork {
+                    while done2.load(std.sync.Ordering.Acquire) == 0u64 {
+                        let _ = ticks2.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    }
+                };
+                let ok2: bool = try {
+                    let cmd2: std.sys.Command = sh("sleep 0.2; printf 'pc-ok'");
+                    cmd2.stdout = std.sys.Stream.Capture;
+                    cmd2.stderr = std.sys.Stream.Null;
+                    let pc: std.sys.PipeChild = std.sys.spawn_stdin(cmd2)?;
+                    pc.close_stdin();
+                    let buf = std.bytes.Bytes.new();
+                    let read_ok: bool = try {
+                        while pc.read_some(mut buf)? > 0u64 {}
+                        buf.view_of().eq(b"pc-ok")
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    };
+                    if !read_ok {
+                        std.sys.PipeChild.abort(move pc);
+                        false
+                    } else {
+                        let out: std.sys.Output = std.sys.PipeChild.close(move pc)?;
+                        out.status is .Code { code: 0u8 }
+                    }
+                } catch {
+                    std.sys.IoError { .. } => false,
+                };
+                done2.store(1u64, std.sync.Ordering.Release);
+                std.tasks.Task.join_ok(move sib2);
+                assert ok2 && ticks2.load(std.sync.Ordering.Acquire) >= 50u64
+            }
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move done1);
+        let _ = std.sync.Atomic.into_inner<u64>(move ticks1);
+        let _ = std.sync.Atomic.into_inner<u64>(move done2);
+        let _ = std.sync.Atomic.into_inner<u64>(move ticks2)
+    })
+}
