@@ -6,7 +6,7 @@ Opt-in, Linux x86-64: the packages are not workspace members and no CI job runs 
 | Path | What it is |
 |---|---|
 | `pool/handler.blood` | The connection handler of every Blood server here |
-| `server.blood` | The Blood server: `Net.serve_each`, under `GreenTasks` or `PoolTasks` |
+| `server.blood` | The Blood server: `Net.serve` (`green`) or `Net.serve_each` (`green-each`, `pool`) |
 | `../scheduler-eval/go/netserver` | The Go server: `net.TCPListener`, one goroutine per connection |
 | `client.blood`, `hist.blood` | The load client |
 | `run.blood` | Starts a server, loads it, reads `/proc`, prints one line per point |
@@ -29,16 +29,21 @@ timeouts. Go keeps the runtime's defaults for the garbage collector, stacks and 
 
 ## Servers and loads
 
-One-core servers run on CPU 2. The others may use CPUs 0 to 7 and 16 to 23, eight cores with two
-threads each. The client's workers have CPUs 8 to 15 to themselves. The numbers fit a machine with
-16 cores in this order; see the constants in `run.blood`.
+One-core servers run on CPU 2. The fixed-width multi-core servers (`green2`, `green4`, `green8`,
+`go2`, `go4`, `go8`) run on the first N of CPUs 0 to 7, one thread of each core. `go` and `pool` may
+use CPUs 0 to 7 and 16 to 23, eight cores with two threads each. The client's workers have CPUs 8 to
+15 to themselves. The numbers fit a machine with 16 cores in this order; see the constants in
+`run.blood`.
 
 | Server | |
 |---|---|
-| `green` | `GreenTasks`, one core |
+| `green` | `GreenTasks` with `Net.serve`, one core (`BLOOD_THREADS=1`) |
+| `green-each` | `GreenTasks` with `Net.serve_each`, one core (`BLOOD_THREADS=1`) |
+| `green2`, `green4`, `green8` | `GreenTasks` with `Net.serve`, `BLOOD_THREADS=N` on the first N of CPUs 0 to 7 |
 | `go1` | Go with `GOMAXPROCS=1`, one core |
-| `go` | Go with its default, eight cores |
-| `pool` | `PoolTasks`, eight cores. It holds about 250 connections, so only `echo-104` and `short` fit |
+| `go2`, `go4`, `go8` | Go with `GOMAXPROCS=N` on the first N of CPUs 0 to 7 |
+| `go` | Go with its default, eight cores (16 hardware threads) |
+| `pool` | `PoolTasks` with `Net.serve_each`, eight cores. It holds about 250 connections, so only `echo-104` and `short` fit |
 | `pool-before`, `pool-now` | `pool/main.blood` on one core, built with the `std` before and after |
 
 | Load | |
@@ -69,7 +74,7 @@ blood --frozen build --release bench.netpool.main -o BIN_DIR/pool-now
 
 `pool-before` is `bench.netpool.main` too, with the `std` of 60c24dd17b52511a87640942ba29cc56fb86b732,
 the upstream commit that `GreenTasks` sits on. There, delete the files directly in `bench/net-tasks` and
-leave that package out of `workspace.blood`: `serve_each` does not exist yet. The Go server, in
+leave that package out of `workspace.blood`: `serve` and `serve_each` do not exist yet. The Go server, in
 `bench/scheduler-eval/go`: `go build -o BIN_DIR/netserver ./netserver`.
 
 ## Run
@@ -78,7 +83,8 @@ leave that package out of `workspace.blood`: `serve_each` does not exist yet. Th
 net-tasks-bench run BIN_DIR FIRST_PORT WARM_S WINDOW_S green:echo-104 go1:echo-104 ...
 ```
 
-`BIN_DIR` holds `net-tasks-bench`, `netserver`, `pool-before` and `pool-now`. Each point gets a
+`BIN_DIR` holds `net-tasks-bench`, `netserver`, `pool-before` and `pool-now`. Raise `ulimit -n` to at
+least 65536 before running 10,000-connection loads (`wait-open`, `wait-50k`). Each point gets a
 fresh server and its own port. The runner keeps all points together below 100,000 new connections
 in any 120 seconds. The exit status is 1 if a reply was wrong or missing.
 
@@ -104,8 +110,8 @@ in any 120 seconds. The exit status is 1 if a reply was wrong or missing.
 - `client_idle_pct`: the part of the window in which the busiest worker had nothing to do. Near 0,
   the client is the limit and not the server, and `rps` is a lower bound. `down_client_cpu_pct` says
   the same for the download when it is near 100.
-- `sibling_pct`, `foreign_pct`: work of other programs on the second thread of the server's core, and
-  on all CPUs the point does not use.
+- `sibling_pct`, `foreign_pct`: work of other programs on the second threads of the server's cores
+  (when not used by the server), and on all CPUs the point does not use.
 - `held_up_us`: time in which the server's threads were ready but had no CPU, summed over the threads.
 - `client_gap_us`: the longest time from one look of a client worker at its sockets to the next.
 - `late_n`: how many requests on a schedule were answered more than 2 ms late. `late_ms`: the stretches
