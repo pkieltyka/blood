@@ -215,7 +215,7 @@ priv fn ng_echo_handler(move conn: std.os.Fd, expected_tid: i64) -> bool needs {
 }
 
 /// Runs `rounds` echoes of eight bytes on `fd`, as the side that `asks` or the one that answers, and
-/// returns how many carried the expected round number, `0` after an error.
+/// returns how many carried the expected round number, `0` after an error, which also ends the other side.
 priv fn ng_echo_rounds(fd: std.os.Fd, rounds: u64, asks: bool) -> u64 needs { std.sys.Net } {
     let want = std.bytes.Bytes.with_capacity(8u64);
     let got = std.bytes.Bytes.with_capacity(8u64);
@@ -234,7 +234,10 @@ priv fn ng_echo_rounds(fd: std.os.Fd, rounds: u64, asks: bool) -> u64 needs { st
         }
         good
     } catch {
-        std.sys.IoError { .. } => 0u64,
+        std.sys.IoError { .. } => {
+            let _ = try std.sys.Net.shutdown_write(fd);
+            0u64
+        },
     }
 }
 

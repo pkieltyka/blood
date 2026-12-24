@@ -930,3 +930,59 @@ test "poll green: a poller waits again after its set changed, and a new poller o
         assert ok
     }
 }
+
+test "poll green: 520 open pollers that each waited once on the same socket leave room for the next" {
+    if !pg_green_ready("open-pollers") { return }
+    provide {
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Poll = std.sys.Poll.Live,
+        std.sys.Net = std.sys.Net.Live,
+        std.sys.Clock = std.sys.Clock.Live,
+    } {
+        // Linux lets one epoll hold at most 500 others that watch the same descriptor.
+        let rounds: u64 = 520u64;
+        let (srv, cli) = pg_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move srv)
+        defer std.sys.Net.close_quiet(move cli)
+        let limit = Option.Some(2_000_000_000u64);
+        let (woken, sent): (u64, u64) = scope {
+            let waiter = fork {
+                let open: Vec<std.sys.Poller> = Vec.with_capacity<std.sys.Poller>(rounds);
+                let good: u64 = 0u64;
+                let _ = try {
+                    let got = std.bytes.Bytes.with_capacity(8u64);
+                    let out: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64);
+                    for round in 0u64..rounds {
+                        let p: std.sys.Poller = std.sys.Poll.open()?;
+                        open.push(move p);
+                        let tok = std.sys.Token { raw: round + 1u64 };
+                        std.sys.Poll.register(mut open[round], srv.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))?;
+                        std.sys.Net.send(srv, b"n")?;
+                        if std.sys.Poll.wait(mut open[round], mut out, limit)? != 1u64 || out[0u64].token != tok { break }
+                        let _ = std.sys.Net.recv_upto(srv, mut got, 1u64)?;
+                        good += 1u64
+                    }
+                };
+                let _ = try std.sys.Net.shutdown_write(srv);
+                for i in 0u64..open.len() { let _ = try std.sys.Poll.close(mut open[i]); }
+                good
+            };
+            let sender = fork {
+                let n: u64 = 0u64;
+                let _ = try {
+                    let next = std.bytes.Bytes.with_capacity(8u64);
+                    while n < rounds {
+                        if std.sys.Net.recv_upto(cli, mut next, 1u64)? == 0u64 { break }
+                        // Late enough that the waiter is parked, and its poller in the carrier's epoll.
+                        pg_sleep_ms(1u64);
+                        std.sys.Net.send(cli, b"x")?;
+                        n += 1u64
+                    }
+                };
+                n
+            };
+            (waiter.join_ok(), sender.join_ok())
+        };
+        assert woken == rounds && sent == rounds
+    }
+}

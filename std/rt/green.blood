@@ -119,6 +119,8 @@ priv const GFD_WRITE_HEAD: u64 = 40u64;
 /// The scheduler whose epoll holds a registration of this number, or `0`. A registration outlives the
 /// wait that made it: with no waiter it is disarmed (`GFD_ARMED == 0`) and reports nothing.
 priv const GFD_HOLDER: u64 = 48u64;
+/// Whether the last wait asked for [[GREEN_IO_ONCE]].
+priv const GFD_ONCE: u64 = 56u64;
 
 /// Stack-allocated waiter node linked into a `GreenFdEntry`'s read or write list while parked.
 @repr(C) @interior_mut
@@ -1781,8 +1783,9 @@ priv fn green_io_entry_add_locked(ep: i32, fd: i32, ev_a: u64) -> i32 {
 
 /// Matches `entry`'s kernel epoll registration to its waiters (caller holds `entry`'s lock). The
 /// first wait makes one `ADD`, later ones arm it again with one `MOD`. With no waiter left a
-/// registration that delivered its event stays, disarmed; one still armed (timeout, cancel) is
-/// removed, because the dispatch would drop its event and the next wait would never wake.
+/// registration that delivered its event stays, disarmed, unless the wait was a [[GREEN_IO_ONCE]];
+/// one still armed (timeout, cancel) is removed, because the dispatch would drop its event and the
+/// next wait would never wake.
 /// Returns `0` on success or `-errno` on failure.
 @overflow(trap)
 priv fn green_io_entry_sync_epoll_locked(sched: u64, entry: u64, fd: i32, ep: i32) -> i32 {
@@ -1793,7 +1796,7 @@ priv fn green_io_entry_sync_epoll_locked(sched: u64, entry: u64, fd: i32, ep: i3
         | (if has_w { GREEN_EPOLLOUT } else { 0u32 });
     let armed: u32 = std.rt.atomic_load_at<u32>(entry + GFD_ARMED, std.sync.Ordering.Relaxed);
     if want == 0u32 {
-        if armed != 0u32 { green_io_entry_drop_locked(entry, fd) }
+        if armed != 0u32 || rt_load_u64(entry, GFD_ONCE) != 0u64 { green_io_entry_drop_locked(entry, fd) }
         rt_store_u64(entry, GFD_OWNER, 0u64);
         return 0i32
     }
@@ -1827,7 +1830,7 @@ priv fn green_io_entry_sync_epoll_locked(sched: u64, entry: u64, fd: i32, ep: i3
 /// Dispatches one non-`eventfd` epoll event: drops stale `(gen, owner)` tokens, wakes all waiters
 /// in the ready direction(s) under `entry`'s lock (`EPOLLERR|EPOLLHUP` wakes both, `EPOLLRDHUP`
 /// wakes readers), then re-arms surviving directions or, when empty, clears the owner and leaves the
-/// disarmed registration for the next wait.
+/// disarmed registration for the next wait (not after a [[GREEN_IO_ONCE]]).
 @overflow(trap)
 priv fn green_poller_dispatch_event(sched: u64, events: u32, data: u64) {
     if !std.os.linux() { return () }
@@ -2756,14 +2759,16 @@ priv fn green_io_deadline_hook(timeout_ns: u64) -> u64 {
 priv fn green_io_wait_hook(req_a: u64) {
     if req_a == 0u64 { return () }
     let fd: i32 = rt_load_u64(req_a, 0u64).to_i64().to_i32();
-    let dir: u32 = rt_load_u64(req_a, 8u64).to_u32();
+    let flags: u32 = rt_load_u64(req_a, 8u64).to_u32();
     let deadline_ns: u64 = rt_load_u64(req_a, 16u64);
-    let res: i64 = green_io_wait_impl(fd, dir, deadline_ns);
+    let once: bool = (flags & GREEN_IO_ONCE) != 0u32;
+    let dir: u32 = if once { flags - GREEN_IO_ONCE } else { flags };
+    let res: i64 = green_io_wait_impl(fd, dir, once, deadline_ns);
     rt_store_u64(req_a, 24u64, res.to_u64())
 }
 
 @overflow(trap)
-priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
+priv fn green_io_wait_impl(fd: i32, dir: u32, once: bool, deadline_ns: u64) -> i64 {
     if !std.os.linux() || std.perf.steps() != 0u64 { return GREEN_IO_OFF }
     let sched: u64 = tls_get(TLS_GREEN_SCHED);
     let task: u64 = green_current_waiter(sched);
@@ -2870,6 +2875,7 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
         has_saved_gen = true;
         saved_gen = my_gen;
         green_io_waiter_link_locked(entry, w_a, dir);
+        rt_store_u64(entry, GFD_ONCE, if once { 1u64 } else { 0u64 });
         let reg_rc: i32 = green_io_entry_sync_epoll_locked(sched, entry, fd, ep);
         if reg_rc < 0i32 {
             let _ = green_io_waiter_unlink_locked(entry, w_a, dir);
