@@ -2670,3 +2670,58 @@ test "serve: Listeners listen, serve, and close work under PoolTasks" {
         assert sv_port_free(port)
     }
 }
+
+/// Serves in a child process of its own until the job of one handler has run on a blocking worker.
+/// A job may be taken back when no worker starts it in time, so one request proves nothing.
+priv fn sv_child_offload() needs { std.sys.Net, std.test.Asserts, std.test.TrapChild } {
+    let _ = std.test.TrapChild.alarm(20u32)
+    sv_child_set_threads(2u64)
+    let state = sv_count_accept_new()
+    defer std.sync.Shared.release<SvCountAcceptState>(move state)
+    let n = sv_count()
+    let on_worker = std.sync.Atomic.new(0u64)
+    let clean = provide { std.tasks.GreenTasks } {
+        scope {
+            let server = std.tasks.scope_token()
+            let client = fork {
+                if sv_count_wait_ready(state, 10_000_000_000u64) {
+                    while sv_get(on_worker) == 0u64 && sv_client(sv_count_port(state), 7u8) { let _ = sv_inc(n.good) }
+                }
+                server.cancel()
+            }
+            let h = state.share()
+            let ok = provide { SvCountAcceptNet(move h) } {
+                try {
+                    std.sys.Net.serve(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 16u64) { conn =>
+                        let _ = try {
+                            let rx = std.bytes.Bytes.new()
+                            if std.sys.Net.recv(conn, mut rx)? == 1u64 {
+                                let asked: [u8] = rx.view_of()
+                                let job_tid = std.sync.Atomic.new(0u64)
+                                let answer: Vec<u8> = std.tasks.offload(|| -> Vec<u8> {
+                                    job_tid.store(std.perf.thread_id(), std.sync.Ordering.Release)
+                                    [asked[0u64]]
+                                })
+                                let _ = sv_inc(n.done)
+                                std.sys.Net.send(conn, answer.view_of())?
+                                if sv_get(job_tid) != std.perf.thread_id() { let _ = sv_inc(on_worker) }
+                            }
+                        }
+                    }?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+            }
+            client.join_ok()
+            ok
+        }
+    }
+    assert clean && sv_get(on_worker) > 0u64 && sv_get(n.good) > 0u64 && sv_get(n.good) == sv_get(n.done)
+}
+
+test "serve: a handler hands a job to std.tasks.offload and answers with its result (GreenTasks)" {
+    if !sv_green("offload in a handler") { return }
+    provide { std.sys.Net.Live, std.test.TrapChild } {
+        let (status, report) = provide { std.os.Libc } { std.test.child_report(|| -> () { sv_child_offload() })? }
+        assert status == 0i32 && report == ""
+    }
+}
