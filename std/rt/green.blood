@@ -131,6 +131,8 @@ priv struct GreenIoWaiter {
     dir: u32 = 0u32,
     linked: u32 = 0u32,
     status: i64 = 0i64,
+    /// The waiting `GreenTask`, or the carrier's root record.
+    task: u64 = 0u64,
 }
 
 /// Private wake word owned by one `green_io_wait` frame (bumped by poller, close, or cancel).
@@ -148,6 +150,7 @@ priv const GIOW_WORD_A: u64 = 16u64;
 priv const GIOW_DIR: u64 = 24u64;
 priv const GIOW_LINKED: u64 = 28u64;
 priv const GIOW_STATUS: u64 = 32u64;
+priv const GIOW_TASK: u64 = 40u64;
 
 /// Linux x86-64 `stack_t` layout (24 bytes) for querying an existing alternate signal stack.
 @repr(C) @interior_mut
@@ -1743,12 +1746,12 @@ priv fn green_io_waiter_unlink_locked(entry: u64, w_a: u64, dir: u32) -> bool {
 }
 
 /// Marks `w_a` with `status`, increments its private wake word (`SeqCst`), and wakes it through
-/// `green_wake_bucket` while holding `entry`'s lock (lock order: entry -> parking bucket).
+/// [[green_wake_task]] while holding `entry`'s lock (lock order: entry -> parking bucket).
 priv fn green_io_wake_waiter_locked(page: u64, w_a: u64, status: i64, self_sched: u64) {
     rt_store_u64(w_a, GIOW_STATUS, status.to_u64());
     let word_a: u64 = rt_load_u64(w_a, GIOW_WORD_A);
     let _ = std.rt.atomic_fetch_add_at<u32>(word_a, 1u32, std.sync.Ordering.SeqCst);
-    let _ = green_wake_bucket(page, word_a, true, self_sched)
+    green_wake_task(page, rt_load_u64(w_a, GIOW_TASK), word_a, self_sched)
 }
 
 /// Detaches and wakes every waiter on one direction queue (`head_off`) of `entry` under `entry` lock.
@@ -2053,40 +2056,74 @@ priv fn green_wake_bucket(page: u64, addr: u64, all: bool, self_sched: u64) -> u
     }
     green_bucket_unlock(bkt);
     if count == 0u64 { return 0u64 }
+    let node: u64 = woken_head;
+    while node != 0u64 {
+        let nxt: u64 = rt_load_u64(node, GTASK_INBOX_NEXT);
+        rt_store_u64(node, GTASK_INBOX_NEXT, 0u64);
+        green_deliver_woken(page, node, self_sched);
+        node = nxt
+    }
+    count
+}
+
+/// Hands an unlinked, `READY` `task` to its carrier: onto the ready queue when that is
+/// `self_sched`, else through its inbox with a notification. The last access to `task`.
+@overflow(trap)
+priv fn green_deliver_woken(page: u64, task: u64, self_sched: u64) {
+    let target_sched: u64 = rt_load_u64(task, GTASK_SCHED);
+    if target_sched == 0u64 { return () }
+    if target_sched == self_sched {
+        green_ready_push(target_sched, task);
+        return ()
+    }
     let wake_hook_raw: u64 = std.rt.atomic_load_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, std.sync.Ordering.Relaxed);
     let wake_hook: u64 = if wake_hook_raw != 0u64 {
         std.rt.atomic_load_at<u64>(page + GREEN_FAULT_WAKE_HOOK_OFF, std.sync.Ordering.Acquire)
     } else {
         0u64
     };
-    let node: u64 = woken_head;
-    while node != 0u64 {
-        let nxt: u64 = rt_load_u64(node, GTASK_INBOX_NEXT);
-        rt_store_u64(node, GTASK_INBOX_NEXT, 0u64);
-        let target_sched: u64 = rt_load_u64(node, GTASK_SCHED);
-        if target_sched == self_sched && self_sched != 0u64 {
-            green_ready_push(target_sched, node)
-        } else if target_sched != 0u64 {
-            if wake_hook != 0u64 {
-                // Optional test pause window 1: after unlink, before inbox push.
-                std.rt.atomic_store_at<u32>(wake_hook + 0u64, 1u32, std.sync.Ordering.Release);
-                while std.rt.atomic_load_at<u32>(wake_hook + 4u64, std.sync.Ordering.Acquire) == 0u32 {
-                    let _ = provide { ThreadSys } { ThreadSys.yield_now() }
-                }
-            }
-            green_inbox_push(target_sched, node);
-            if wake_hook != 0u64 {
-                // Optional test pause window 2: after inbox push, before notify_carrier.
-                std.rt.atomic_store_at<u32>(wake_hook + 8u64, 1u32, std.sync.Ordering.Release);
-                while std.rt.atomic_load_at<u32>(wake_hook + 12u64, std.sync.Ordering.Acquire) == 0u32 {
-                    let _ = provide { ThreadSys } { ThreadSys.yield_now() }
-                }
-            }
-            green_notify_carrier(target_sched)
+    if wake_hook != 0u64 {
+        // Optional test pause window 1: after unlink, before inbox push.
+        std.rt.atomic_store_at<u32>(wake_hook + 0u64, 1u32, std.sync.Ordering.Release);
+        while std.rt.atomic_load_at<u32>(wake_hook + 4u64, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
         }
-        node = nxt
     }
-    count
+    green_inbox_push(target_sched, task);
+    if wake_hook != 0u64 {
+        // Optional test pause window 2: after inbox push, before notify_carrier.
+        std.rt.atomic_store_at<u32>(wake_hook + 8u64, 1u32, std.sync.Ordering.Release);
+        while std.rt.atomic_load_at<u32>(wake_hook + 12u64, std.sync.Ordering.Acquire) == 0u32 {
+            let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+        }
+    }
+    green_notify_carrier(target_sched)
+}
+
+/// Wakes `task` if it is parked on `addr`, without a search through the bucket that it shares with
+/// other parked tasks. The caller keeps `task` alive: a socket's waiter leaves its entry only under
+/// the lock that [[green_io_wake_waiter_locked]] runs with.
+@overflow(trap)
+priv fn green_wake_task(page: u64, task: u64, addr: u64, self_sched: u64) {
+    if !std.os.linux() || page == 0u64 || task == 0u64 { return () }
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { return () }
+    let bkt: u64 = green_bucket_for(table, addr);
+    green_bucket_lock(bkt);
+    // This lock covers the wait fields of the tasks in this bucket only, so the bucket comes first.
+    // In none: not parked yet, and its park will see the changed word, or already woken by a timer or
+    // a cancel. On another word, such as a lock during its cleanup: not this wake's to end. Another
+    // epoch: a copy from before a `fork()`, which is in no bucket here.
+    let parked: bool = std.rt.atomic_load_at<u64>(task + GTASK_WAIT_BUCKET, std.sync.Ordering.Acquire) == bkt
+        && rt_load_u64(task, GTASK_WAIT_ADDR) == addr
+        && rt_load_u64(task, GTASK_WAIT_EPOCH)
+            == std.rt.atomic_load_at<u64>(table + GTBL_PROCESS_EPOCH_OFF, std.sync.Ordering.Acquire);
+    if parked {
+        green_bucket_unlink_locked(bkt, task);
+        std.rt.atomic_store_at<u64>(task + GTASK_STATE, GREEN_TASK_READY, std.sync.Ordering.Release)
+    }
+    green_bucket_unlock(bkt);
+    if parked { green_deliver_woken(page, task, self_sched) }
 }
 
 /// Maps one 16 MiB slab of 64 stacks, installs 16 KiB low guards on every stack (via
@@ -2930,7 +2967,7 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, once: bool, deadline_ns: u64) -> i
         let w_word = GreenIoWord {};
         let word_a: u64 = green_io_word_addr(w_word);
         let snap: u32 = std.rt.atomic_load_at<u32>(word_a, std.sync.Ordering.Relaxed);
-        let waiter = GreenIoWaiter { word_a, dir };
+        let waiter = GreenIoWaiter { word_a, dir, task };
         let w_a: u64 = green_io_waiter_addr(waiter);
 
         green_spin_lock(entry + GFD_LOCK);
