@@ -1260,3 +1260,127 @@ test "IoChild spawn_io detached starts a new session, detaches without blocking,
     assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
     assert io_test_fd_count()? == fds_before
 }
+
+test "GreenTasks: two-stream IoChild honors timeout and cancels within one slice" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    let (st, report): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+        try {
+            std.test.child_report(|| -> () {
+                let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(8u32) }
+                let done1 = std.sync.Atomic.new<u64>(0u64)
+                let ticks1 = std.sync.Atomic.new<u64>(0u64)
+                let cancel_at = std.sync.Atomic.new<u64>(0u64)
+                provide { std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.GreenTasks } {
+                    let two_opts = std.sys.SpawnOptions {
+                        stdin: .Pipe,
+                        stdout: .Capture,
+                        stderr: .Capture,
+                        own_group: true,
+                        reset_sigpipe: true,
+                    }
+                    // 1. 50 ms timeout on a silent two-stream IoChild fails TimedOut while sibling counts.
+                    scope {
+                        if !std.rt.green_on_carrier() { return () }
+                        let ok_to: bool = try {
+                            let child: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 5"), two_opts)?
+                            let sib = fork {
+                                while done1.load(std.sync.Ordering.Acquire) == 0u64 {
+                                    let _ = ticks1.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                    std.sys.Clock.sleep(std.time.millis(1))
+                                }
+                            }
+                            let buf = std.bytes.Bytes.new()
+                            let t0: u64 = std.rt.monotonic_ns()
+                            let timed_out: bool = try {
+                                let _ = child.read_stdout_within(mut buf, 50_000_000u64)?
+                                false
+                            } catch {
+                                std.sys.IoError { kind, .. } => kind is .TimedOut,
+                            }
+                            let dt: u64 = std.rt.monotonic_ns() - t0
+                            done1.store(1u64, std.sync.Ordering.Release)
+                            std.tasks.Task.join_ok(move sib)
+                            child.abort()
+                            timed_out && dt >= 40_000_000u64 && dt < 1_000_000_000u64
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        assert ok_to && ticks1.load(std.sync.Ordering.Acquire) >= 15u64
+                    }
+                    // 2. Scope cancelled during a two-stream read fails EINTR promptly (within slice).
+                    scope {
+                        if !std.rt.green_on_carrier() { return () }
+                        let tok = std.tasks.scope_token()
+                        let ok_can: bool = try {
+                            let child: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 5"), two_opts)?
+                            let canceller = fork {
+                                std.sys.Clock.sleep(std.time.millis(10))
+                                cancel_at.store(std.rt.monotonic_ns(), std.sync.Ordering.Release)
+                                tok.cancel()
+                            }
+                            let buf = std.bytes.Bytes.new()
+                            let got_eintr: bool = try {
+                                let _ = child.read_stdout_within(mut buf, 5_000_000_000u64)?
+                                false
+                            } catch {
+                                std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Other { code: std.os.EINTR },
+                            }
+                            let after: u64 = std.rt.monotonic_ns()
+                            std.tasks.Task.join_ok(move canceller)
+                            child.abort()
+                            let t_c: u64 = cancel_at.load(std.sync.Ordering.Acquire)
+                            got_eintr && t_c > 0u64 && after >= t_c && (after - t_c) < 100_000_000u64
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        assert ok_can
+                    }
+                }
+                let _ = std.sync.Atomic.into_inner<u64>(move done1)
+                let _ = std.sync.Atomic.into_inner<u64>(move ticks1)
+                let _ = std.sync.Atomic.into_inner<u64>(move cancel_at)
+            })?
+        } catch {
+            std.os.Errno { .. } => (-1i32, "harness"),
+        }
+    }
+    let ok: bool = (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 0i32
+    if !ok { let _ = provide { std.os.Libc } { try std.os.eprint(report) } }
+    assert ok
+}
+
+test "GreenTasks: 1000 two-stream parked waits leave open descriptor count unchanged" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.tasks.GreenTasks } {
+        let p1: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let p2: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = std.sys.ProcSys.pipe(mut p1)?
+        let _ = std.sys.ProcSys.pipe(mut p2)?
+        defer {
+            std.sys.close_raw(p1.read)
+            std.sys.close_raw(p1.write)
+            std.sys.close_raw(p2.read)
+            std.sys.close_raw(p2.write)
+        }
+        scope {
+            if !std.rt.green_on_carrier() { return }
+            // Warm the carrier's lazy epoll/eventfd once before snapshotting the open FD count.
+            let warm_dl: u64 = std.rt.monotonic_ns() + 200_000u64
+            let _ = pipe_poll_read(p1.read, p2.read, 1i32, .Some(warm_dl), "pipe")?
+            let fds_before: u64 = io_test_fd_count()?
+            // 50 timed-out waits (parked in epoll) + 950 ready waits = 1,000 poller lifecycles.
+            for _ in 0u64..50u64 {
+                let dl: u64 = std.rt.monotonic_ns() + 200_000u64
+                let (r1, r2) = pipe_poll_read(p1.read, p2.read, 1i32, .Some(dl), "pipe")?
+                assert !r1 && !r2
+            }
+            std.os.write_raw_all(p1.write, b"x")?
+            for _ in 0u64..950u64 {
+                let (r1, r2) = pipe_poll_read(p1.read, p2.read, 100i32, .None, "pipe")?
+                assert r1 && !r2
+            }
+            let fds_after: u64 = io_test_fd_count()?
+            assert fds_after == fds_before
+        }
+    }
+}

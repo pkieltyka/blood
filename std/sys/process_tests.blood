@@ -4706,3 +4706,51 @@ test "GreenTasks: ReadPipeChild.read_some and single-stream PipeChild.read_some 
         let _ = std.sync.Atomic.into_inner<u64>(move ticks2)
     })
 }
+
+test "GreenTasks: two-stream PipeChild.read_some parks carrier while draining 1 MiB stderr" {
+    proc_green_watchdog(10u32, || -> () {
+        let done = std.sync.Atomic.new<u64>(0u64);
+        let ticks = std.sync.Atomic.new<u64>(0u64);
+        provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.GreenTasks } {
+            scope {
+                if !std.rt.green_on_carrier() { return }
+                let sib = fork {
+                    while done.load(std.sync.Ordering.Acquire) == 0u64 {
+                        let _ = ticks.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    }
+                };
+                // Pure POSIX /bin/sh: 16 bytes doubled 12 times = 64 KiB, emitted 16 times = 1 MiB to stderr.
+                let script: str = r#"s='0123456789abcdef'; for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do s="$s$s"; done; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do printf '%s' "$s" >&2; done; sleep 0.2; printf 'two-ok'"#;
+                let ok: bool = try {
+                    let cmd: std.sys.Command = sh(script);
+                    cmd.stdout = std.sys.Stream.Capture;
+                    cmd.stderr = std.sys.Stream.Capture;
+                    let pc: std.sys.PipeChild = std.sys.spawn_stdin(cmd)?;
+                    pc.close_stdin();
+                    let buf = std.bytes.Bytes.new();
+                    let read_ok: bool = try {
+                        while pc.read_some(mut buf)? > 0u64 {}
+                        buf.view_of().eq(b"two-ok")
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    };
+                    if !read_ok {
+                        std.sys.PipeChild.abort(move pc);
+                        false
+                    } else {
+                        let out: std.sys.Output = std.sys.PipeChild.close(move pc)?;
+                        (out.status is .Code { code: 0u8 }) && out.stderr.len() == 1_048_576u64
+                    }
+                } catch {
+                    std.sys.IoError { .. } => false,
+                };
+                done.store(1u64, std.sync.Ordering.Release);
+                std.tasks.Task.join_ok(move sib);
+                assert ok && ticks.load(std.sync.Ordering.Acquire) >= 50u64
+            }
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move done);
+        let _ = std.sync.Atomic.into_inner<u64>(move ticks)
+    })
+}
