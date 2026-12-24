@@ -905,6 +905,11 @@ pub const GREEN_OP_IO_CLOSE_END: u64 = 9u64;
 pub const GREEN_OP_IO_TICK: u64 = 10u64;
 pub const GREEN_OP_YIELD_SECOND: u64 = 11u64;
 pub const GREEN_OP_HELPER_MAIN: u64 = 12u64;
+// Operation 13 is reserved for `GREEN_OP_OFFLOAD` (issue #10).
+pub const GREEN_OP_CARRIERS: u64 = 14u64;
+pub const GREEN_OP_SPREAD_SET: u64 = 15u64;
+pub const GREEN_OP_SPREAD: u64 = 16u64;
+pub const GREEN_OP_SPAWN_LOCAL: u64 = 17u64;
 
 /// Direction flags and result codes for [[green_io_wait]].
 pub const GREEN_IO_READ: u32 = 1u32;
@@ -930,6 +935,75 @@ pub struct GreenIoWaitReq {
 
 /// Raw address of a stack-allocated [[GreenIoWaitReq]].
 pub fn green_io_wait_req_addr(r: GreenIoWaitReq) -> u64 = @intrinsic("atomic_addr");
+
+/// Stack-allocated request/response payload for `GREEN_OP_SPAWN_LOCAL`.
+@repr(C) @interior_mut
+pub struct GreenSpawnReq {
+    pub live: u64 = 0u64,
+    pub code: u64 = 0u64,
+    pub env: u64 = 0u64,
+    pub pay: u64 = 0u64,
+    pub ok: u64 = 0u64,
+}
+
+/// Raw address of a stack-allocated [[GreenSpawnReq]].
+pub fn green_spawn_req_addr(r: GreenSpawnReq) -> u64 = @intrinsic("atomic_addr");
+
+/// Starts `(code, env, pay)` as a task of scope word `live` on the running green carrier, first
+/// in its ready queue, and yields to it. Returns `false` off a carrier, when no hook is published,
+/// or when no task record, stack, or capture copy could be allocated.
+@overflow(trap)
+pub fn green_spawn_local(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return false }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return false }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return false }
+    let hook_code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if hook_code == 0u64 { return false }
+    let req = GreenSpawnReq { live, code, env, pay, ok: 0u64 };
+    let req_a: u64 = green_spawn_req_addr(req);
+    let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, hook_code, GREEN_OP_SPAWN_LOCAL, req_a);
+    let _ = std.u64.black_box(req_a);
+    req.ok != 0u64
+}
+
+/// Returns `1` off a green carrier or for a task carrying a spread mark, otherwise the number of
+/// published helper carriers plus one (starting the helpers on the first call).
+@overflow(trap)
+pub fn green_carriers() -> u64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 1u64 }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 1u64 }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return 1u64 }
+    let hook_code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if hook_code == 0u64 { return 1u64 }
+    det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, hook_code, GREEN_OP_CARRIERS, 0u64)
+}
+
+/// Stores `mark` on the running green task (or carrier root) and returns its previous mark.
+/// Returns `0` with no effect off a green carrier.
+@overflow(trap)
+pub fn green_spread_set(mark: u64) -> u64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return 0u64 }
+    let hook_code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if hook_code == 0u64 { return 0u64 }
+    det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, hook_code, GREEN_OP_SPREAD_SET, mark)
+}
+
+/// Returns the running green task's (or carrier root's) spread mark, or `0` off a green carrier.
+@overflow(trap)
+pub fn green_spread() -> u64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return 0u64 }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return 0u64 }
+    let hook_code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
+    if hook_code == 0u64 { return 0u64 }
+    det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, hook_code, GREEN_OP_SPREAD, 0u64)
+}
 
 /// Notifies the green-thread parking table on `addr` if green scheduling has published its hook on
 /// the pool page. Returns before reading `RtRoot` under the BIR VM and on WebAssembly so VM fiber
