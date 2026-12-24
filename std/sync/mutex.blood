@@ -210,11 +210,13 @@ pub fn std.rt.mutex_unlock_raw(state_a: u64) {
 
 @inline
 priv fn mutex_lock_impl(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool) {
+    // Before the lockdep question: a branch between that question and the CAS makes a release build ask
+    // for `ld_ts` a second time after the CAS.
+    let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
     let ld_ts = if std.rt.lockdep_maybe_on() {
         if id_a != 0u64 { std.rt.lockdep_before_lock_id(id_a, std.dbg_site()) }
         else { std.rt.lockdep_before_lock(state_a, std.dbg_site()) }
     } else { 0u64 };
-    let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
     let (cur, won) = std.rt.atomic_cas_at<u32>(state_a, MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed);
     if won {
         std.rt.atomic_store_at<u64>(owner_a, tid, Ordering.Release);
