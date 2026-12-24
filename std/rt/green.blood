@@ -119,7 +119,7 @@ priv const GFD_WRITE_HEAD: u64 = 40u64;
 /// The scheduler whose epoll holds a registration of this number, or `0`. A registration outlives the
 /// wait that made it: with no waiter it is disarmed (`GFD_ARMED == 0`) and reports nothing.
 priv const GFD_HOLDER: u64 = 48u64;
-/// Whether the last wait asked for [[GREEN_IO_ONCE]].
+/// Whether a wait asked for [[GREEN_IO_ONCE]] since this number last had no waiter.
 priv const GFD_ONCE: u64 = 56u64;
 
 /// Stack-allocated waiter node linked into a `GreenFdEntry`'s read or write list while parked.
@@ -1783,9 +1783,9 @@ priv fn green_io_entry_add_locked(ep: i32, fd: i32, ev_a: u64) -> i32 {
 
 /// Matches `entry`'s kernel epoll registration to its waiters (caller holds `entry`'s lock). The
 /// first wait makes one `ADD`, later ones arm it again with one `MOD`. With no waiter left a
-/// registration that delivered its event stays, disarmed, unless the wait was a [[GREEN_IO_ONCE]];
-/// one still armed (timeout, cancel) is removed, because the dispatch would drop its event and the
-/// next wait would never wake.
+/// registration that delivered its event stays, disarmed, unless one of the waits was a
+/// [[GREEN_IO_ONCE]]; one still armed (timeout, cancel) is removed, because the dispatch would drop
+/// its event and the next wait would never wake.
 /// Returns `0` on success or `-errno` on failure.
 @overflow(trap)
 priv fn green_io_entry_sync_epoll_locked(sched: u64, entry: u64, fd: i32, ep: i32) -> i32 {
@@ -2874,8 +2874,9 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, once: bool, deadline_ns: u64) -> i
         let my_gen: u64 = cur_gen;
         has_saved_gen = true;
         saved_gen = my_gen;
+        let alone: bool = rt_load_u64(entry, GFD_READ_HEAD) == 0u64 && rt_load_u64(entry, GFD_WRITE_HEAD) == 0u64;
+        if once || alone { rt_store_u64(entry, GFD_ONCE, if once { 1u64 } else { 0u64 }) }
         green_io_waiter_link_locked(entry, w_a, dir);
-        rt_store_u64(entry, GFD_ONCE, if once { 1u64 } else { 0u64 });
         let reg_rc: i32 = green_io_entry_sync_epoll_locked(sched, entry, fd, ep);
         if reg_rc < 0i32 {
             let _ = green_io_waiter_unlink_locked(entry, w_a, dir);

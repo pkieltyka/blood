@@ -901,6 +901,40 @@ test "green io: a wait with GREEN_IO_ONCE leaves no registration, and a plain wa
     }
 }
 
+test "green io: GREEN_IO_ONCE holds until the last waiter has left, whichever wait came first" {
+    if !gio_supported() { return () }
+    let sched: u64 = green_sched_new();
+    assert sched != 0u64
+    defer green_sched_destroy(sched)
+    let (a, b) = gio_socketpair();
+    defer { gio_close_std(a); gio_close_std(b) }
+    for once_first in [false, true] {
+        assert gio_fill_send_buf(a) > 0u64
+        for turn in [once_first, !once_first] {
+            let dir: u32 = if turn { GREEN_IO_READ | GREEN_IO_ONCE } else { GREEN_IO_WRITE };
+            assert green_sched_spawn(sched, || -> () {
+                assert green_io_wait(a, dir, green_io_deadline(.Some(3_000_000_000u64))) == GREEN_IO_READY
+                if !turn { return () }
+                // The writer still waits, so the registration is still needed.
+                gio_expect_byte(a, 0x01u8);
+                assert rt_load_u64(gio_entry(a), GFD_HOLDER) == sched && gio_armed(gio_entry(a)) == GREEN_EPOLLOUT
+                assert gio_drain_fd(b) > 0u64
+            })
+        }
+        assert green_sched_spawn(sched, || -> () {
+            assert gio_armed(gio_entry(a)) == (GREEN_EPOLLIN | GREEN_EPOLLRDHUP | GREEN_EPOLLOUT)
+            assert gio_try_send_byte(b, 0x01u8) == 1i64
+        })
+        let (ok, _) = green_sched_run_all(sched);
+        assert ok
+        assert rt_load_u64(gio_entry(a), GFD_HOLDER) == 0u64
+        let ep: i32 = (std.rt.atomic_load_at<u64>(sched + GSCHED_EPOLL_FD, std.sync.Ordering.Acquire) - 1u64).to_i32();
+        assert green_epoll_ctl(ep, GREEN_EPOLL_CTL_DEL, a, 0u64) == 0i32 - GREEN_ENOENT
+        gio_round(sched, a, b, 0x02u8);
+        gio_assert_kept(sched, a)
+    }
+}
+
 test "green io: a timeout and a cancel remove the registration, and the next wait works" {
     if !gio_supported() { return () }
     let sched: u64 = green_sched_new();

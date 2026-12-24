@@ -909,9 +909,9 @@ pub const GREEN_OP_HELPER_MAIN: u64 = 12u64;
 /// Direction flags and result codes for [[green_io_wait]].
 pub const GREEN_IO_READ: u32 = 1u32;
 pub const GREEN_IO_WRITE: u32 = 2u32;
-/// Added to a direction: `fd` leaves the carrier's `epoll` when the wait ends. For a descriptor that is
-/// itself an `epoll`: Linux refuses the 501st one (`EINVAL`) that watches the same descriptor inside
-/// another `epoll`, waited on or not.
+/// Added to a direction: `fd` leaves the carrier's `epoll` when its last waiter has left. For a
+/// descriptor that is itself an `epoll`: Linux refuses the 501st one (`EINVAL`) that watches the same
+/// descriptor inside another `epoll`, waited on or not.
 pub const GREEN_IO_ONCE: u32 = 4u32;
 pub const GREEN_IO_OFF: i64 = 0i64;
 pub const GREEN_IO_READY: i64 = 1i64;
