@@ -2324,3 +2324,220 @@ test "SigpipeGuard.reraise returns after permanent Process.ignore_sigpipe" {
         assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 9i32
     }
 }
+
+priv fn sig_green_watchdog(secs: u32, body: || -> ()) needs { std.r#test.Asserts } {
+    provide { std.r#test.TrapChild } {
+        let status: i32 = try {
+            std.r#test.run_child() {
+                let _ = provide { std.r#test.TrapChild } { std.r#test.TrapChild.alarm(secs) };
+                body()
+            }?
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        };
+        assert status >= 0i32 && (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
+    }
+}
+
+test "GreenTasks: Signals.wait with no limit parks until a sibling raises SIGUSR1" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    sig_green_watchdog(10u32, || -> () {
+        provide { std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.GreenTasks } {
+            let ok: bool = try {
+                let w: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?;
+                defer { let _ = try std.sys.Signals.close(move w) }
+                let raised = std.sync.Atomic.new<u64>(0u64);
+                let wrong_tid = std.sync.Atomic.new<u64>(0u64);
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                scope {
+                    if std.rt.green_on_carrier() {
+                        ran.store(1u64, std.sync.Ordering.Release);
+                        let main_tid: u64 = std.perf.thread_id();
+                        let sib = fork {
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            if std.perf.thread_id() != main_tid {
+                                wrong_tid.store(1u64, std.sync.Ordering.Release)
+                            }
+                            raised.store(1u64, std.sync.Ordering.Release);
+                            let rc: i32 = provide { SigRaiseSys } { SigRaiseSys.raise(std.os.SIGUSR1) };
+                            assert rc == 0i32
+                        };
+                        let got: Option<std.sys.Signal> = try {
+                            std.sys.Signals.wait(w, std.Option.None)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                std.Option.None
+                            },
+                        };
+                        std.tasks.Task.join_ok(move sib);
+                        assert got == std.Option.Some { value: std.sys.Signal.Usr1 }
+                    }
+                }
+                let did_run: u64 = std.sync.Atomic.into_inner<u64>(move ran);
+                let did_raise: u64 = std.sync.Atomic.into_inner<u64>(move raised);
+                let bad_tid: u64 = std.sync.Atomic.into_inner<u64>(move wrong_tid);
+                if did_run != 0u64 {
+                    assert did_raise == 1u64 && bad_tid == 0u64
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            };
+            assert ok
+        }
+    })
+}
+
+test "GreenTasks: Signals.wait with no limit parks until a sibling sends SIGUSR1 to the process" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    sig_green_watchdog(10u32, || -> () {
+        provide { std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.GreenTasks } {
+            let ok: bool = try {
+                let w: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?;
+                defer { let _ = try std.sys.Signals.close(move w) }
+                let sent = std.sync.Atomic.new<u64>(0u64);
+                let wrong_tid = std.sync.Atomic.new<u64>(0u64);
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                scope {
+                    if std.rt.green_on_carrier() {
+                        ran.store(1u64, std.sync.Ordering.Release);
+                        let main_tid: u64 = std.perf.thread_id();
+                        let self_pid: u64 = std.sys.Process.pid().to_u64();
+                        let sib = fork {
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            if std.perf.thread_id() != main_tid {
+                                wrong_tid.store(1u64, std.sync.Ordering.Release)
+                            }
+                            sent.store(1u64, std.sync.Ordering.Release);
+                            let kill_ok: bool = (try std.sys.Process.kill(self_pid, std.os.SIGUSR1)).is_ok();
+                            assert kill_ok
+                        };
+                        let got: Option<std.sys.Signal> = try {
+                            std.sys.Signals.wait(w, std.Option.None)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                std.Option.None
+                            },
+                        };
+                        std.tasks.Task.join_ok(move sib);
+                        assert got == std.Option.Some { value: std.sys.Signal.Usr1 }
+                    }
+                }
+                let did_run: u64 = std.sync.Atomic.into_inner<u64>(move ran);
+                let did_send: u64 = std.sync.Atomic.into_inner<u64>(move sent);
+                let bad_tid: u64 = std.sync.Atomic.into_inner<u64>(move wrong_tid);
+                if did_run != 0u64 {
+                    assert did_send == 1u64 && bad_tid == 0u64
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            };
+            assert ok
+        }
+    })
+}
+
+test "GreenTasks: Signals.wait with a 50 ms limit yields to a sibling and returns None not before the limit" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    sig_green_watchdog(10u32, || -> () {
+        provide { std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.GreenTasks } {
+            let ok: bool = try {
+                let w: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?;
+                defer { let _ = try std.sys.Signals.close(move w) }
+                let sib_done = std.sync.Atomic.new<u64>(0u64);
+                let wrong_tid = std.sync.Atomic.new<u64>(0u64);
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                let sib_during = std.sync.Atomic.new<u64>(0u64);
+                scope {
+                    if std.rt.green_on_carrier() {
+                        ran.store(1u64, std.sync.Ordering.Release);
+                        let main_tid: u64 = std.perf.thread_id();
+                        let sib = fork {
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            if std.perf.thread_id() != main_tid {
+                                wrong_tid.store(1u64, std.sync.Ordering.Release)
+                            }
+                            sib_done.store(1u64, std.sync.Ordering.Release)
+                        };
+                        let t0: u64 = std.perf.now_ns();
+                        let got: Option<std.sys.Signal> = try {
+                            std.sys.Signals.wait(w, std.Option.Some { value: 50_000_000u64 })?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                std.Option.Some { value: std.sys.Signal.Usr1 }
+                            },
+                        };
+                        let elapsed: u64 = std.perf.now_ns() - t0;
+                        // Check BEFORE joining `sib`: if `Signals.wait` held the carrier, `sib`
+                        // has not run yet and this reads `0`.
+                        sib_during.store(sib_done.load(std.sync.Ordering.Acquire), std.sync.Ordering.Release);
+                        std.tasks.Task.join_ok(move sib);
+                        assert got is std.Option.None
+                        assert elapsed >= 50_000_000u64
+                    }
+                }
+                let did_run: u64 = std.sync.Atomic.into_inner<u64>(move ran);
+                let did_sib: u64 = std.sync.Atomic.into_inner<u64>(move sib_done);
+                let did_during: u64 = std.sync.Atomic.into_inner<u64>(move sib_during);
+                let bad_tid: u64 = std.sync.Atomic.into_inner<u64>(move wrong_tid);
+                if did_run != 0u64 {
+                    assert did_sib == 1u64 && did_during == 1u64 && bad_tid == 0u64
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            };
+            assert ok
+        }
+    })
+}
+
+test "GreenTasks: Signals.wait ignores scope cancellation during the wait" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    sig_green_watchdog(10u32, || -> () {
+        provide { std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.GreenTasks } {
+            let ok: bool = try {
+                let w: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?;
+                defer { let _ = try std.sys.Signals.close(move w) }
+                let wait_done = std.sync.Atomic.new<u64>(0u64);
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                scope {
+                    if std.rt.green_on_carrier() {
+                        ran.store(1u64, std.sync.Ordering.Release);
+                        let tok = std.tasks.scope_token();
+                        let sib = fork {
+                            let _ = std.rt.green_yield();
+                            tok.cancel();
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            assert wait_done.load(std.sync.Ordering.Acquire) == 0u64
+                            let rc: i32 = provide { SigRaiseSys } { SigRaiseSys.raise(std.os.SIGUSR1) };
+                            assert rc == 0i32
+                        };
+                        let got: Option<std.sys.Signal> = try {
+                            std.sys.Signals.wait(w, std.Option.None)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                std.Option.None
+                            },
+                        };
+                        wait_done.store(1u64, std.sync.Ordering.Release);
+                        std.tasks.Task.join_ok(move sib);
+                        assert got == std.Option.Some { value: std.sys.Signal.Usr1 }
+                        assert std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+                    }
+                }
+                let _ = std.sync.Atomic.into_inner<u64>(move ran);
+                let _ = std.sync.Atomic.into_inner<u64>(move wait_done);
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            };
+            assert ok
+        }
+    })
+}

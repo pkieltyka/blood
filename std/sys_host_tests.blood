@@ -1593,6 +1593,203 @@ test "std.sys.Tty.Live raw_mode and restore round-trip on a Linux PTY" {
     }
 }
 
+test "GreenTasks: sys_read_stdin_fd_max parks on a canonical PTY and returns immediately with VMIN=0 VTIME=0" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide { std.r#test.TrapChild } {
+        let status: i32 = std.r#test.run_child() {
+            let _ = provide { std.r#test.TrapChild } { std.r#test.TrapChild.alarm(10u32) };
+            provide { std.os.Libc, std.tasks.GreenTasks } {
+                let ok: bool = try {
+                    let master_raw: i32 = std.os.Libc.open("/dev/ptmx", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?;
+                    let master: std.os.Fd = std.os.from_raw(master_raw);
+                    defer { let _ = try std.os.close(move master) }
+                    let ctl: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
+                    let _ = std.os.Libc.ioctl(master_raw, 0x4004_5431u64, mut ctl)?; // TIOCSPTLCK (unlock)
+                    let _ = std.os.Libc.ioctl(master_raw, 0x8004_5430u64, mut ctl)?; // TIOCGPTN
+                    let pty_path: str = "/dev/pts/${std.os.SockValue.load_u32_le(ctl, 0u64)}";
+                    let slave_raw: i32 = std.os.Libc.open(pty_path, std.os.O_RDWR | 0x100i32 | std.os.O_CLOEXEC, 0u32)?;
+                    let slave: std.os.Fd = std.os.from_raw(slave_raw);
+                    defer { let _ = try std.os.close(move slave) }
+
+                    // 1. Canonical mode: reader parks while sibling on same carrier writes a line.
+                    let canon: std.os.SockValue = tty_test_read_linux_termios(slave_raw)?;
+                    let lflag_canon: u32 = std.os.SockValue.load_u32_le(canon, 12u64);
+                    std.os.SockValue.put_u32_le(mut canon, 12u64, lflag_canon | 0x0002u32); // ICANON
+                    let _ = std.os.Libc.ioctl(slave_raw, 0x5404u64, mut canon)?; // TCSETSF
+
+                    let wrote = std.sync.Atomic.new<u64>(0u64);
+                    let wrong_tid = std.sync.Atomic.new<u64>(0u64);
+                    let ran = std.sync.Atomic.new<u64>(0u64);
+                    scope {
+                        if std.rt.green_on_carrier() {
+                            ran.store(1u64, std.sync.Ordering.Release);
+                            let main_tid: u64 = std.perf.thread_id();
+                            let sib = fork {
+                                for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                                if std.perf.thread_id() != main_tid {
+                                    wrong_tid.store(1u64, std.sync.Ordering.Release)
+                                }
+                                wrote.store(1u64, std.sync.Ordering.Release);
+                                let _ = try std.os.write_raw_all(master_raw, b"hello\n")
+                            };
+                            let buf = std.bytes.Bytes.new();
+                            let n: u64 = try {
+                                sys_read_stdin_fd_max(slave_raw, mut buf, 64u64)?
+                            } catch {
+                                std.sys.IoError { .. } => {
+                                    assert false
+                                    0u64
+                                },
+                            };
+                            std.tasks.Task.join_ok(move sib);
+                            assert n == 6u64 && buf.view_of().eq(b"hello\n")
+                        }
+                    }
+                    let did_run: u64 = std.sync.Atomic.into_inner<u64>(move ran);
+                    let did_write: u64 = std.sync.Atomic.into_inner<u64>(move wrote);
+                    let bad_tid: u64 = std.sync.Atomic.into_inner<u64>(move wrong_tid);
+                    if did_run != 0u64 {
+                        assert did_write == 1u64 && bad_tid == 0u64
+                    }
+
+                    // 2. Non-canonical VMIN=0, VTIME=0 control: read returns 0 immediately without parking.
+                    let noncanon: std.os.SockValue = tty_test_read_linux_termios(slave_raw)?;
+                    let lflag_nc: u32 = std.os.SockValue.load_u32_le(noncanon, 12u64);
+                    std.os.SockValue.put_u32_le(mut noncanon, 12u64, lflag_nc & ~0x0002u32); // clear ICANON
+                    noncanon.bytes[17u64 + 6u64] = 0u8; // VMIN = 0
+                    noncanon.bytes[17u64 + 5u64] = 0u8; // VTIME = 0
+                    let _ = std.os.Libc.ioctl(slave_raw, 0x5404u64, mut noncanon)?; // TCSETSF
+
+                    scope {
+                        if std.rt.green_on_carrier() {
+                            let b_empty = std.bytes.Bytes.new();
+                            let n0: u64 = try {
+                                sys_read_stdin_fd_max(slave_raw, mut b_empty, 16u64)?
+                            } catch {
+                                std.sys.IoError { .. } => {
+                                    assert false
+                                    99u64
+                                },
+                            };
+                            assert n0 == 0u64 && b_empty.len() == 0u64
+                        }
+                    }
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                };
+                assert ok
+            }
+        }?;
+        assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
+    }
+}
+
+@target(os = "linux")
+priv extern service PtyBgTestSys {
+    fn setsid() -> i32 = "setsid";
+    fn setpgid(pid: i32, pgid: i32) -> i32 = "setpgid";
+    fn getpgrp() -> i32 = "getpgrp";
+}
+
+test "GreenTasks: controlling PTY parks in foreground and fails EIO without parking in background" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide { std.r#test.TrapChild } {
+        let status: i32 = std.r#test.run_child() {
+            let _ = provide { std.r#test.TrapChild } { std.r#test.TrapChild.alarm(10u32) };
+            // Closing the PTY master delivers SIGHUP to its controlling terminal's foreground group.
+            let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGHUP, std.os.SIG_IGN) };
+            provide { std.os.Libc, std.r#test.TrapChild } {
+                let sid: i32 = provide { PtyBgTestSys } { PtyBgTestSys.setsid() };
+                assert sid > 0i32
+                let ok: bool = try {
+                    let master_raw: i32 = std.os.Libc.open("/dev/ptmx", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?;
+                    let master: std.os.Fd = std.os.from_raw(master_raw);
+                    defer { let _ = try std.os.close(move master) }
+                    let ctl: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
+                    let _ = std.os.Libc.ioctl(master_raw, 0x4004_5431u64, mut ctl)?; // TIOCSPTLCK
+                    let _ = std.os.Libc.ioctl(master_raw, 0x8004_5430u64, mut ctl)?; // TIOCGPTN
+                    let pty_path: str = "/dev/pts/${std.os.SockValue.load_u32_le(ctl, 0u64)}";
+                    // Open without O_NOCTTY so this session leader acquires `slave` as its controlling
+                    // terminal with foreground process group `sid`.
+                    let slave_raw: i32 = std.os.Libc.open(pty_path, std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?;
+                    let slave: std.os.Fd = std.os.from_raw(slave_raw);
+                    defer { let _ = try std.os.close(move slave) }
+                    let fg_buf: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
+                    let _ = std.os.Libc.ioctl(slave_raw, 0x540Fu64, mut fg_buf)?; // TIOCGPGRP
+                    assert std.os.SockValue.load_u32_le(fg_buf, 0u64).to_i32() == sid
+
+                    // 1. Background group on controlling PTY (SIGTTIN ignored): fails EIO at once without parking.
+                    let bg_status: i32 = std.r#test.run_child() {
+                        let _ = provide { std.r#test.TrapChild } { std.r#test.TrapChild.alarm(5u32) };
+                        assert provide { PtyBgTestSys } { PtyBgTestSys.setpgid(0i32, 0i32) } == 0i32
+                        assert provide { PtyBgTestSys } { PtyBgTestSys.getpgrp() } != sid
+                        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(21i32, std.os.SIG_IGN) }; // SIGTTIN
+                        provide { std.os.Libc, std.tasks.GreenTasks } {
+                            scope {
+                                if std.rt.green_on_carrier() {
+                                    let buf = std.bytes.Bytes.new();
+                                    let got_eio: bool = try {
+                                        let _ = sys_read_stdin_fd_max(slave_raw, mut buf, 16u64)?;
+                                        false
+                                    } catch {
+                                        std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Other { code: std.os.EIO },
+                                    };
+                                    assert got_eio
+                                }
+                            }
+                        }
+                    }?;
+                    assert (bg_status & 127i32) == 0i32 && ((bg_status >> 8i32) & 255i32) == 0i32
+
+                    // 2. Foreground group on controlling PTY: parks until sibling on same carrier writes a line.
+                    let fg_wrote = std.sync.Atomic.new<u64>(0u64);
+                    let fg_wrong_tid = std.sync.Atomic.new<u64>(0u64);
+                    let fg_ran = std.sync.Atomic.new<u64>(0u64);
+                    provide { std.os.Libc, std.tasks.GreenTasks } {
+                        scope {
+                            if std.rt.green_on_carrier() {
+                                fg_ran.store(1u64, std.sync.Ordering.Release);
+                                let main_tid: u64 = std.perf.thread_id();
+                                let sib = fork {
+                                    for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                                    if std.perf.thread_id() != main_tid {
+                                        fg_wrong_tid.store(1u64, std.sync.Ordering.Release)
+                                    }
+                                    fg_wrote.store(1u64, std.sync.Ordering.Release);
+                                    let _ = try std.os.write_raw_all(master_raw, b"fg\n")
+                                };
+                                let fg_in = std.bytes.Bytes.new();
+                                let fg_n: u64 = try {
+                                    sys_read_stdin_fd_max(slave_raw, mut fg_in, 16u64)?
+                                } catch {
+                                    std.sys.IoError { .. } => {
+                                        assert false
+                                        0u64
+                                    },
+                                };
+                                std.tasks.Task.join_ok(move sib);
+                                assert fg_n == 3u64 && fg_in.view_of().eq(b"fg\n")
+                            }
+                        }
+                    }
+                    let did_fg: u64 = std.sync.Atomic.into_inner<u64>(move fg_ran);
+                    let did_fg_write: u64 = std.sync.Atomic.into_inner<u64>(move fg_wrote);
+                    let bad_fg_tid: u64 = std.sync.Atomic.into_inner<u64>(move fg_wrong_tid);
+                    if did_fg != 0u64 {
+                        assert did_fg_write == 1u64 && bad_fg_tid == 0u64
+                    }
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                };
+                assert ok
+            }
+        }?;
+        assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
+    }
+}
+
 /// Test `Stdio` layer backed by a live Linux PTY slave fd: injects `payload` into `master` when the
 /// prompt is written (after `raw_mode`'s `TCSETSF` has completed) and reads unechoed bytes from `slave`.
 priv struct TtyTestTtyTestPtyStdioState {
