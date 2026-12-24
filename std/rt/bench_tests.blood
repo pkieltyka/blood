@@ -75,7 +75,8 @@ pub fn bench_fs_read_at_4k_cached(mut b: std.perf.Bencher) -> u64 {
             scope {
                 while b.step() {
                     buf.clear()
-                    let got: u64 = try { std.sys.Fs.read_at(fd, 0u64, 4096u64, mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+                    let got: u64 = std.sys.Fs.read_at(fd, 0u64, 4096u64, mut buf)?
+                    assert got == 4096u64
                     sum = sum.wrapping_add(got)
                 }
             }
@@ -83,12 +84,13 @@ pub fn bench_fs_read_at_4k_cached(mut b: std.perf.Bencher) -> u64 {
         } catch {
             std.sys.IoError { .. } => false,
         }
-        if !ok { sum = 0u64 }
+        assert ok
     }
     sum
 }
 
-/// Direct `Fs.sync(.Stable)` after a 4 KiB `Fs.write_at` on a real disk (`TempDir` under `/tmp`).
+/// Direct `Fs.sync(.Stable)` after a 4 KiB `Fs.write_at` in `TempDir` (under `$TMPDIR` / `/tmp`;
+/// reflects disk latency only when that directory is disk-backed rather than `tmpfs`).
 /// Each timed iteration includes `Fs.write_at(4 KiB)` so every `Fs.sync` flushes dirty data.
 pub fn bench_fs_sync_4k_disk(mut b: std.perf.Bencher) -> u64 {
     let sum: u64 = 0u64
@@ -104,21 +106,17 @@ pub fn bench_fs_sync_4k_disk(mut b: std.perf.Bencher) -> u64 {
             b.set_bytes_per_iter(4096u64)
             scope {
                 while b.step() {
-                    let wrote: u64 = try {
-                        let n: u64 = std.sys.Fs.write_at(fd, 0u64, payload.view_of())?
-                        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-                        n
-                    } catch {
-                        std.sys.IoError { .. } => 0u64,
-                    }
-                    sum = sum.wrapping_add(wrote)
+                    let n: u64 = std.sys.Fs.write_at(fd, 0u64, payload.view_of())?
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    assert n == 4096u64
+                    sum = sum.wrapping_add(n)
                 }
             }
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
-        if !ok { sum = 0u64 }
+        assert ok
     }
     sum
 }
@@ -136,25 +134,20 @@ pub fn bench_fs_remove_tree_1000(mut b: std.perf.Bencher) -> u64 {
             for i in 0u64..1000u64 { files.push(std.path.join(tree, "f$i")) }
             scope {
                 while b.step() {
-                    let done: u64 = try {
-                        std.sys.Fs.create_dir(tree)?
-                        for f in files {
-                            let fd: std.os.Fd = std.sys.Fs.open(f, .CreateNew)?
-                            std.sys.Fs.close(move fd)?
-                        }
-                        std.sys.Fs.remove_tree(tree)?
-                        1u64
-                    } catch {
-                        std.sys.IoError { .. } => 0u64,
+                    std.sys.Fs.create_dir(tree)?
+                    for f in files {
+                        let fd: std.os.Fd = std.sys.Fs.open(f, .CreateNew)?
+                        std.sys.Fs.close(move fd)?
                     }
-                    sum = sum.wrapping_add(done)
+                    std.sys.Fs.remove_tree(tree)?
+                    sum = sum.wrapping_add(1u64)
                 }
             }
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
-        if !ok { sum = 0u64 }
+        assert ok
     }
     sum
 }
@@ -171,21 +164,16 @@ pub fn bench_fs_make_dir_all_8(mut b: std.perf.Bencher) -> u64 {
             let deep: str = std.path.join(root, "d1/d2/d3/d4/d5/d6/d7")
             scope {
                 while b.step() {
-                    let done: u64 = try {
-                        std.sys.Fs.make_dir_all(deep)?
-                        std.sys.Fs.remove_tree(root)?
-                        1u64
-                    } catch {
-                        std.sys.IoError { .. } => 0u64,
-                    }
-                    sum = sum.wrapping_add(done)
+                    std.sys.Fs.make_dir_all(deep)?
+                    std.sys.Fs.remove_tree(root)?
+                    sum = sum.wrapping_add(1u64)
                 }
             }
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
-        if !ok { sum = 0u64 }
+        assert ok
     }
     sum
 }

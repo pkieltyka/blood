@@ -7441,11 +7441,11 @@ priv fn fs_green_lock_pair_check(lock_path: str, waiter_mode: std.os.FlockMode) 
             let main_tid: u64 = std.perf.thread_id();
             let held = std.sync.WaitFlag.new();
             let waiter_ready = std.sync.WaitFlag.new();
-            let waiter_started = std.sync.Atomic.new<u64>(0u64);
+            let release_ok = std.sync.WaitFlag.new();
+            let unlocked = std.sync.Atomic.new<u64>(0u64);
+            let saw_unlocked = std.sync.Atomic.new<u64>(0u64);
             let waiter_got = std.sync.Atomic.new<u64>(0u64);
             let sib_ticks = std.sync.Atomic.new<u64>(0u64);
-            let unlocked_ns = std.sync.Atomic.new<u64>(0u64);
-            let acquired_ns = std.sync.Atomic.new<u64>(0u64);
             let h_err = std.sync.Atomic.new<u64>(0u64);
             let w_err = std.sync.Atomic.new<u64>(0u64);
 
@@ -7456,9 +7456,9 @@ priv fn fs_green_lock_pair_check(lock_path: str, waiter_mode: std.os.FlockMode) 
                     defer std.sys.close_quiet(move fd1);
                     std.sys.Fs.lock(fd1, .Exclusive)?;
                     held.notify_all();
-                    assert waiter_ready.wait_timeout(3_000_000_000u64)
-                    let _ = try std.tasks.sleep(std.time.millis(20));
-                    unlocked_ns.store(std.rt.monotonic_ns(), std.sync.Ordering.Release);
+                    assert release_ok.wait_timeout(3_000_000_000u64)
+                    assert waiter_got.load(std.sync.Ordering.Acquire) == 0u64
+                    unlocked.store(1u64, std.sync.Ordering.Release);
                     std.sys.Fs.lock(fd1, .Unlock)?;
                     0i32
                 } catch {
@@ -7473,10 +7473,11 @@ priv fn fs_green_lock_pair_check(lock_path: str, waiter_mode: std.os.FlockMode) 
                 let r: i32 = try {
                     let fd2: std.os.Fd = std.sys.Fs.open(lock_path.clone(), .ReadWriteCreate)?;
                     defer std.sys.close_quiet(move fd2);
-                    waiter_started.store(1u64, std.sync.Ordering.Release);
                     waiter_ready.notify_all();
                     std.sys.Fs.lock(fd2, waiter_mode)?;
-                    acquired_ns.store(std.rt.monotonic_ns(), std.sync.Ordering.Release);
+                    if unlocked.load(std.sync.Ordering.Acquire) == 1u64 {
+                        saw_unlocked.store(1u64, std.sync.Ordering.Release)
+                    }
                     waiter_got.store(1u64, std.sync.Ordering.Release);
                     std.sys.Fs.lock(fd2, .Unlock)?;
                     0i32
@@ -7488,13 +7489,13 @@ priv fn fs_green_lock_pair_check(lock_path: str, waiter_mode: std.os.FlockMode) 
 
             let sibling = fork {
                 assert std.perf.thread_id() == main_tid
-                while waiter_started.load(std.sync.Ordering.Acquire) == 0u64
-                    && waiter_got.load(std.sync.Ordering.Acquire) == 0u64
-                {
-                    let _ = try std.tasks.sleep(std.time.millis(1))
-                }
+                assert waiter_ready.wait_timeout(3_000_000_000u64)
                 while waiter_got.load(std.sync.Ordering.Acquire) == 0u64 {
-                    let _ = sib_ticks.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                    let n: u64 = sib_ticks.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64;
+                    if n >= 2u64 {
+                        release_ok.notify_all();
+                        break
+                    }
                     let _ = try std.tasks.sleep(std.time.millis(1))
                 }
             };
@@ -7504,15 +7505,14 @@ priv fn fs_green_lock_pair_check(lock_path: str, waiter_mode: std.os.FlockMode) 
             std.tasks.Task.join_ok(move sibling);
             std.sync.WaitFlag.close(move held);
             std.sync.WaitFlag.close(move waiter_ready);
+            std.sync.WaitFlag.close(move release_ok);
 
             assert std.sync.Atomic.into_inner<u64>(move h_err) == 0u64
             assert std.sync.Atomic.into_inner<u64>(move w_err) == 0u64
             assert std.sync.Atomic.into_inner<u64>(move waiter_got) == 1u64
             assert std.sync.Atomic.into_inner<u64>(move sib_ticks) >= 2u64
-            let u_ns: u64 = std.sync.Atomic.into_inner<u64>(move unlocked_ns);
-            let a_ns: u64 = std.sync.Atomic.into_inner<u64>(move acquired_ns);
-            assert u_ns > 0u64 && a_ns >= u_ns
-            let _ = std.sync.Atomic.into_inner<u64>(move waiter_started);
+            assert std.sync.Atomic.into_inner<u64>(move saw_unlocked) == 1u64
+            let _ = std.sync.Atomic.into_inner<u64>(move unlocked);
         }
     }
 }
@@ -7601,11 +7601,11 @@ test "GreenTasks: std.os.lock_file_blocking switches tasks on one carrier until 
                     let main_tid: u64 = std.perf.thread_id();
                     let held = std.sync.WaitFlag.new();
                     let waiter_ready = std.sync.WaitFlag.new();
-                    let waiter_started = std.sync.Atomic.new<u64>(0u64);
+                    let release_ok = std.sync.WaitFlag.new();
+                    let unlocked = std.sync.Atomic.new<u64>(0u64);
+                    let saw_unlocked = std.sync.Atomic.new<u64>(0u64);
                     let waiter_got = std.sync.Atomic.new<u64>(0u64);
                     let sib_ticks = std.sync.Atomic.new<u64>(0u64);
-                    let unlocked_ns = std.sync.Atomic.new<u64>(0u64);
-                    let acquired_ns = std.sync.Atomic.new<u64>(0u64);
                     let h_err = std.sync.Atomic.new<u64>(0u64);
                     let w_err = std.sync.Atomic.new<u64>(0u64);
 
@@ -7614,9 +7614,9 @@ test "GreenTasks: std.os.lock_file_blocking switches tasks on one carrier until 
                         let r: i32 = try {
                             let fd1: std.os.Fd = std.os.lock_file_blocking(lock_path.clone())?;
                             held.notify_all();
-                            assert waiter_ready.wait_timeout(3_000_000_000u64)
-                            let _ = try std.tasks.sleep(std.time.millis(20));
-                            unlocked_ns.store(std.rt.monotonic_ns(), std.sync.Ordering.Release);
+                            assert release_ok.wait_timeout(3_000_000_000u64)
+                            assert waiter_got.load(std.sync.Ordering.Acquire) == 0u64
+                            unlocked.store(1u64, std.sync.Ordering.Release);
                             std.os.close_quiet(move fd1);
                             0i32
                         } catch {
@@ -7629,10 +7629,11 @@ test "GreenTasks: std.os.lock_file_blocking switches tasks on one carrier until 
                         assert std.perf.thread_id() == main_tid
                         assert held.wait_timeout(3_000_000_000u64)
                         let r: i32 = try {
-                            waiter_started.store(1u64, std.sync.Ordering.Release);
                             waiter_ready.notify_all();
                             let fd2: std.os.Fd = std.os.lock_file_blocking(lock_path.clone())?;
-                            acquired_ns.store(std.rt.monotonic_ns(), std.sync.Ordering.Release);
+                            if unlocked.load(std.sync.Ordering.Acquire) == 1u64 {
+                                saw_unlocked.store(1u64, std.sync.Ordering.Release)
+                            }
                             waiter_got.store(1u64, std.sync.Ordering.Release);
                             std.os.close_quiet(move fd2);
                             0i32
@@ -7644,13 +7645,13 @@ test "GreenTasks: std.os.lock_file_blocking switches tasks on one carrier until 
 
                     let sibling = fork {
                         assert std.perf.thread_id() == main_tid
-                        while waiter_started.load(std.sync.Ordering.Acquire) == 0u64
-                            && waiter_got.load(std.sync.Ordering.Acquire) == 0u64
-                        {
-                            let _ = try std.tasks.sleep(std.time.millis(1))
-                        }
+                        assert waiter_ready.wait_timeout(3_000_000_000u64)
                         while waiter_got.load(std.sync.Ordering.Acquire) == 0u64 {
-                            let _ = sib_ticks.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                            let n: u64 = sib_ticks.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64;
+                            if n >= 2u64 {
+                                release_ok.notify_all();
+                                break
+                            }
                             let _ = try std.tasks.sleep(std.time.millis(1))
                         }
                     };
@@ -7660,15 +7661,14 @@ test "GreenTasks: std.os.lock_file_blocking switches tasks on one carrier until 
                     std.tasks.Task.join_ok(move sibling);
                     std.sync.WaitFlag.close(move held);
                     std.sync.WaitFlag.close(move waiter_ready);
+                    std.sync.WaitFlag.close(move release_ok);
 
                     assert std.sync.Atomic.into_inner<u64>(move h_err) == 0u64
                     assert std.sync.Atomic.into_inner<u64>(move w_err) == 0u64
                     assert std.sync.Atomic.into_inner<u64>(move waiter_got) == 1u64
                     assert std.sync.Atomic.into_inner<u64>(move sib_ticks) >= 2u64
-                    let u_ns: u64 = std.sync.Atomic.into_inner<u64>(move unlocked_ns);
-                    let a_ns: u64 = std.sync.Atomic.into_inner<u64>(move acquired_ns);
-                    assert u_ns > 0u64 && a_ns >= u_ns
-                    let _ = std.sync.Atomic.into_inner<u64>(move waiter_started);
+                    assert std.sync.Atomic.into_inner<u64>(move saw_unlocked) == 1u64
+                    let _ = std.sync.Atomic.into_inner<u64>(move unlocked);
                 }
             }
         })
@@ -7685,54 +7685,67 @@ test "GreenTasks: Fs.lock(.Exclusive) waits for another process holding the lock
         fs_green_lock_watchdog(6u32, || -> () {
             let ok_proc: bool = try {
                 provide { std.os.Libc, FsPipeSys, FsGreenForkSys, std.sys.ProcSys, std.sys.SystemFs } {
-                    let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 };
-                    let _ = FsPipeSys.pipe(mut fds)?;
-                    let r_raw: i32 = fds.read;
-                    let w_raw: i32 = fds.write;
+                    let ready_fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 };
+                    let rel_fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 };
+                    let _ = FsPipeSys.pipe(mut ready_fds)?;
+                    let _ = FsPipeSys.pipe(mut rel_fds)?;
+                    let r_ready: i32 = ready_fds.read;
+                    let w_ready: i32 = ready_fds.write;
+                    let r_rel: i32 = rel_fds.read;
+                    let w_rel: i32 = rel_fds.write;
                     // Fork before entering `GreenTasks` so the child never inherits active green tasks.
                     let pid: i32 = FsGreenForkSys.fork();
                     assert pid >= 0i32
                     if pid == 0i32 {
                         let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(4u32) };
-                        std.os.close_quiet(std.os.from_raw(r_raw));
-                        let wfd: std.os.Fd = std.os.from_raw(w_raw);
+                        std.os.close_quiet(std.os.from_raw(r_ready));
+                        std.os.close_quiet(std.os.from_raw(w_rel));
+                        let wfd: std.os.Fd = std.os.from_raw(w_ready);
+                        let rel_rfd: std.os.Fd = std.os.from_raw(r_rel);
                         let code: i32 = try {
                             let lfd: std.os.Fd = std.os.open(lock_path, std.os.O_RDWR | std.os.O_CREAT, 384u32)?;
                             defer std.os.close_quiet(move lfd);
                             std.os.flock(lfd, .Exclusive)?;
                             std.os.write_all(wfd, b"L")?;
-                            provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(50)) };
+                            // Hold the lock until the parent signals release over the second pipe.
+                            let rel_buf: std.bytes.Bytes = std.bytes.Bytes.new();
+                            let _ = rel_buf.read_from_fd(rel_rfd, 1u64)?;
                             0i32
                         } catch {
                             std.os.Errno { .. } => 2i32,
                         };
                         std.os.close_quiet(move wfd);
+                        std.os.close_quiet(move rel_rfd);
                         std.sys.ProcSys._exit(code)
                     }
-                    std.os.close_quiet(std.os.from_raw(w_raw));
-                    let rfd: std.os.Fd = std.os.from_raw(r_raw);
+                    std.os.close_quiet(std.os.from_raw(w_ready));
+                    std.os.close_quiet(std.os.from_raw(r_rel));
+                    let rfd: std.os.Fd = std.os.from_raw(r_ready);
                     let ready_buf: std.bytes.Bytes = std.bytes.Bytes.new();
                     let got_byte: u64 = try { std.sys.Fs.read_some(rfd, mut ready_buf)? } catch { std.sys.IoError { .. } => 0u64 };
                     std.os.close_quiet(move rfd);
                     assert got_byte == 1u64
 
-                    let t0: u64 = std.rt.monotonic_ns();
+                    let released_child: bool = false;
                     provide { std.tasks.GreenTasks } {
                         scope {
                             if std.rt.green_on_carrier() {
-                                let waiter_started = std.sync.Atomic.new<u64>(0u64);
+                                let waiter_ready = std.sync.WaitFlag.new();
+                                let released = std.sync.Atomic.new<u64>(0u64);
+                                let saw_released = std.sync.Atomic.new<u64>(0u64);
                                 let waiter_got = std.sync.Atomic.new<u64>(0u64);
                                 let sib_ticks = std.sync.Atomic.new<u64>(0u64);
-                                let waited_ns = std.sync.Atomic.new<u64>(0u64);
                                 let w_err = std.sync.Atomic.new<u64>(0u64);
 
                                 let waiter = fork {
                                     let r: i32 = try {
                                         let fd: std.os.Fd = std.sys.Fs.open(lock_path.clone(), .ReadWriteCreate)?;
                                         defer std.sys.close_quiet(move fd);
-                                        waiter_started.store(1u64, std.sync.Ordering.Release);
+                                        waiter_ready.notify_all();
                                         std.sys.Fs.lock(fd, .Exclusive)?;
-                                        waited_ns.store(std.rt.monotonic_ns() - t0, std.sync.Ordering.Release);
+                                        if released.load(std.sync.Ordering.Acquire) == 1u64 {
+                                            saw_released.store(1u64, std.sync.Ordering.Release)
+                                        }
                                         waiter_got.store(1u64, std.sync.Ordering.Release);
                                         std.sys.Fs.lock(fd, .Unlock)?;
                                         0i32
@@ -7743,27 +7756,35 @@ test "GreenTasks: Fs.lock(.Exclusive) waits for another process holding the lock
                                 };
 
                                 let sibling = fork {
-                                    while waiter_started.load(std.sync.Ordering.Acquire) == 0u64
-                                        && waiter_got.load(std.sync.Ordering.Acquire) == 0u64
-                                    {
-                                        let _ = try std.tasks.sleep(std.time.millis(1))
-                                    }
+                                    assert waiter_ready.wait_timeout(3_000_000_000u64)
                                     while waiter_got.load(std.sync.Ordering.Acquire) == 0u64 {
-                                        let _ = sib_ticks.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                                        let n: u64 = sib_ticks.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64;
+                                        if n >= 3u64 {
+                                            assert waiter_got.load(std.sync.Ordering.Acquire) == 0u64
+                                            released.store(1u64, std.sync.Ordering.Release);
+                                            let _ = try std.os.write_raw_all(w_rel, b"R");
+                                            break
+                                        }
                                         let _ = try std.tasks.sleep(std.time.millis(1))
                                     }
                                 };
 
                                 std.tasks.Task.join_ok(move waiter);
                                 std.tasks.Task.join_ok(move sibling);
+                                std.sync.WaitFlag.close(move waiter_ready);
+                                released_child = released.load(std.sync.Ordering.Acquire) == 1u64;
                                 assert std.sync.Atomic.into_inner<u64>(move w_err) == 0u64
                                 assert std.sync.Atomic.into_inner<u64>(move waiter_got) == 1u64
                                 assert std.sync.Atomic.into_inner<u64>(move sib_ticks) >= 3u64
-                                assert std.sync.Atomic.into_inner<u64>(move waited_ns) >= 25_000_000u64
-                                let _ = std.sync.Atomic.into_inner<u64>(move waiter_started);
+                                assert std.sync.Atomic.into_inner<u64>(move saw_released) == 1u64
+                                let _ = std.sync.Atomic.into_inner<u64>(move released);
                             }
                         }
                     }
+                    if !released_child {
+                        let _ = try std.os.write_raw_all(w_rel, b"R")
+                    }
+                    std.os.close_quiet(std.os.from_raw(w_rel));
 
                     let cst: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 };
                     let reaped: i32 = loop {
@@ -7799,7 +7820,6 @@ test "GreenTasks: Fs.lock on an invalid descriptor fails immediately without sle
                 let bad: std.os.Fd = std.os.from_raw(-1i32);
                 defer { let _ = std.os.into_raw(move bad); };
 
-                let t0: u64 = std.rt.monotonic_ns();
                 let ex_badf: bool = try {
                     std.sys.Fs.lock(bad, .Exclusive)?;
                     false
@@ -7812,12 +7832,10 @@ test "GreenTasks: Fs.lock on an invalid descriptor fails immediately without sle
                 } catch {
                     std.sys.IoError { kind, .. } => kind == want_ebadf,
                 };
-                let dt: u64 = std.rt.monotonic_ns() - t0;
 
                 // If either call slept on the carrier, the queued sibling would have run first.
                 assert ex_badf && sh_badf
                 assert sib_ran.load(std.sync.Ordering.Acquire) == 0u64
-                assert dt < 50_000_000u64
 
                 std.tasks.Task.join_ok(move sib);
                 assert std.sync.Atomic.into_inner<u64>(move sib_ran) == 1u64

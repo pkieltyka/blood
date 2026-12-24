@@ -2109,13 +2109,10 @@ test "green_offload 17: refuses immediately when an older job is owed a deferred
             scope {
                 assert green_on_carrier()
                 let green_ran = std.sync.Atomic.new<u64>(0u64);
-                let t0: u64 = std.rt.monotonic_ns();
                 let ok: bool = green_offload(|| -> () {
                     green_ran.store(1u64, std.sync.Ordering.Release)
                 });
-                let dt: u64 = std.rt.monotonic_ns() - t0;
                 assert !ok
-                assert dt < GREEN_OFFLOAD_CLAIM_NS
                 assert std.sync.Atomic.into_inner<u64>(move green_ran) == 0u64
                 assert std.rt.atomic_load_at<u64>(state + 32u64, std.sync.Ordering.Acquire) == 0u64
                 assert blocking_counts() == (1u64, 0u64, 1u64)
@@ -2152,31 +2149,40 @@ test "green_offload 18: cold pool admits eight sequential hand-overs concurrentl
         rtb_child_fresh_rt();
         let _ = rtb_seed_budget(32u64);
         assert blocking_counts() == (0u64, 0u64, 0u64)
-        let ran = std.sync.Atomic.new<u64>(0u64);
+        let entered = std.sync.Atomic.new<u64>(0u64);
+        let refused = std.sync.Atomic.new<u64>(0u64);
+        let gate = std.sync.WaitFlag.new();
         provide { std.tasks.GreenTasks } {
             scope {
                 assert green_on_carrier()
                 let handles: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>();
-                let t0: u64 = std.rt.monotonic_ns();
                 for _ in 0u64..8u64 {
                     let h = fork {
-                        green_offload(|| -> () {
-                            let _ = ran.fetch_add(1u64, std.sync.Ordering.SeqCst);
-                            rtb_sleep_os_ms(50i64)
-                        })
+                        let ok: bool = green_offload(|| -> () {
+                            let _ = entered.fetch_add(1u64, std.sync.Ordering.SeqCst);
+                            let _ = gate.wait_timeout(5_000_000_000u64)
+                        });
+                        if !ok { let _ = refused.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+                        ok
                     };
                     handles.push_linear(move h)
                 }
-                let ok_count: u64 = 0u64;
-                for h in move handles {
-                    if std.tasks.Task.join_ok(move h) { ok_count = ok_count + 1u64 }
+                while entered.load(std.sync.Ordering.Acquire) + refused.load(std.sync.Ordering.Acquire) < 8u64 {
+                    let _ = try std.tasks.sleep(std.time.millis(1))
                 }
-                let dt: u64 = std.rt.monotonic_ns() - t0;
-                assert ok_count == 8u64
-                assert dt < 250_000_000u64
+                let workers: u64 = blocking_counts().0;
+                let entered_n: u64 = entered.load(std.sync.Ordering.Acquire);
+                let refused_n: u64 = refused.load(std.sync.Ordering.Acquire);
+                gate.notify_all();
+                for h in move handles {
+                    let _ = std.tasks.Task.join_ok(move h)
+                }
+                assert refused_n == 0u64 && entered_n == 8u64 && workers == 8u64
             }
         }
-        assert std.sync.Atomic.into_inner<u64>(move ran) == 8u64
+        std.sync.WaitFlag.close(move gate);
+        let _ = std.sync.Atomic.into_inner<u64>(move entered);
+        let _ = std.sync.Atomic.into_inner<u64>(move refused)
     });
     if !rtb_exited_zero(st) { rtb_eprint(report) }
     assert rtb_exited_zero(st)

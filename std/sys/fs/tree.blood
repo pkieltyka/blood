@@ -129,8 +129,9 @@ pub fn std.os.lock_file(path: str) -> std.os.Fd needs { std.os.Libc } fails { st
 /// failure.
 ///
 /// On a Linux `GreenTasks` carrier, switches to other tasks while waiting by polling non-blocking
-/// `flock` with 1 ms green sleeps: a freed lock is seen up to 1 ms late and each waiter issues one
-/// syscall per millisecond, the waiter is not in the kernel lock queue (so continuous kernel
+/// `flock` with 1 ms green sleeps: 1 ms is the pause between two tries, plus any carrier or OS
+/// scheduler delay (a sibling that computes without waiting delays it further). Each waiter issues
+/// up to one syscall per millisecond, is not in the kernel lock queue (so continuous kernel
 /// waiters in other processes can starve it), and scope cancellation does not end the wait.
 pub fn std.os.lock_file_blocking(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     lock_file_with(path, std.os.FlockMode.Exclusive)?
