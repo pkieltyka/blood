@@ -58,9 +58,9 @@ Three rare limits:
 - If the system clock stops, fails or jumps, a sleep can end early or late. When the thread goes idle, it still ends.
 
 ## Servers
-`std.sys.Net.serve_each(listener, 10_000u64, std.time.seconds(10)) { conn => ... }?` accepts connections, handles each in a task (at most 10,000 at once), then closes it. Examples: `blood show --docs std.sys.Net.serve_each`.
-- **Stop:** cancel the calling scope's `scope_token()`. Handlers are cancelled after the grace time (third argument).
-- **Under `PoolTasks`,** or `GreenTasks` running on it, a cancel wakes no blocked `accept` or `recv`: make the listener non-blocking, and limit `recv` with `Net.set_timeouts` (on Linux `accept` too).
+`std.sys.Net.serve(addr, std.sys.ListenOptions {}, 10_000u64, std.time.seconds(10)) { conn => ... }?` listens on every core, handles each connection in a task (at most 10,000 at once), then closes it. Examples: `blood show --docs std.sys.Net.serve`.
+- **Stop:** cancel the calling scope's `scope_token()`. The listeners close; handlers are cancelled after the grace time (fourth argument).
+- **A listener of your own:** `Net.serve_each(listener, ...)`, on one core. Under `PoolTasks`, or `GreenTasks` running on it, a cancel wakes no blocked `accept` or `recv` there: make it non-blocking, and limit `recv` with `Net.set_timeouts` (on Linux `accept` too).
 - Don't `fork` per `accept`: it can't own the `Fd`. Other items: `std.tasks.spawn_each`.
 
 ## Atomics, Mutex, Shared
