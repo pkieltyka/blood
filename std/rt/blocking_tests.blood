@@ -825,4 +825,1127 @@ test "R5 P1-1: blocking_worker_abort_exit marks BLK_SPAWN_FAIL_OFF and wakes wai
     assert rtb_exited_zero(status)
 }
 
+priv fn rtb_green_ok() -> bool {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return false }
+    green_platform_ok()
+}
+
+priv fn rtb_child_fresh_rt() {
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst);
+    tls_set(TLS_POOL_SLOT_PAGE, 0u64);
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & ((POOL_WORKER_BIT | BLK_WORKER_BIT) ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+}
+
+priv fn rtb_alarm(secs: u32) {
+    let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(secs) }
+}
+
+priv fn rtb_eprint(s: str) {
+    let _ = provide { std.os.Libc } { try std.os.eprint(s) }
+}
+
+priv fn rtb_green_child_report(run: || -> ()) -> (i32, str) {
+    provide { std.os.Libc, std.test.TrapChild } {
+        try {
+            std.test.child_report(run)?
+        } catch {
+            std.os.Errno { .. } => (-1i32, "harness"),
+        }
+    }
+}
+
+priv fn rtb_seed_budget(budget: u64) -> u64 {
+    let page: u64 = pool_page();
+    assert page != 0u64
+    std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, budget, std.sync.Ordering.SeqCst);
+    page
+}
+
+priv fn rtb_wake_all_comp_words(page: u64) {
+    let tbl: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if tbl == 0u64 { return () }
+    for i in 0u64..GREEN_COMP_SLOTS {
+        let cw: u64 = tbl + GTBL_COMP_OFF + i * GREEN_COMP_STRIDE;
+        let _ = std.rt.atomic_fetch_add_at<u32>(cw, 1u32, std.sync.Ordering.SeqCst);
+        std.rt.wake_all_u32(cw)
+    }
+}
+
+priv fn rtb_sleep_os_ms(ms: i64) {
+    provide { std.sys.Clock.Live } {
+        std.sys.Clock.sleep(std.time.millis(ms))
+    }
+}
+
+priv fn rtb_run_one_offload_frame(ran_a: u64) -> bool {
+    let ok: bool = green_offload(|| -> () {
+        std.rt.atomic_store_at<u64>(ran_a, 1u64, std.sync.Ordering.Release)
+    });
+    ok
+}
+
+@target(os: "linux")
+priv shareable extern service RtbThreadSym {
+    @c_symbol("rtb_test_recover_entry") fn recover_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("rtb_test_second_carrier_entry") fn second_carrier_entry() -> std.ffi.CFn<u64>;
+}
+
+/// Helper OS thread for Test 9c: `[0]=page`, `[8]=live_a`, `[16]=done_a`.
+/// Calls `blocking_worker_recover` with `heap == 0` (no heap node) after a short delay.
+@target(os: "linux")
+@c_fn("rtb_test_recover_entry")
+priv fn rtb_test_recover_entry(ctx: u64) -> u64 {
+    if ctx == 0u64 || !std.os.linux() { return 0u64 }
+    let page: u64 = std.rt.atomic_load_at<u64>(ctx, std.sync.Ordering.Acquire);
+    let live_a: u64 = std.rt.atomic_load_at<u64>(ctx + 8u64, std.sync.Ordering.Acquire);
+    rtb_sleep_os_ms(10i64);
+    let wctx = WorkerCtx { slot: BLOCKING_ENTRY_ARG, is_blk: 1u64, page, live: live_a, heap: 0u64, trap: 0u64 };
+    let wctx_a: u64 = worker_ctx_addr(wctx);
+    tls_set(TLS_WORKER_CTX, wctx_a);
+    blocking_worker_recover(wctx_a, TRAP_BOUNDS_CHECK);
+    tls_set(TLS_WORKER_CTX, 0u64);
+    let _ = std.u64.black_box(wctx_a);
+    std.rt.atomic_store_at<u64>(ctx + 16u64, 1u64, std.sync.Ordering.Release);
+    0u64
+}
+
+/// Helper OS thread for Test 11: runs a second `GreenTasks` carrier concurrently with main.
+/// Layout: `[0]=ready_count`, `[8]=go`, `[16]=ok_count`, `[24]=bad_count`.
+@target(os: "linux")
+@c_fn("rtb_test_second_carrier_entry")
+priv fn rtb_test_second_carrier_entry(ctx: u64) -> u64 {
+    if ctx == 0u64 || !std.os.linux() { return 0u64 }
+    provide { std.tasks.GreenTasks } {
+        scope {
+            let my_tid: u64 = pool_tid();
+            let _ = std.rt.atomic_fetch_add_at<u64>(ctx, 1u64, std.sync.Ordering.SeqCst);
+            while std.rt.atomic_load_at<u64>(ctx + 8u64, std.sync.Ordering.Acquire) == 0u64 {
+                let _ = try std.tasks.sleep(std.time.millis(1))
+            }
+            for i in 0u64..10u64 {
+                let job_tid = std.sync.Atomic.new<u64>(0u64);
+                let delay: i64 = if i == 0u64 { 15i64 } else { 0i64 };
+                let ok: bool = green_offload(|| -> () {
+                    job_tid.store(pool_tid(), std.sync.Ordering.Release);
+                    if delay > 0i64 { rtb_sleep_os_ms(delay) }
+                });
+                let after_tid: u64 = pool_tid();
+                let jtid: u64 = std.sync.Atomic.into_inner<u64>(move job_tid);
+                if ok && after_tid == my_tid && jtid != 0u64 && jtid != my_tid {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(ctx + 16u64, 1u64, std.sync.Ordering.SeqCst)
+                } else {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(ctx + 24u64, 1u64, std.sync.Ordering.SeqCst)
+                }
+            }
+        }
+    }
+    0u64
+}
+
+test "green_offload 1: runs job on worker from task and carrier root while sibling counts on" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let _ = rtb_seed_budget(16u64);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let carrier_tid: u64 = pool_tid();
+                assert green_on_carrier()
+
+                // A. From a forked green task.
+                let ticks = std.sync.Atomic.new<u64>(0u64);
+                let done = std.sync.Atomic.new<u64>(0u64);
+                let job_tid = std.sync.Atomic.new<u64>(0u64);
+                let sib = fork {
+                    while done.load(std.sync.Ordering.Acquire) == 0u64 {
+                        let _ = ticks.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                        let _ = try std.tasks.sleep(std.time.millis(2))
+                    }
+                    1u64
+                };
+                let worker_task = fork {
+                    let before: u64 = pool_tid();
+                    let ok: bool = green_offload(|| -> () {
+                        job_tid.store(pool_tid(), std.sync.Ordering.Release);
+                        rtb_sleep_os_ms(50i64)
+                    });
+                    let after: u64 = pool_tid();
+                    done.store(1u64, std.sync.Ordering.Release);
+                    (ok, before, after)
+                };
+                let (ok1, before1, after1) = std.tasks.Task.join_ok(move worker_task);
+                assert std.tasks.Task.join_ok(move sib) == 1u64
+                let jtid1: u64 = job_tid.load(std.sync.Ordering.Acquire);
+                let t1: u64 = ticks.load(std.sync.Ordering.Acquire);
+                assert ok1 && before1 == carrier_tid && after1 == carrier_tid
+                assert jtid1 != 0u64 && jtid1 != carrier_tid
+                assert t1 >= 3u64
+
+                // B. From the carrier's root (`TLS_GREEN_TASK == 0`).
+                ticks.store(0u64, std.sync.Ordering.SeqCst);
+                done.store(0u64, std.sync.Ordering.SeqCst);
+                job_tid.store(0u64, std.sync.Ordering.SeqCst);
+                assert tls_get(TLS_GREEN_TASK) == 0u64
+                let sib2 = fork {
+                    while done.load(std.sync.Ordering.Acquire) == 0u64 {
+                        let _ = ticks.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                        let _ = try std.tasks.sleep(std.time.millis(2))
+                    }
+                    2u64
+                };
+                let ok2: bool = green_offload(|| -> () {
+                    job_tid.store(pool_tid(), std.sync.Ordering.Release);
+                    rtb_sleep_os_ms(50i64)
+                });
+                let after2: u64 = pool_tid();
+                done.store(1u64, std.sync.Ordering.Release);
+                assert std.tasks.Task.join_ok(move sib2) == 2u64
+                let jtid2: u64 = std.sync.Atomic.into_inner<u64>(move job_tid);
+                let t2: u64 = std.sync.Atomic.into_inner<u64>(move ticks);
+                let _ = std.sync.Atomic.into_inner<u64>(move done);
+                assert ok2 && after2 == carrier_tid && jtid2 != 0u64 && jtid2 != carrier_tid
+                assert t2 >= 3u64
+            }
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+test "green_offload 2: returns false off a carrier without running job" {
+    assert !green_on_carrier()
+    let ran = std.sync.Atomic.new<u64>(0u64);
+    let ok: bool = green_offload(|| -> () {
+        ran.store(1u64, std.sync.Ordering.Release)
+    });
+    assert !ok
+    assert std.sync.Atomic.into_inner<u64>(move ran) == 0u64
+}
+
+test "green_offload 3: refuses cleanly on no budget, full queue, and failed spawn; latches unset budget first" {
+    if !rtb_green_ok() { return }
+
+    // 3a. Fresh process with neither PoolTasks nor helpers started: budget is latched before unit taken.
+    let (st_a, rep_a) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+                assert page != 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.Acquire) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.Acquire) == 0u64
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                let ok: bool = green_offload(|| -> () {
+                    ran.store(1u64, std.sync.Ordering.Release)
+                });
+                let budget_after: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.Acquire);
+                let used_after: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.Acquire);
+                assert budget_after != 0u64
+                if budget_after >= 2u64 {
+                    assert ok && ran.load(std.sync.Ordering.Acquire) == 1u64 && used_after >= 1u64
+                } else {
+                    assert !ok && ran.load(std.sync.Ordering.Acquire) == 0u64
+                }
+                let _ = std.sync.Atomic.into_inner<u64>(move ran)
+            }
+        }
+    });
+    if !rtb_exited_zero(st_a) { rtb_eprint(rep_a) }
+    assert rtb_exited_zero(st_a)
+
+    // 3b. No worker and no budget unit: false, job not run, counters unchanged, no deferred demand.
+    let (st_b, rep_b) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(2u64);
+        std.rt.atomic_store_at<u64>(page + BLK_BUDGET_USED_OFF, 1u64, std.sync.Ordering.SeqCst);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                let ok: bool = green_offload(|| -> () {
+                    ran.store(1u64, std.sync.Ordering.Release)
+                });
+                assert !ok && std.sync.Atomic.into_inner<u64>(move ran) == 0u64
+                assert blocking_counts() == (0u64, 0u64, 0u64)
+                assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.Acquire) == 1u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.Acquire) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_FAIL_OFF, std.sync.Ordering.Acquire) == 0u64
+            }
+        }
+    });
+    if !rtb_exited_zero(st_b) { rtb_eprint(rep_b) }
+    assert rtb_exited_zero(st_b)
+
+    // 3c. Full queue (counting reserved jobs): false, job not run, counters unchanged, no deferred demand.
+    let (st_c, rep_c) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+        pool_st(page + BLK_RESERVED_OFF, BLOCKING_QUEUE_CAP);
+        std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                let ok: bool = green_offload(|| -> () {
+                    ran.store(1u64, std.sync.Ordering.Release)
+                });
+                assert !ok && std.sync.Atomic.into_inner<u64>(move ran) == 0u64
+                assert blocking_counts() == (0u64, 0u64, 0u64)
+                assert pool_ld(page + BLK_RESERVED_OFF) == BLOCKING_QUEUE_CAP
+                assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.Acquire) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.Acquire) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_FAIL_OFF, std.sync.Ordering.Acquire) == 0u64
+            }
+        }
+        std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+        pool_st(page + BLK_RESERVED_OFF, 0u64);
+        std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    });
+    if !rtb_exited_zero(st_c) { rtb_eprint(rep_c) }
+    assert rtb_exited_zero(st_c)
+
+    // 3d. Failed worker start: false, job not run, counters unchanged, no deferred demand.
+    let (st_d, rep_d) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        std.rt.atomic_store_at<u64>(page + BLK_FAULT_SPAWN_OFF, 1u64, std.sync.Ordering.SeqCst);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                let ok: bool = green_offload(|| -> () {
+                    ran.store(1u64, std.sync.Ordering.Release)
+                });
+                assert !ok && std.sync.Atomic.into_inner<u64>(move ran) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_FAULT_SPAWN_OFF, std.sync.Ordering.Acquire) == 0u64
+                assert blocking_counts() == (0u64, 0u64, 0u64)
+                assert std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.Acquire) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.Acquire) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_FAIL_OFF, std.sync.Ordering.Acquire) == 0u64
+            }
+        }
+    });
+    if !rtb_exited_zero(st_d) { rtb_eprint(rep_d) }
+    assert rtb_exited_zero(st_d)
+}
+
+test "green_offload 4: 1000 hand-overs from 100 tasks run each once within cap and leave workers idle" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(15u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(32u64);
+        assert blocking_set_cap(8u64)
+        let hits_a: u64 = rtb_zero_buf(1000u64 * 8u64);
+        defer rt_free(hits_a)
+        let peak_tot = std.sync.Atomic.new<u64>(0u64);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let handles: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>();
+                for t in 0u64..100u64 {
+                    let h = fork {
+                        for k in 0u64..10u64 {
+                            let idx: u64 = t * 10u64 + k;
+                            let slot_a: u64 = hits_a + (idx << 3u64);
+                            let tries: u64 = 0u64;
+                            loop {
+                                let ok: bool = green_offload(|| -> () {
+                                    let _ = std.rt.atomic_fetch_add_at<u64>(slot_a, 1u64, std.sync.Ordering.SeqCst);
+                                    let cur_tot: u64 = std.rt.atomic_load_at<u64>(page + BLK_TOTAL_OFF, std.sync.Ordering.Acquire);
+                                    let p: u64 = peak_tot.load(std.sync.Ordering.Acquire);
+                                    if cur_tot > p { let _ = peak_tot.compare_exchange(p, cur_tot, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed) }
+                                });
+                                if ok { break }
+                                tries = tries + 1u64;
+                                if (tries & 15u64) == 15u64 {
+                                    let _ = try std.tasks.sleep(std.time.millis(1))
+                                } else {
+                                    let _ = green_yield()
+                                }
+                            }
+                        }
+                        1u64
+                    };
+                    handles.push_linear(move h)
+                }
+                for h in move handles {
+                    assert std.tasks.Task.join_ok(move h) == 1u64
+                }
+                // Wait briefly for all workers to settle idle.
+                let settled: bool = false;
+                for _ in 0u64..200u64 {
+                    let (tot, idle, q) = blocking_counts();
+                    if tot > 0u64 && tot <= 8u64 && idle == tot && q == 0u64 {
+                        settled = true;
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(2))
+                }
+                assert settled
+            }
+        }
+        let peak: u64 = std.sync.Atomic.into_inner<u64>(move peak_tot);
+        assert peak >= 1u64 && peak <= 8u64
+        for idx in 0u64..1000u64 {
+            assert std.rt.atomic_load_at<u64>(hits_a + (idx << 3u64), std.sync.Ordering.Acquire) == 1u64
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+test "green_offload 5: refuses immediately without queueing when all workers are busy at cap" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        assert blocking_set_cap(2u64)
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let entered = std.sync.Atomic.new<u64>(0u64);
+                let gate = std.sync.Atomic.new<u64>(0u64);
+                let t1 = fork {
+                    green_offload(|| -> () {
+                        let _ = entered.fetch_add(1u64, std.sync.Ordering.SeqCst);
+                        while gate.load(std.sync.Ordering.Acquire) == 0u64 { rtb_sleep_os_ms(1i64) }
+                    })
+                };
+                let t2 = fork {
+                    green_offload(|| -> () {
+                        let _ = entered.fetch_add(1u64, std.sync.Ordering.SeqCst);
+                        while gate.load(std.sync.Ordering.Acquire) == 0u64 { rtb_sleep_os_ms(1i64) }
+                    })
+                };
+                while entered.load(std.sync.Ordering.Acquire) < 2u64 {
+                    let _ = try std.tasks.sleep(std.time.millis(1))
+                }
+                let gen_before: u64 = std.rt.atomic_load_at<u64>(page + BLK_GEN_OFF, std.sync.Ordering.Acquire);
+                let ran3 = std.sync.Atomic.new<u64>(0u64);
+                let ok3: bool = green_offload(|| -> () {
+                    ran3.store(1u64, std.sync.Ordering.Release)
+                });
+                assert !ok3 && std.sync.Atomic.into_inner<u64>(move ran3) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_GEN_OFF, std.sync.Ordering.Acquire) == gen_before
+                assert blocking_counts() == (2u64, 0u64, 0u64)
+                assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.Acquire) == 0u64
+                gate.store(1u64, std.sync.Ordering.Release);
+                assert std.tasks.Task.join_ok(move t1)
+                assert std.tasks.Task.join_ok(move t2)
+                let _ = std.sync.Atomic.into_inner<u64>(move entered);
+                let _ = std.sync.Atomic.into_inner<u64>(move gate)
+            }
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+test "green_offload 6: cap 1 refuses inside OffPoolTasks and avoids hang behind worker waiting on caller" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let _ = rtb_seed_budget(16u64);
+        assert blocking_set_cap(1u64)
+
+        // 6a. An OffPoolTasks job enters GreenTasks and calls green_offload -> false, finishes cleanly.
+        let ran_a = std.sync.Atomic.new<u64>(0u64);
+        let got_a: u64 = provide { std.rt.OffPoolTasks } {
+            scope {
+                let t = fork {
+                    provide { std.tasks.GreenTasks } {
+                        scope {
+                            assert green_on_carrier()
+                            let ok: bool = green_offload(|| -> () {
+                                ran_a.store(1u64, std.sync.Ordering.Release)
+                            });
+                            assert !ok
+                            7u64
+                        }
+                    }
+                };
+                std.tasks.Task.join_ok(move t)
+            }
+        };
+        assert got_a == 7u64 && std.sync.Atomic.into_inner<u64>(move ran_a) == 0u64
+
+        // 6b. Cap 1: the sole blocking worker waits on a channel that the carrier sends after green_offload.
+        let ch = std.sync.Channel.new<u64>(1u64);
+        let started = std.sync.Atomic.new<u64>(0u64);
+        let ran_b = std.sync.Atomic.new<u64>(0u64);
+        let got_b: u64 = provide { std.rt.OffPoolTasks } {
+            scope {
+                let w = fork {
+                    started.store(1u64, std.sync.Ordering.Release);
+                    try { ch.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+                };
+                while started.load(std.sync.Ordering.Acquire) == 0u64 { pool_yield() }
+                provide { std.tasks.GreenTasks } {
+                    scope {
+                        assert green_on_carrier()
+                        let ok: bool = green_offload(|| -> () {
+                            ran_b.store(1u64, std.sync.Ordering.Release)
+                        });
+                        assert !ok
+                        let _ = ch.send(42u64)
+                    }
+                }
+                std.tasks.Task.join_ok(move w)
+            }
+        };
+        std.sync.Channel.release(move ch);
+        assert got_b == 42u64 && std.sync.Atomic.into_inner<u64>(move ran_b) == 0u64
+        let _ = std.sync.Atomic.into_inner<u64>(move started)
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+test "green_offload 7: reclaims unrun job at claim deadline when starting worker dies despite repeated completion wakes, busy sibling, or frozen clock" {
+    if !rtb_green_ok() { return }
+
+    // 7a. Busy sibling continuously wakes all completion words every 1.5 ms until done.
+    //     If each wake reset the 10 ms claim deadline, green_offload would never return before alarm.
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        std.rt.atomic_store_at<u64>(page + BLK_FAULT_INIT_OFF, 1u64, std.sync.Ordering.SeqCst);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let done = std.sync.Atomic.new<u64>(0u64);
+                let sib_ticks = std.sync.Atomic.new<u64>(0u64);
+                let wake_count = std.sync.Atomic.new<u64>(0u64);
+                let job_ran = std.sync.Atomic.new<u64>(0u64);
+                let sib = fork {
+                    let next_wake: u64 = std.rt.monotonic_ns() + 1_500_000u64;
+                    while done.load(std.sync.Ordering.Acquire) == 0u64 {
+                        let _ = sib_ticks.fetch_add(1u64, std.sync.Ordering.Relaxed);
+                        let now: u64 = std.rt.monotonic_ns();
+                        if now >= next_wake {
+                            rtb_wake_all_comp_words(page);
+                            let _ = wake_count.fetch_add(1u64, std.sync.Ordering.Release);
+                            next_wake = now + 1_500_000u64
+                        }
+                        let _ = green_yield()
+                    }
+                    1u64
+                };
+                let t0: u64 = std.rt.monotonic_ns();
+                let ok: bool = green_offload(|| -> () {
+                    job_ran.store(1u64, std.sync.Ordering.Release)
+                });
+                let dt: u64 = std.rt.monotonic_ns() - t0;
+                done.store(1u64, std.sync.Ordering.Release);
+                assert std.tasks.Task.join_ok(move sib) == 1u64
+                assert !ok
+                assert std.sync.Atomic.into_inner<u64>(move job_ran) == 0u64
+                assert std.sync.Atomic.into_inner<u64>(move wake_count) >= 4u64
+                assert std.sync.Atomic.into_inner<u64>(move sib_ticks) >= 5u64
+                assert dt >= GREEN_OFFLOAD_CLAIM_NS && dt < 2_000_000_000u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_QUEUED_OFF, std.sync.Ordering.Acquire) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.Acquire) == 0u64
+                let _ = std.sync.Atomic.into_inner<u64>(move done)
+            }
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+
+    // 7b. Idle carrier whose raw clock is behind/frozen relative to GSCHED_CLOCK_NOW:
+    //     init fault still reclaims after 10 ms via carrier clock + unchanged-seq expiry,
+    //     and a real worker that runs past 10 ms (failed unlink) still completes normally.
+    let (st_b, rep_b) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let sched: u64 = green_active_sched();
+                assert sched != 0u64
+                let floor: u64 = std.rt.monotonic_ns() + 3_600_000_000_000u64;
+                rt_store_u64(sched, GSCHED_CLOCK_NOW, floor);
+                rt_store_u64(sched, GSCHED_CLOCK_RAW, std.u64.MAX);
+                std.rt.atomic_store_at<u64>(page + BLK_FAULT_INIT_OFF, 1u64, std.sync.Ordering.SeqCst);
+                let ran_fail = std.sync.Atomic.new<u64>(0u64);
+                let ok_fail: bool = green_offload(|| -> () {
+                    ran_fail.store(1u64, std.sync.Ordering.Release)
+                });
+                assert !ok_fail && std.sync.Atomic.into_inner<u64>(move ran_fail) == 0u64
+                assert rt_load_u64(sched, GSCHED_CLOCK_NOW) >= floor + GREEN_OFFLOAD_CLAIM_NS
+                assert std.rt.atomic_load_at<u64>(page + BLK_QUEUED_OFF, std.sync.Ordering.Acquire) == 0u64
+
+                // Real worker running > 10 ms: claim timer expires, unlink fails, caller waits for completion.
+                let ran_slow = std.sync.Atomic.new<u64>(0u64);
+                let ok_slow: bool = green_offload(|| -> () {
+                    rtb_sleep_os_ms(25i64);
+                    ran_slow.store(1u64, std.sync.Ordering.Release)
+                });
+                assert ok_slow && std.sync.Atomic.into_inner<u64>(move ran_slow) == 1u64
+            }
+        }
+    });
+    if !rtb_exited_zero(st_b) { rtb_eprint(rep_b) }
+    assert rtb_exited_zero(st_b)
+}
+
+test "green_offload 8: worker paused between live decrement and wake is safe after carrier exits and unmaps slabs" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        let hook: u64 = rtb_zero_buf(16u64);
+        defer rt_free(hook)
+        let ran_cell: u64 = rtb_zero_buf(8u64);
+        defer rt_free(ran_cell)
+        std.rt.atomic_store_at<u64>(page + BLK_FAULT_WAKE_HOOK_OFF, hook, std.sync.Ordering.SeqCst);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let caller_done = std.sync.Atomic.new<u64>(0u64);
+                let task_a = fork {
+                    assert rtb_run_one_offload_frame(ran_cell)
+                    caller_done.store(1u64, std.sync.Ordering.Release);
+                    1u64
+                };
+                // Wait until the worker decremented `live` and paused right before waking the completion word.
+                while std.rt.atomic_load_at<u64>(hook, std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = try std.tasks.sleep(std.time.millis(1))
+                }
+                std.rt.atomic_store_at<u64>(page + BLK_FAULT_WAKE_HOOK_OFF, 0u64, std.sync.Ordering.SeqCst);
+                // Wake Task A early so it returns from `green_offload` and exits completely while worker is still paused.
+                rtb_wake_all_comp_words(page);
+                assert std.tasks.Task.join_ok(move task_a) == 1u64
+                assert std.sync.Atomic.into_inner<u64>(move caller_done) == 1u64
+            }
+        }
+        // Outermost carrier has exited and unmapped Task A's stack slab; any dereference of `live`
+        // inside `blocking_wake_green_at` would now SIGSEGV.
+        assert !green_on_carrier()
+        std.rt.atomic_store_at<u64>(hook + 8u64, 1u64, std.sync.Ordering.Release);
+        while std.rt.atomic_load_at<u64>(hook, std.sync.Ordering.Acquire) < 2u64 {
+            rtb_sleep_os_ms(1i64)
+        }
+        let settled: bool = false;
+        for _ in 0u64..200u64 {
+            if blocking_counts() == (1u64, 1u64, 0u64) {
+                settled = true;
+                break
+            }
+            rtb_sleep_os_ms(1i64)
+        }
+        assert settled
+        assert std.rt.atomic_load_at<u64>(ran_cell, std.sync.Ordering.Acquire) == 1u64
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+test "green_offload 9: waits past trap bit while live is 1, raises recorded trap in caller, and wakes on no-node worker recovery" {
+    if !rtb_green_ok() { return }
+
+    // 9a & 9c: pause after trap bit is published while count is still 1; and no-node blocking_worker_recover wakes caller.
+    let (st_ac, rep_ac) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                // 9a. Trap bit published with LIVE_COUNT still 1 -> caller must keep waiting.
+                let live_a: u64 = rtb_zero_buf(8u64);
+                defer rt_free(live_a)
+                std.rt.atomic_store_at<u64>(live_a, 1u64, std.sync.Ordering.SeqCst);
+                let done_a = std.sync.Atomic.new<u64>(0u64);
+                let waiter_a = fork {
+                    let ok: bool = green_offload_wait(page, live_a, 0u64, 0u64, true);
+                    done_a.store(if ok { 1u64 } else { 2u64 }, std.sync.Ordering.Release);
+                    1u64
+                };
+                let _ = green_yield();
+                let _ = green_yield();
+                std.rt.atomic_store_at<u64>(
+                    live_a,
+                    1u64 | (TRAP_BOUNDS_CHECK.to_u64() << LIVE_TRAP_SHIFT),
+                    std.sync.Ordering.SeqCst,
+                );
+                blocking_wake_green_at(page, live_a);
+                let _ = try std.tasks.sleep(std.time.millis(15));
+                assert done_a.load(std.sync.Ordering.Acquire) == 0u64
+                let _ = live_done_trap(live_a, TRAP_BOUNDS_CHECK);
+                blocking_wake_green_at(page, live_a);
+                assert std.tasks.Task.join_ok(move waiter_a) == 1u64
+                assert std.sync.Atomic.into_inner<u64>(move done_a) == 1u64
+
+                // 9c. blocking_worker_recover with heap == 0 (no heap node) wakes caller.
+                let live_c: u64 = rtb_zero_buf(8u64);
+                defer rt_free(live_c)
+                std.rt.atomic_store_at<u64>(live_c, 1u64, std.sync.Ordering.SeqCst);
+                let rctx: u64 = rtb_zero_buf(24u64);
+                defer rt_free(rctx)
+                std.rt.atomic_store_at<u64>(rctx, page, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(rctx + 8u64, live_c, std.sync.Ordering.Release);
+                let done_c = std.sync.Atomic.new<u64>(0u64);
+                let waiter_c = fork {
+                    let ok: bool = green_offload_wait(page, live_c, 0u64, 0u64, true);
+                    done_c.store(if ok { 1u64 } else { 2u64 }, std.sync.Ordering.Release);
+                    1u64
+                };
+                if false { let _ = rtb_test_recover_entry(0u64); () }
+                let fp: u64 = provide { RtbThreadSym } { std.ffi.CFn.raw(RtbThreadSym.recover_entry()) };
+                let tid: u64 = 0u64;
+                assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(fp), thread_ptr(rctx)) } == 0i32
+                assert std.tasks.Task.join_ok(move waiter_c) == 1u64
+                assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+                assert std.sync.Atomic.into_inner<u64>(move done_c) == 1u64
+                assert std.rt.atomic_load_at<u64>(rctx + 16u64, std.sync.Ordering.Acquire) == 1u64
+                assert (std.rt.atomic_load_at<u64>(live_c, std.sync.Ordering.Acquire) & LIVE_COUNT) == 0u64
+                assert live_trap_code(live_c) == TRAP_BOUNDS_CHECK
+            }
+        }
+    });
+    if !rtb_exited_zero(st_ac) { rtb_eprint(rep_ac) }
+    assert rtb_exited_zero(st_ac)
+
+    // 9b. A recorded trap status on `live` is raised in the caller when count hits zero.
+    let (st_b, rep_b) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let live_b: u64 = rtb_zero_buf(8u64);
+                std.rt.atomic_store_at<u64>(live_b, 1u64, std.sync.Ordering.SeqCst);
+                let _fin = fork {
+                    let _ = try std.tasks.sleep(std.time.millis(5));
+                    let _ = live_done_trap(live_b, TRAP_BOUNDS_CHECK);
+                    blocking_wake_green_at(page, live_b);
+                    1u64
+                };
+                let _ = green_offload_wait_and_check(page, live_b, 0u64, 0u64, true);
+                let _ = std.tasks.Task.join_ok(move _fin);
+                rtb_child_fail(77i32)
+            }
+        }
+    });
+    assert (st_b & 127i32) == 0i32 && ((st_b >> 8i32) & 255i32) == 101i32
+    assert rep_b.contains("blood trap: bounds_check")
+}
+
+test "green_offload 10: trap inside offloaded job ends child process with usual trap report" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(5u32);
+        rtb_child_fresh_rt();
+        let _ = rtb_seed_budget(16u64);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let _ = green_offload(|| -> () {
+                    rt_trap(TRAP_BOUNDS_CHECK, 0u64)
+                });
+                rtb_child_fail(78i32)
+            }
+        }
+    });
+    assert (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 101i32
+    assert report.contains("blood trap: bounds_check")
+}
+
+test "green_offload 11: two carriers hand over at once on separate threads" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(10u32);
+        rtb_child_fresh_rt();
+        let _ = rtb_seed_budget(16u64);
+        let ctx: u64 = rtb_zero_buf(32u64);
+        defer rt_free(ctx)
+        if false { let _ = rtb_test_second_carrier_entry(0u64); () }
+        let fp: u64 = provide { RtbThreadSym } { std.ffi.CFn.raw(RtbThreadSym.second_carrier_entry()) };
+        let tid: u64 = 0u64;
+        assert provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(fp), thread_ptr(ctx)) } == 0i32
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let my_tid: u64 = pool_tid();
+                let _ = std.rt.atomic_fetch_add_at<u64>(ctx, 1u64, std.sync.Ordering.SeqCst);
+                while std.rt.atomic_load_at<u64>(ctx, std.sync.Ordering.Acquire) < 2u64 {
+                    let _ = try std.tasks.sleep(std.time.millis(1))
+                }
+                std.rt.atomic_store_at<u64>(ctx + 8u64, 1u64, std.sync.Ordering.Release);
+                for i in 0u64..10u64 {
+                    let job_tid = std.sync.Atomic.new<u64>(0u64);
+                    let delay: i64 = if i == 0u64 { 15i64 } else { 0i64 };
+                    let ok: bool = green_offload(|| -> () {
+                        job_tid.store(pool_tid(), std.sync.Ordering.Release);
+                        if delay > 0i64 { rtb_sleep_os_ms(delay) }
+                    });
+                    let after_tid: u64 = pool_tid();
+                    let jtid: u64 = std.sync.Atomic.into_inner<u64>(move job_tid);
+                    assert ok && after_tid == my_tid && jtid != 0u64 && jtid != my_tid
+                }
+            }
+        }
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) } == 0i32
+        assert std.rt.atomic_load_at<u64>(ctx + 16u64, std.sync.Ordering.Acquire) == 10u64
+        assert std.rt.atomic_load_at<u64>(ctx + 24u64, std.sync.Ordering.Acquire) == 0u64
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+test "green_offload 12: forked child from carrier root with warm idle worker returns false and resolves directly" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(10u32);
+        rtb_child_fresh_rt();
+        let _ = rtb_seed_budget(16u64);
+        provide { std.tasks.GreenTasks, std.sys.Dns.Live } {
+            scope {
+                // Warm one blocking worker and wait until it is idle.
+                let warmed = std.sync.Atomic.new<u64>(0u64);
+                assert green_offload(|| -> () { warmed.store(1u64, std.sync.Ordering.Release) })
+                assert std.sync.Atomic.into_inner<u64>(move warmed) == 1u64
+                let idle_seen: bool = false;
+                for _ in 0u64..200u64 {
+                    if blocking_counts() == (1u64, 1u64, 0u64) {
+                        idle_seen = true;
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(2))
+                }
+                assert idle_seen
+
+                // Fork directly from the carrier root; child must refuse hand-over and run directly.
+                let cst: i32 = provide { std.test.TrapChild } {
+                    try {
+                        std.test.run_child(|| -> () {
+                            rtb_alarm(3u32);
+                            assert green_on_carrier()
+                            let child_ran = std.sync.Atomic.new<u64>(0u64);
+                            let off: bool = green_offload(|| -> () {
+                                child_ran.store(1u64, std.sync.Ordering.Release)
+                            });
+                            assert !off && std.sync.Atomic.into_inner<u64>(move child_ran) == 0u64
+                            let addrs: Vec<str> = provide { std.sys.Dns.Live } {
+                                try { std.sys.Dns.resolve("127.0.0.1")? } catch { _ => Vec.new<str>() }
+                            };
+                            assert addrs == ["127.0.0.1"]
+                        })?
+                    } catch { std.os.Errno { .. } => -1i32 }
+                };
+                assert rtb_exited_zero(cst)
+
+                // Parent's warm worker still accepts hand-overs cleanly.
+                let after = std.sync.Atomic.new<u64>(0u64);
+                assert green_offload(|| -> () { after.store(1u64, std.sync.Ordering.Release) })
+                assert std.sync.Atomic.into_inner<u64>(move after) == 1u64
+            }
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+
+    // 12b. Copied timed handover in a forked child with BLK_LOCK_OFF held over fork:
+    //      the copied waiter wakes at the 10 ms claim deadline, sees POOL_BORN_PID_OFF mismatch,
+    //      skips BLK_LOCK_OFF and leaves the job unrun, so an unrelated 30 ms child timer finishes.
+    let (st2, rep2) = rtb_green_child_report(|| -> () {
+        rtb_alarm(10u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        std.rt.atomic_store_at<u64>(page + BLK_FAULT_INIT_OFF, 1u64, std.sync.Ordering.SeqCst);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let sib_ran = std.sync.Atomic.new<u64>(0u64);
+                let sib = fork {
+                    green_offload(|| -> () {
+                        sib_ran.store(1u64, std.sync.Ordering.Release)
+                    })
+                };
+                // Yield until the sibling has admitted its node, the init-fault worker has exited,
+                // and the sibling is parked in the 10 ms claim phase.
+                while std.rt.atomic_load_at<u64>(page + BLK_QUEUED_OFF, std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = green_yield()
+                }
+                let cst2: i32 = provide { std.test.TrapChild } {
+                    try {
+                        std.test.run_child(|| -> () {
+                            rtb_alarm(3u32);
+                            // Simulate BLK_LOCK_OFF held by another parent thread across fork().
+                            std.rt.atomic_store_at<u32>(page + BLK_LOCK_OFF, 1u32, std.sync.Ordering.SeqCst);
+                            pool_st(page + BLK_OWNER_OFF, 0xDEADu64);
+                            // Wait past the 10 ms claim deadline on an unrelated green timer so the
+                            // copied waiter wakes and runs its reclaim check.
+                            let sleep_w = GreenOffloadLive { val: 0u64 };
+                            let sleep_a: u64 = green_offload_live_addr(sleep_w);
+                            park_point(sleep_a, 0u32, std.Option.Some(30_000_000u64));
+                            let _ = std.u64.black_box(sleep_a);
+                            if sib_ran.load(std.sync.Ordering.Acquire) != 0u64 { rtb_child_fail(61i32) }
+                            if std.rt.atomic_load_at<u32>(page + BLK_LOCK_OFF, std.sync.Ordering.Acquire) != 1u32 {
+                                rtb_child_fail(62i32)
+                            }
+                            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0i32) }
+                        })?
+                    } catch { std.os.Errno { .. } => -1i32 }
+                };
+                assert cst2 == 0i32
+                // Unlocked + deferred variant: a copied parent green job must never be started by a
+                // deferred-worker retry or a fresh `blocking_fork` in the child
+                // (`BLK_GREEN_QUEUED_OFF != 0 && POOL_BORN_PID_OFF != child_pid`).
+                let cst3: i32 = provide { std.test.TrapChild } {
+                    try {
+                        std.test.run_child(|| -> () {
+                            rtb_alarm(3u32);
+                            std.rt.atomic_store_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, 1u64, std.sync.Ordering.SeqCst);
+                            std.rt.atomic_store_at<u64>(page + BLK_SPAWN_RETRY_NS_OFF, 0u64, std.sync.Ordering.SeqCst);
+                            std.rt.atomic_store_at<u64>(page + BLK_SPAWN_BACKOFF_OFF, POOL_SPAWN_BACKOFF_MIN_NS, std.sync.Ordering.SeqCst);
+                            blocking_wake_capacity_at(page);
+                            let sleep_w = GreenOffloadLive { val: 0u64 };
+                            let sleep_a: u64 = green_offload_live_addr(sleep_w);
+                            park_point(sleep_a, 0u32, std.Option.Some(30_000_000u64));
+                            let _ = std.u64.black_box(sleep_a);
+                            if sib_ran.load(std.sync.Ordering.Acquire) != 0u64 { rtb_child_fail(63i32) }
+                            // `blocking_fork` off-carrier must also refuse `.Overloaded` without
+                            // starting a worker that would pop the copied parent green job.
+                            tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+                            let fork_res = blocking_fork(0u64, 0u64, 0u64, 0u64);
+                            if !(fork_res is .Err(.Overloaded)) { rtb_child_fail(64i32) }
+                            if std.rt.atomic_load_at<u64>(page + BLK_GREEN_QUEUED_OFF, std.sync.Ordering.Acquire) != 1u64 {
+                                rtb_child_fail(65i32)
+                            }
+                            if sib_ran.load(std.sync.Ordering.Acquire) != 0u64 { rtb_child_fail(66i32) }
+                            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0i32) }
+                        })?
+                    } catch { std.os.Errno { .. } => -1i32 }
+                };
+                assert cst3 == 0i32
+                assert !std.tasks.Task.join_ok(move sib)
+                assert std.sync.Atomic.into_inner<u64>(move sib_ran) == 0u64
+                assert std.rt.atomic_load_at<u64>(page + BLK_GREEN_QUEUED_OFF, std.sync.Ordering.Acquire) == 0u64
+            }
+        }
+    });
+    if !rtb_exited_zero(st2) { rtb_eprint(rep2) }
+    assert rtb_exited_zero(st2)
+}
+
+test "OffPoolTasks: forked child starts budget-deferred worker once a unit comes free" {
+    if std.os.target_os() >= 2u8 { return }
+    let (st_outer, rep_outer) = rtb_green_child_report(|| -> () {
+        rtb_alarm(6u32);
+        rtb_child_fresh_rt();
+        // Budget 3 allows 2 worker units; hold 1 unit in the parent before fork so the child
+        // starts with exactly 1 unit free and an inherited `POOL_BORN_PID_OFF != child_pid`.
+        let page: u64 = rtb_seed_budget(3u64);
+        let parent_pid: u64 = std.os.current_pid().to_u64();
+        assert std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) == parent_pid
+        assert shared_budget_try_reserve(page)
+        let cst: i32 = provide { std.test.TrapChild } {
+            try {
+                std.test.run_child(|| -> () {
+                    rtb_alarm(4u32);
+                    if std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) != parent_pid {
+                        rtb_child_fail(70i32)
+                    }
+                    if parent_pid == std.os.current_pid().to_u64() { rtb_child_fail(71i32) }
+                    let a_started = std.sync.Atomic.new<u64>(0u64);
+                    let b_done = std.sync.WaitFlag.new();
+                    provide { std.rt.OffPoolTasks } {
+                        scope {
+                            // Job A takes the sole remaining unit and waits for Job B.
+                            let ha = fork {
+                                a_started.store(1u64, std.sync.Ordering.Release);
+                                if !b_done.wait_timeout(2_500_000_000u64) { rtb_child_fail(72i32) }
+                            };
+                            while a_started.load(std.sync.Ordering.Acquire) == 0u64 {
+                                rtb_sleep_os_ms(1i64)
+                            }
+                            // Job B queues with a deferred worker (budget full: used == 2 of 2).
+                            let hb = fork {
+                                b_done.notify_all()
+                            };
+                            while std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.Acquire) == 0u64 {
+                                rtb_sleep_os_ms(1i64)
+                            }
+                            // Release the held unit and wake capacity: B's deferred worker MUST start
+                            // without waiting for inline help from join.
+                            pool_budget_release(page, 1u64);
+                            blocking_wake_capacity_at(page);
+                            if !b_done.wait_timeout(2_000_000_000u64) { rtb_child_fail(73i32) }
+                            std.tasks.Task.join_ok(move ha);
+                            std.tasks.Task.join_ok(move hb)
+                        }
+                    }
+                    std.sync.WaitFlag.close(move b_done);
+                    let _ = std.sync.Atomic.into_inner<u64>(move a_started);
+                    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0i32) }
+                })?
+            } catch { std.os.Errno { .. } => -1i32 }
+        };
+        assert rtb_exited_zero(cst)
+    });
+    if !rtb_exited_zero(st_outer) { rtb_eprint(rep_outer) }
+    assert rtb_exited_zero(st_outer)
+}
+
+test "green_offload 13: Dns.Live.resolve handles localhost, numeric hosts, busy fallback, and InvalidHost on a carrier" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(10u32);
+        rtb_child_fresh_rt();
+        let _ = rtb_seed_budget(16u64);
+        assert blocking_set_cap(1u64)
+        provide { std.tasks.GreenTasks, std.sys.Dns.Live } {
+            scope {
+                assert green_on_carrier()
+                let v4: Vec<str> = try { std.sys.Dns.resolve("127.0.0.1")? } catch { _ => Vec.new<str>() };
+                assert v4 == ["127.0.0.1"]
+                let v6: Vec<str> = try { std.sys.Dns.resolve("::1")? } catch { _ => Vec.new<str>() };
+                assert v6 == ["::1"]
+                let loc: Vec<str> = try { std.sys.Dns.resolve("localhost")? } catch { _ => Vec.new<str>() };
+                assert loc.len() >= 1u64
+                let has_loopback: bool = false;
+                for a in loc {
+                    if a == "127.0.0.1" || a == "::1" { has_loopback = true }
+                }
+                assert has_loopback
+                // Confirms at least one lookup actually offloaded onto the blocking worker pool.
+                assert blocking_counts().0 >= 1u64
+
+                let bad_ok: bool = try {
+                    let _ = std.sys.Dns.resolve("bad host")?;
+                    false
+                } catch {
+                    std.sys.DnsError.InvalidHost { host } => host == "bad host",
+                    _ => false,
+                };
+                assert bad_ok
+
+                // With the sole worker held busy at cap 1, Dns.Live.resolve falls back to direct and succeeds.
+                let entered = std.sync.Atomic.new<u64>(0u64);
+                let gate = std.sync.Atomic.new<u64>(0u64);
+                let busy = fork {
+                    green_offload(|| -> () {
+                        entered.store(1u64, std.sync.Ordering.Release);
+                        while gate.load(std.sync.Ordering.Acquire) == 0u64 { rtb_sleep_os_ms(1i64) }
+                    })
+                };
+                while entered.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let _ = try std.tasks.sleep(std.time.millis(1))
+                }
+                let direct_v4: Vec<str> = try { std.sys.Dns.resolve("127.0.0.1")? } catch { _ => Vec.new<str>() };
+                assert direct_v4 == ["127.0.0.1"]
+                gate.store(1u64, std.sync.Ordering.Release);
+                assert std.tasks.Task.join_ok(move busy)
+                let _ = std.sync.Atomic.into_inner<u64>(move entered);
+                let _ = std.sync.Atomic.into_inner<u64>(move gate)
+            }
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+/// Thread-pinned wrapper used by Test 15 to record the private crossing-check gap.
+priv struct RtbPinnedCapture {
+    priv val: u64,
+    priv _pin: std.Pinned,
+}
+
+test "green_offload 15: compile-only crossing check records std.Pinned capture accepted by private offload" {
+    // `std.tasks.Tasks.fork` refuses capturing `RtbPinnedCapture` (contains `std.Pinned`, which is
+    // `!Portable` and `!Shareable`). Because `green_offload` is a private runtime entry built on
+    // `rt_job_parts_fn`, the compiler does not run the `Tasks.fork` crossing check on its closure;
+    // this test records that gap so a public offload API (issue #10 step 5) must add the crossing
+    // check before being exposed.
+    let pinned = RtbPinnedCapture { val: 123u64, _pin: std.Pinned {} };
+    assert !green_on_carrier()
+    let ok: bool = green_offload(|| -> () {
+        let _ = std.u64.black_box(pinned.val)
+    });
+    assert !ok && pinned.val == 123u64
+}
+
+/// Helper for forked-child `OffPoolTasks` deferred-worker regression tests.
+/// `mode`: `0` = fresh idle page, `1` = parent ran one `OffPoolTasks` job whose worker exited before
+/// fork, `2` = parent called `blocking_reserve_at` (leaving `BLK_RESERVED_OFF == 1`) before fork.
+priv fn rtb_fork_deferred_probe(mode: u64) -> i32 {
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(28u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(2u64);
+        if mode == 1u64 {
+            provide { std.rt.OffPoolTasks } {
+                scope { let j = fork { rtb_sleep_os_ms(1i64) }; std.tasks.Task.join_ok(move j) }
+            }
+            for _ in 0u64..1000u64 {
+                if blocking_counts() == (0u64, 0u64, 0u64) { break }
+                rtb_sleep_os_ms(10i64)
+            }
+            if blocking_counts() != (0u64, 0u64, 0u64) { rtb_child_fail(40i32) }
+        } else if mode == 2u64 {
+            // Simulate another parent thread paused just after `blocking_reserve_at` before linking.
+            if !blocking_reserve_at(page) { rtb_child_fail(44i32) }
+        }
+        let cst: i32 = provide { std.test.TrapChild } {
+            try {
+                std.test.run_child(|| -> () {
+                    rtb_alarm(12u32);
+                    let gate = std.sync.Atomic.new<u64>(0u64);
+                    let ran = std.sync.Atomic.new<u64>(0u64);
+                    provide { std.rt.OffPoolTasks } {
+                        scope {
+                            let a = fork {
+                                while gate.load(std.sync.Ordering.Acquire) == 0u64 { rtb_sleep_os_ms(1i64) }
+                            };
+                            for _ in 0u64..3000u64 {
+                                if blocking_counts() == (1u64, 0u64, 0u64) { break }
+                                rtb_sleep_os_ms(1i64)
+                            }
+                            if blocking_counts() != (1u64, 0u64, 0u64) { rtb_child_fail(43i32) }
+                            let b = fork { ran.store(1u64, std.sync.Ordering.Release) };
+                            if blocking_counts() != (1u64, 0u64, 1u64) { rtb_child_fail(41i32) }
+                            std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 3u64, std.sync.Ordering.SeqCst);
+                            // Only ordinary std waits from here, as a channel receive would do.
+                            let w = rt_alloc(64u64);
+                            std.rt.atomic_store_at<u32>(w, 0u32, std.sync.Ordering.SeqCst);
+                            for _ in 0u64..5u64 {
+                                park_point(w, 0u32, std.Option.Some(1_000_000_000u64));
+                                if ran.load(std.sync.Ordering.Acquire) != 0u64 { break }
+                            }
+                            let ok: bool = ran.load(std.sync.Ordering.Acquire) == 1u64;
+                            gate.store(1u64, std.sync.Ordering.Release);
+                            std.tasks.Task.join_ok(move a);
+                            std.tasks.Task.join_ok(move b);
+                            rt_free(w);
+                            if !ok { rtb_child_fail(42i32) }
+                        }
+                    }
+                    let _ = std.sync.Atomic.into_inner<u64>(move gate);
+                    let _ = std.sync.Atomic.into_inner<u64>(move ran)
+                })?
+            } catch { std.os.Errno { .. } => -1i32 }
+        };
+        assert cst == 0i32
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    st
+}
+
+test "OffPoolTasks: forked child starts owed worker on fresh page via park_point retry" {
+    if !rtb_green_ok() { return }
+    assert rtb_exited_zero(rtb_fork_deferred_probe(0u64))
+}
+
+test "OffPoolTasks: forked child starts owed worker after parent used OffPoolTasks before fork" {
+    if !rtb_green_ok() { return }
+    assert rtb_exited_zero(rtb_fork_deferred_probe(1u64))
+}
+
+test "OffPoolTasks: forked child starts owed worker when parent paused after blocking_reserve_at" {
+    if !rtb_green_ok() { return }
+    assert rtb_exited_zero(rtb_fork_deferred_probe(2u64))
+}
+
 namespace std;
