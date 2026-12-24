@@ -904,7 +904,7 @@ priv fn sv_popcount(x: u64) -> u64 {
     n
 }
 
-priv fn sv_serve_every_carrier(ls: ServeListeners, limit: u64, n: SvCount, seen_mask: std.sync.Atomic<u64>, over_limit: std.sync.Atomic<u64>, server: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks, std.sys.Net } {
+priv fn sv_serve_every_carrier(ls: std.sys.Listeners, limit: u64, n: SvCount, seen_mask: std.sync.Atomic<u64>, over_limit: std.sync.Atomic<u64>, server: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks, std.sys.Net } {
     let port = ls.port
     scope {
         let cs = [fork {
@@ -1086,6 +1086,8 @@ priv struct SvModeState {
     priv sets: std.sync.Atomic<u64>,
     /// The descriptor that `native_fd` denies, or -1.
     priv hidden: std.sync.Atomic<i32>,
+    /// 1-based `set_nonblocking(..., true)` call index to fail with `EINVAL`, or 0 for none.
+    priv fail_at: std.sync.Atomic<u64>,
 }
 
 priv fn sv_mode_hidden(state: std.sync.Shared<SvModeState>) -> i32 {
@@ -1095,7 +1097,12 @@ priv fn sv_mode_hidden(state: std.sync.Shared<SvModeState>) -> i32 {
 priv layer SvModeNet(move state: std.sync.Shared<SvModeState>): std.sys.Net needs { std.sys.Net } {
     fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
         if on {
-            std.sync.Shared.with<SvModeState, ()>(state, |st: SvModeState| -> () { let _ = st.sets.fetch_add(1u64, std.sync.Ordering.AcqRel) })
+            let should_fail = std.sync.Shared.with<SvModeState, bool>(state, |st: SvModeState| -> bool {
+                let n = st.sets.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                let f = st.fail_at.load(std.sync.Ordering.Acquire)
+                f != 0u64 && n == f
+            })
+            if should_fail { fail std.sys.io_of(std.os.EINVAL, "sv_mode_fault") }
         }
         std.sys.Net.set_nonblocking(fd, on)?
     }
@@ -1107,7 +1114,7 @@ priv layer SvModeNet(move state: std.sync.Shared<SvModeState>): std.sys.Net need
 }
 
 /// The descriptor in slot `k`, or -1.
-priv fn sv_slot_raw(ls: ServeListeners, k: u64) -> i32 {
+priv fn sv_slot_raw(ls: std.sys.Listeners, k: u64) -> i32 {
     let slots: [std.sync.Mutex<Option<std.os.Fd>>] = ls.slots.view_linear()
     let raw = slots[k].try_with { mut l =>
         match l {
@@ -1135,6 +1142,7 @@ priv fn sv_serve_modes(hide: bool) -> (u64, u64, u64, bool) needs { std.tasks.Ta
     let state = std.sync.Shared.new<SvModeState>(SvModeState {
         sets: std.sync.Atomic.new(0u64),
         hidden: std.sync.Atomic.new(if hide { raw1 } else { -1i32 }),
+        fail_at: std.sync.Atomic.new(0u64),
     })
     defer std.sync.Shared.release<SvModeState>(move state)
     let answered = std.sync.Atomic.new(0u64)
@@ -2189,5 +2197,476 @@ test "serve: GreenTasks at budget 2, lowered-width recovery, busy pool, and smal
         assert st_bs == 0i32 && cli_bs && p_bs != 0u16
         let (st_be, cli_be, p_be) = sv_run_budget_child(9u64, 16u64, 2u64, 1_000_000_000i64)?
         assert st_be == 0i32 && cli_be && p_be != 0u16
+    }
+}
+
+/// Connects `n` TCP clients to `port` and sends a distinct 1-byte payload on each before returning
+/// their open handles (so all `n` sit in the kernel listen backlog before `serve` starts).
+priv fn sv_preconnect(port: u16, n: u64) -> Vec<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    let conns: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let addr = std.sys.SocketAddr.localhost(port)
+    for i in 0u64..n {
+        let res: Result<std.os.Fd, std.sys.IoError> = try {
+            let c = std.sys.Net.connect(addr, .None)?
+            let b: [u8; 1] = [(i + 11u64).to_u8()]
+            let send_err: Option<std.sys.IoError> = try {
+                std.sys.Net.send(c, b[..])?
+                Option.None
+            } catch { e => Option.Some(e) }
+            if send_err is .Some(e) {
+                std.sys.Net.close_quiet(move c)
+                fail e
+            }
+            Result.Ok(move c)
+        } catch { e => Result.Err(e) }
+        match move res {
+            .Ok(c) => conns.push_linear(move c),
+            .Err(e) => {
+                for old in move conns { std.sys.Net.close_quiet(move old) }
+                fail e
+            },
+        }
+    }
+    conns
+}
+
+/// Reads and checks the 1-byte echo from every pre-connected socket in `conns` and closes them all.
+priv fn sv_finish_preconnected(move conns: Vec<std.os.Fd>) -> u64 needs { std.sys.Net } {
+    let ok: u64 = 0u64
+    let idx: u64 = 0u64
+    for c in move conns {
+        let want: u8 = (idx + 11u64).to_u8()
+        let buf = std.bytes.Bytes.new()
+        let got: bool = try {
+            let n = std.sys.Net.recv(c, mut buf)?
+            n == 1u64 && buf.byte(0u64) == want
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move c)
+        if got { ok = ok + 1u64 }
+        idx = idx + 1u64
+    }
+    ok
+}
+
+/// Reads one message from `conn` and echoes it back without waiting for client EOF.
+priv fn sv_echo_once(conn: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv(conn, mut buf)?
+        if n > 0u64 { std.sys.Net.send(conn, buf.view_of())? }
+        n > 0u64
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "serve: Listeners.port is readable before serve and pre-connected clients are all served" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_two_carriers("Listeners pre-connect") { return }
+        let ls = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 64u64)?
+        defer std.sys.Listeners.close(move ls)
+        let port: u16 = ls.port
+        assert port > 0u16
+        let pre: Vec<std.os.Fd> = sv_preconnect(port, 6u64)?
+        let answered = std.sync.Atomic.new(0u64)
+        let all_done = std.sync.WaitFlag.new()
+        let ended: Result<(), std.sys.IoError> = scope {
+            let server = std.tasks.scope_token()
+            let stopper = fork {
+                if all_done.wait_cancel(.None) { server.cancel() }
+            }
+            let r: Result<(), std.sys.IoError> = try {
+                ls.serve(std.time.seconds(2)) { conn =>
+                    if sv_echo_once(conn) {
+                        if answered.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 == 6u64 {
+                            all_done.notify_all()
+                        }
+                    }
+                }?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+            server.cancel()
+            stopper.join_ok()
+            r
+        }
+        std.sync.WaitFlag.close(move all_done)
+        let pre_ok: u64 = sv_finish_preconnected(move pre)
+        ended?
+        assert pre_ok == 6u64
+        assert std.sync.Atomic.into_inner(move answered) == 6u64
+    }
+}
+
+test "serve: Listeners.listen with limit 1 makes one listener and serves pre-connected clients" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_two_carriers("Listeners limit 1") { return }
+        let ls = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 1u64)?
+        defer std.sys.Listeners.close(move ls)
+        let port: u16 = ls.port
+        assert port > 0u16 && ls.slots.len() == 1u64
+        let pre: Vec<std.os.Fd> = sv_preconnect(port, 3u64)?
+        let echoed = std.sync.Atomic.new(0u64)
+        let all_done = std.sync.WaitFlag.new()
+        let ended: Result<(), std.sys.IoError> = scope {
+            let server = std.tasks.scope_token()
+            let stopper = fork {
+                if all_done.wait_cancel(.None) { server.cancel() }
+            }
+            let r: Result<(), std.sys.IoError> = try {
+                ls.serve(std.time.seconds(2)) { conn =>
+                    if sv_echo_once(conn) {
+                        if echoed.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 == 3u64 {
+                            all_done.notify_all()
+                        }
+                    }
+                }?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+            server.cancel()
+            stopper.join_ok()
+            r
+        }
+        std.sync.WaitFlag.close(move all_done)
+        let pre_ok: u64 = sv_finish_preconnected(move pre)
+        ended?
+        assert pre_ok == 3u64
+        assert std.sync.Atomic.into_inner(move echoed) == 3u64
+    }
+}
+
+test "serve: Listeners.serve from fewer carriers fails Invalid and leaves listeners open" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_two_carriers("Listeners fewer carriers") { return }
+        let ls = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 64u64)?
+        defer std.sys.Listeners.close(move ls)
+        let port: u16 = ls.port
+        assert ls.slots.len() >= 2u64
+        // Serve a 1-slot outer server so its handler runs inside a carrier where `carriers() == 1`.
+        let outer = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 }, 1u64)?
+        defer std.sys.Listeners.close(move outer)
+        let outer_port: u16 = outer.port
+        let inner_refused = std.sync.Atomic.new(0u64)
+        let outer_res: Result<(), std.sys.IoError> = scope {
+            let stop_outer = std.tasks.scope_token()
+            let trigger = fork {
+                let _ = sv_client(outer_port, 7u8)
+                stop_outer.cancel()
+            }
+            let r: Result<(), std.sys.IoError> = try {
+                outer.serve(std.time.seconds(2)) { conn =>
+                    let got_invalid: bool = try {
+                        ls.serve(std.time.Duration { ns: 0 }) { c => sv_echo(c) }?
+                        false
+                    } catch {
+                        std.sys.IoError { kind, path } => (kind is .Invalid) && path == "fewer carriers than listeners",
+                    }
+                    if got_invalid { inner_refused.store(1u64, std.sync.Ordering.Release) }
+                    sv_echo(conn)
+                }?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+            stop_outer.cancel()
+            trigger.join_ok()
+            r
+        }
+        outer_res?
+        assert std.sync.Atomic.into_inner(move inner_refused) == 1u64
+        // Refusal before claim left `ls` untouched and its listeners open; serve now from the right place.
+        assert sv_slot_raw(ls, 0u64) >= 0i32 && sv_slot_raw(ls, 1u64) >= 0i32
+        let cli_ok = std.sync.Atomic.new(0u64)
+        let later_res: Result<(), std.sys.IoError> = scope {
+            let stop_ls = std.tasks.scope_token()
+            let client = fork {
+                if sv_client(port, 9u8) { cli_ok.store(1u64, std.sync.Ordering.Release) }
+                stop_ls.cancel()
+            }
+            let r: Result<(), std.sys.IoError> = try {
+                ls.serve(std.time.seconds(2)) { conn => sv_echo(conn) }?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+            stop_ls.cancel()
+            client.join_ok()
+            r
+        }
+        later_res?
+        assert std.sync.Atomic.into_inner(move cli_ok) == 1u64
+    }
+}
+
+test "serve: a second Listeners.serve fails Invalid without disturbing the first or after it returns" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_green("Listeners second serve") { return }
+        let ls = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 64u64)?
+        defer std.sys.Listeners.close(move ls)
+        let port: u16 = ls.port
+        let second_invalid = std.sync.Atomic.new(0u64)
+        let after_second_ok = std.sync.Atomic.new(0u64)
+        let first_res: Result<(), std.sys.IoError> = scope {
+            let server = std.tasks.scope_token()
+            let probe = fork {
+                assert sv_client(port, 1u8)
+                let got_dup: bool = try {
+                    ls.serve(std.time.Duration { ns: 0 }) { conn => sv_echo(conn) }?
+                    false
+                } catch {
+                    std.sys.IoError { kind, path } => (kind is .Invalid) && path == "these listeners were served already",
+                }
+                if got_dup { second_invalid.store(1u64, std.sync.Ordering.Release) }
+                // First server must still answer a new connection after the duplicate call failed.
+                if sv_client(port, 2u8) { after_second_ok.store(1u64, std.sync.Ordering.Release) }
+                server.cancel()
+            }
+            let r: Result<(), std.sys.IoError> = try {
+                ls.serve(std.time.seconds(2)) { conn => sv_echo(conn) }?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+            server.cancel()
+            probe.join_ok()
+            r
+        }
+        first_res?
+        assert std.sync.Atomic.into_inner(move second_invalid) == 1u64
+        assert std.sync.Atomic.into_inner(move after_second_ok) == 1u64
+        // A call after the first `serve` returned also fails `Invalid` without touching anything.
+        let third_invalid: bool = try {
+            ls.serve(std.time.Duration { ns: 0 }) { conn => sv_echo(conn) }?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => (kind is .Invalid) && path == "these listeners were served already",
+        }
+        assert third_invalid
+    }
+}
+
+test "serve: failure after Listeners.serve claims releases every listener and blocks retry" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_two_carriers("Listeners fail after claim") { return }
+        let ls = serve_listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 2u64, 64u64)?
+        let state = std.sync.Shared.new<SvModeState>(SvModeState {
+            sets: std.sync.Atomic.new(0u64),
+            hidden: std.sync.Atomic.new(-1i32),
+            fail_at: std.sync.Atomic.new(2u64),
+        })
+        defer std.sync.Shared.release<SvModeState>(move state)
+        let h1 = state.share()
+        let first_fault: bool = provide { SvModeNet(move h1) } {
+            try {
+                ls.serve(std.time.Duration { ns: 0 }) { conn => sv_echo(conn) }?
+                false
+            } catch {
+                std.sys.IoError { kind, path } => (kind is .Invalid) && path == "sv_mode_fault",
+            }
+        }
+        let sets_after_first: u64 = std.sync.Shared.with<SvModeState, u64>(state, |st: SvModeState| -> u64 { st.sets.load(std.sync.Ordering.Acquire) })
+        // Both slots must be empty before `Listeners.close`.
+        let both_empty: bool = sv_slot_raw(ls, 0u64) < 0i32 && sv_slot_raw(ls, 1u64) < 0i32
+        let h2 = state.share()
+        let retry_invalid: bool = provide { SvModeNet(move h2) } {
+            try {
+                ls.serve(std.time.Duration { ns: 0 }) { conn => sv_echo(conn) }?
+                false
+            } catch {
+                std.sys.IoError { kind, path } => (kind is .Invalid) && path == "these listeners were served already",
+            }
+        }
+        let sets_after_retry: u64 = std.sync.Shared.with<SvModeState, u64>(state, |st: SvModeState| -> u64 { st.sets.load(std.sync.Ordering.Acquire) })
+        std.sys.Listeners.close(move ls)
+        assert first_fault && sets_after_first == 2u64
+        assert both_empty
+        assert retry_invalid && sets_after_retry == 2u64
+    }
+}
+
+test "serve: Listeners releases listeners on return, on pre-cancelled scope, and on close without serve" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_green("Listeners release") { return }
+        // 1. Released when serve returns, before Listeners.close.
+        let ls1 = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 64u64)?
+        let p1: u16 = ls1.port
+        let r1: Result<(), std.sys.IoError> = scope {
+            let server = std.tasks.scope_token()
+            let cli = fork {
+                assert sv_client(p1, 3u8)
+                server.cancel()
+            }
+            let r: Result<(), std.sys.IoError> = try { ls1.serve(std.time.seconds(2)) { conn => sv_echo(conn) }?; Result.Ok(()) } catch { e => Result.Err(e) }
+            server.cancel()
+            cli.join_ok()
+            r
+        }
+        let free_before_close1: bool = sv_port_free(p1)
+        std.sys.Listeners.close(move ls1)
+        r1?
+        assert free_before_close1
+
+        // 2. Released on a pre-cancelled scope, before Listeners.close.
+        let ls2 = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 64u64)?
+        let p2: u16 = ls2.port
+        let r2: Result<(), std.sys.IoError> = scope {
+            std.tasks.scope_token().cancel()
+            try { ls2.serve(std.time.Duration { ns: 0 }) { conn => sv_echo(conn) }?; Result.Ok(()) } catch { e => Result.Err(e) }
+        }
+        let free_before_close2: bool = sv_port_free(p2)
+        std.sys.Listeners.close(move ls2)
+        r2?
+        assert free_before_close2
+
+        // 3. Close without serve releases listeners too.
+        let ls3 = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 64u64)?
+        let p3: u16 = ls3.port
+        std.sys.Listeners.close(move ls3)
+        assert sv_port_free(p3)
+    }
+}
+
+test "serve: refused Listeners.serve on serial layer leaves listeners open until close" {
+    provide { std.sys.Net.Live } {
+        let ls = provide { std.tasks.Tasks.Deterministic } {
+            std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 }, 4u64)?
+        }
+        let port: u16 = ls.port
+        let refused: bool = provide { std.tasks.Tasks.Deterministic } {
+            try {
+                ls.serve(std.time.Duration { ns: 0 }) { conn => sv_echo(conn) }?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .Invalid,
+            }
+        }
+        // Listener must still accept a TCP connection into its backlog before `close`.
+        let still_listening: bool = try {
+            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            std.sys.Net.close_quiet(move c)
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.Listeners.close(move ls)
+        assert refused && still_listening && sv_port_free(port)
+    }
+}
+
+/// Exact doc-comment example for [[std.sys.Listeners]].
+priv fn sv_doc_serve_and_tell(ready: std.sync.Channel<u16>, stop: std.sync.WaitFlag) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    defer ready.close()                           // whoever waits for the port also learns of a failed listen
+    let listeners = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4096 }, 10_000u64)?
+    let _ = ready.send(listeners.port)            // clients may connect from here on
+    let ended = scope {
+        let server = std.tasks.scope_token()
+        let stopper = fork { if stop.wait_cancel(.None) { server.cancel() } }
+        let r = try listeners.serve(std.time.seconds(10)) { conn => let _ = try std.sys.Net.send(conn, b"hello\n") }
+        server.cancel()
+        stopper.join_ok()
+        r
+    }
+    std.sys.Listeners.close(move listeners)
+    ended?
+}
+
+priv fn sv_doc_serve_and_tell_addr(addr: std.sys.SocketAddr, ready: std.sync.Channel<u16>, stop: std.sync.WaitFlag) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    defer ready.close()
+    let listeners = std.sys.Listeners.listen(addr, std.sys.ListenOptions { reuse_port: false, backlog: 16 }, 1u64)?
+    let _ = ready.send(listeners.port)
+    let ended = scope {
+        let server = std.tasks.scope_token()
+        let stopper = fork { if stop.wait_cancel(.None) { server.cancel() } }
+        let r = try listeners.serve(std.time.seconds(10)) { conn => let _ = try std.sys.Net.send(conn, b"hello\n") }
+        server.cancel()
+        stopper.join_ok()
+        r
+    }
+    std.sys.Listeners.close(move listeners)
+    ended?
+}
+
+test "serve: documented Listeners serve_and_tell example serves clients and closes ready on failed listen" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_green("Listeners doc example") { return }
+        // 1. Happy path: exact doc example delivers port, serves "hello\n", and stops on WaitFlag.
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        let stop = std.sync.WaitFlag.new()
+        let srv_ok = std.sync.Atomic.new(0u64)
+        let got_hello = std.sync.Atomic.new(0u64)
+        scope {
+            let srv = fork {
+                let ok: bool = try { sv_doc_serve_and_tell(ready, stop)?; true } catch { std.sys.IoError { .. } => false }
+                if ok { srv_ok.store(1u64, std.sync.Ordering.Release) }
+            }
+            let p: u16 = try { ready.recv()? } catch { std.sync.ChannelClosed {} => 0u16 }
+            if p > 0u16 {
+                let hello_ok: bool = try {
+                    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(p), .None)?
+                    defer std.sys.Net.close_quiet(move c)
+                    let buf = std.bytes.Bytes.new()
+                    let n = std.sys.Net.recv(c, mut buf)?
+                    n == 6u64 && buf.view_of().eq(b"hello\n")
+                } catch { std.sys.IoError { .. } => false }
+                if hello_ok { got_hello.store(1u64, std.sync.Ordering.Release) }
+            }
+            stop.notify_all()
+            srv.join_ok()
+        }
+        std.sync.Channel.release(move ready)
+        std.sync.WaitFlag.close(move stop)
+        assert std.sync.Atomic.into_inner(move srv_ok) == 1u64
+        assert std.sync.Atomic.into_inner(move got_hello) == 1u64
+
+        // 2. Failed listen: defer ready.close() notifies the receiver with ChannelClosed.
+        let holder = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move holder)
+        let busy_port: u16 = std.sys.Net.local_port(holder)?
+        let ready2: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        let stop2 = std.sync.WaitFlag.new()
+        let listen_failed = std.sync.Atomic.new(0u64)
+        let saw_closed = std.sync.Atomic.new(0u64)
+        scope {
+            let srv2 = fork {
+                let failed: bool = try {
+                    sv_doc_serve_and_tell_addr(std.sys.SocketAddr.localhost(busy_port), ready2, stop2)?
+                    false
+                } catch { std.sys.IoError { .. } => true }
+                if failed { listen_failed.store(1u64, std.sync.Ordering.Release) }
+            }
+            let closed: bool = try {
+                let _ = ready2.recv()?
+                false
+            } catch { std.sync.ChannelClosed {} => true }
+            if closed { saw_closed.store(1u64, std.sync.Ordering.Release) }
+            stop2.notify_all()
+            srv2.join_ok()
+        }
+        std.sync.Channel.release(move ready2)
+        std.sync.WaitFlag.close(move stop2)
+        assert std.sync.Atomic.into_inner(move listen_failed) == 1u64
+        assert std.sync.Atomic.into_inner(move saw_closed) == 1u64
+    }
+}
+
+test "serve: Listeners listen, serve, and close work under PoolTasks" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live } {
+        if std.rt.pool_detached_cap() < 3u64 {
+            if std.os.target_os() < 2u8 {
+                provide { std.os.Libc } { std.os.write_stderr("skip std.sys.net_serve_tests (Listeners PoolTasks): pool_detached_cap() < 3\n") }
+            }
+            return
+        }
+        let ls = std.sys.Listeners.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 16u64)?
+        let port: u16 = ls.port
+        assert port > 0u16 && ls.slots.len() == 1u64
+        let cli_ok = std.sync.Atomic.new(0u64)
+        let res: Result<(), std.sys.IoError> = scope {
+            let server = std.tasks.scope_token()
+            let client = fork {
+                if sv_client(port, 42u8) { cli_ok.store(1u64, std.sync.Ordering.Release) }
+                server.cancel()
+            }
+            let r: Result<(), std.sys.IoError> = try {
+                ls.serve(std.time.seconds(2)) { conn => sv_echo(conn) }?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+            server.cancel()
+            client.join_ok()
+            r
+        }
+        std.sys.Listeners.close(move ls)
+        res?
+        assert std.sync.Atomic.into_inner(move cli_ok) == 1u64
+        assert sv_port_free(port)
     }
 }
