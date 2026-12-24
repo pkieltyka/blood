@@ -1973,6 +1973,7 @@ test "green_offload 16: Dns.Live.resolve and green_offload on a helper carrier l
         let sib_slot = std.sync.Atomic.new<u64>(0u64);
         let sib_tid = std.sync.Atomic.new<u64>(0u64);
         let offload_ok_a = std.sync.Atomic.new<u64>(0u64);
+        let gate_opened_a = std.sync.Atomic.new<u64>(0u64);
         let dns_ok_a = std.sync.Atomic.new<u64>(0u64);
         provide { std.tasks.GreenTasks, std.sys.Dns.Live } {
             scope {
@@ -2008,7 +2009,9 @@ test "green_offload 16: Dns.Live.resolve and green_offload on a helper carrier l
                             let dns_task = fork {
                                 let did = green_offload(|| -> () {
                                     offloaded.notify_all();
-                                    let _ = gate.wait_timeout(3_000_000_000u64)
+                                    if gate.wait_timeout(3_000_000_000u64) {
+                                        gate_opened_a.store(1u64, std.sync.Ordering.Release)
+                                    }
                                 });
                                 let v4: Vec<str> = try { std.sys.Dns.resolve("127.0.0.1")? } catch { _ => Vec.new<str>() };
                                 let loc: Vec<str> = try { std.sys.Dns.resolve("localhost")? } catch { _ => Vec.new<str>() };
@@ -2039,7 +2042,7 @@ test "green_offload 16: Dns.Live.resolve and green_offload on a helper carrier l
         assert helper_slot.load(std.sync.Ordering.Acquire) == 1u64 && htid_v != 0u64 && htid_v != main_tid
         assert sib_ran.load(std.sync.Ordering.Acquire) == 1u64
         assert sib_slot.load(std.sync.Ordering.Acquire) == 1u64 && sib_tid.load(std.sync.Ordering.Acquire) == htid_v
-        assert offload_ok_a.load(std.sync.Ordering.Acquire) == 1u64 && dns_ok_a.load(std.sync.Ordering.Acquire) == 1u64
+        assert offload_ok_a.load(std.sync.Ordering.Acquire) == 1u64 && gate_opened_a.load(std.sync.Ordering.Acquire) == 1u64 && dns_ok_a.load(std.sync.Ordering.Acquire) == 1u64
         assert blocking_counts().0 >= 1u64
     });
     if !rtb_exited_zero(st) { rtb_eprint(report) }
