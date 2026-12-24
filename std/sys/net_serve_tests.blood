@@ -2670,3 +2670,38 @@ test "serve: Listeners listen, serve, and close work under PoolTasks" {
         assert sv_port_free(port)
     }
 }
+
+test "serve: a handler answers with the result of a job it gave to std.tasks.offload (GreenTasks)" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        let state = sv_count_accept_new()
+        defer std.sync.Shared.release<SvCountAcceptState>(move state)
+        let n = sv_count()
+        let clean = scope {
+            let server = std.tasks.scope_token()
+            let driver = fork {
+                if sv_count_wait_ready(state, 3_000_000_000u64) { sv_blast_clients(sv_count_port(state), 8u64, 5u64, n) }
+                server.cancel()
+            }
+            let h = state.share()
+            let ok = provide { SvCountAcceptNet(move h) } {
+                try {
+                    std.sys.Net.serve(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 16u64) { conn =>
+                        let _ = try {
+                            let rx = std.bytes.Bytes.new()
+                            if std.sys.Net.recv(conn, mut rx)? == 1u64 {
+                                let asked: [u8] = rx.view_of()
+                                let answer: Vec<u8> = std.tasks.offload(|| -> Vec<u8> { [asked[0u64]] })
+                                let _ = sv_inc(n.done)
+                                std.sys.Net.send(conn, answer.view_of())?
+                            }
+                        }
+                    }?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+            }
+            driver.join_ok()
+            ok
+        }
+        assert clean && sv_get(n.good) == 40u64 && sv_get(n.done) == 40u64 && sv_port_free(sv_count_port(state))
+    }
+}
