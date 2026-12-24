@@ -2308,14 +2308,20 @@ test "net green: an answer that is out of date, failed or without an entry is no
         assert net_green_end_ns(raw, NET_SO_RCVTIMEO)? is .Some(_)
         std.sys.Net.set_timeouts(srv, Option.None, Option.None)?;
 
-        // The question itself fails, on a number that is closed. It is in the part of the table that `raw` has
-        // an entry in.
-        let other: i32 = ng_dup_from(raw, raw);
-        assert other > raw && other / 1024i32 == raw / 1024i32
-        assert ng_close_raw(other)
-        std.rt.green_fd_note_drop(other);
-        assert (try { let _ = net_ask_end_ns(other, NET_SO_RCVTIMEO, std.rt.green_fd_note(other))?; false } catch { std.os.Errno { .. } => true })
-        assert ng_flags(other) == Option.Some(0u64)
+        // The question itself fails, on a number that is closed. It has to be in the part of the table that
+        // `raw` has an entry in.
+        let part: i32 = raw / 1024i32;
+        let other: i32 = ng_dup_from(raw, part * 1024i32);
+        if other >= 0i32 { assert ng_close_raw(other) }
+        if other >= 0i32 && other / 1024i32 == part {
+            std.rt.green_fd_note_drop(other);
+            assert (try { let _ = net_ask_end_ns(other, NET_SO_RCVTIMEO, std.rt.green_fd_note(other))?; false } catch { std.os.Errno { .. } => true })
+            assert ng_flags(other) == Option.Some(0u64)
+        } else {
+            provide { std.os.Libc } {
+                std.os.write_stderr("skip one part of std.sys.net_green_tests (note-race): no free number beside $raw\n")
+            }
+        }
 
         // A pool thread neither remembers "none" nor relies on it.
         let pool_none: bool = ng_resolves_to_none_off_pool(raw);
