@@ -1,5 +1,340 @@
-/// A server's accept loop on top of [[std.tasks.spawn_each]].
+/// A server's accept loop on top of [[std.tasks.spawn_each]] and [[std.rt.spawn_each_on]].
 namespace std;
+
+/// One listener per serving carrier, each in its own mutex slot so whichever task observes a stop
+/// first can close it without blocking the others.
+priv linear struct ServeListeners {
+    priv slots: Vec<std.sync.Mutex<Option<std.os.Fd>>>,
+    priv port: u16,
+    priv limit: u64,
+}
+
+/// Opens `count` blocking listeners on `addr`, enabling `reuse_port` when `count > 1`. If `addr`
+/// uses port `0`, the first listener picks the port and the rest bind it. Any failure closes every
+/// listener opened so far before raising.
+priv fn serve_listen(
+    addr: std.sys.SocketAddr,
+    options: std.sys.ListenOptions,
+    count: u64,
+    limit: u64,
+) -> ServeListeners needs { std.sys.Net } fails { std.sys.IoError } requires count > 0u64 && count <= limit {
+    let opts = std.sys.ListenOptions {
+        reuse_addr: options.reuse_addr,
+        reuse_port: if count > 1u64 { true } else { options.reuse_port },
+        backlog: options.backlog,
+    }
+    let first: std.os.Fd = std.sys.Net.listen(addr, opts)?
+    let port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(first)?)
+    } catch { e => Result.Err(e) }
+    let port: u16 = match move port_res {
+        .Ok(p) => p,
+        .Err(e) => { std.sys.Net.close_quiet(move first); fail e },
+    }
+    let slots: Vec<std.sync.Mutex<Option<std.os.Fd>>> = Vec.new_linear<std.sync.Mutex<Option<std.os.Fd>>>()
+    slots.push_linear(std.sync.Mutex.new<Option<std.os.Fd>>(.Some(move first)))
+    let bind_addr = addr.with_port(port)
+    let listen_err: Option<std.sys.IoError> = Option.None
+    for _ in 1u64..count {
+        let step_err: Option<std.sys.IoError> = try {
+            let l: std.os.Fd = std.sys.Net.listen(bind_addr, opts)?
+            slots.push_linear(std.sync.Mutex.new<Option<std.os.Fd>>(.Some(move l)))
+            Option.None
+        } catch { e => Option.Some(e) }
+        if step_err is .Some(e) {
+            listen_err = Option.Some(e)
+            break
+        }
+    }
+    if listen_err is .Some(e) {
+        serve_close_slots(move slots)
+        fail e
+    }
+    ServeListeners { slots: move slots, port, limit }
+}
+
+/// Closes every listener still held in `slots` and frees the slot vector.
+priv fn serve_close_slots(move slots: Vec<std.sync.Mutex<Option<std.os.Fd>>>) needs { std.sys.Net } {
+    for slot in move slots {
+        if std.sync.Mutex.into_inner(move slot) is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+/// Takes every slot apart and closes any listener that was never closed during serving.
+priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
+    let ServeListeners { slots, port: _, limit: _ } = move listeners
+    serve_close_slots(move slots)
+}
+
+/// A multi-core TCP server: opens its own listeners on `addr`, one per carrier (at most
+/// `max_connections`), and runs `handle(conn)` for each accepted connection in a task of its own,
+/// closing `conn` when `handle` returns. An echo server that stops when `stop` is set:
+///
+/// ```blood
+/// fn serve_until(addr: std.sys.SocketAddr, stop: std.sync.WaitFlag) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+///     let ended = scope {
+///         let server = std.tasks.scope_token()
+///         let stopper = fork { if stop.wait_cancel(.None) { server.cancel() } }
+///         let r = try std.sys.Net.serve(addr, std.sys.ListenOptions { backlog: 4096 }, 10_000u64, std.time.seconds(10)) { conn =>
+///             let _ = try {
+///                 let buf = std.bytes.Bytes.new()
+///                 while std.sys.Net.recv(conn, mut buf)? > 0u64 { std.sys.Net.send(conn, buf.view_of())?; buf.clear() }
+///             }
+///         }
+///         server.cancel()
+///         stopper.join_ok()
+///         r
+///     }
+///     ended?
+/// }
+/// ```
+///
+/// - **Listeners and shares.** Under [[std.tasks.GreenTasks]] on green threads, `serve` opens
+///   `count = min(carriers, max_connections)` blocking listeners on `addr` and accepts on each
+///   carrier's listener through [[std.rt.spawn_each_on]]. Each carrier gets
+///   `max_connections / count` connection places, and the first `max_connections % count` get one
+///   more. Choose `max_connections` well above the number of carriers: the kernel routes each
+///   connection to one listener, so one carrier can fill while others still have room (for example,
+///   with 100 places on 16 carriers a seventh or eighth long connection on one carrier waits in its
+///   backlog while others are free). If `addr` uses port `0`, the first listener picks a free port
+///   and the rest bind it.
+/// - **`reuse_port`.** When `serve` opens more than one listener, it enables `reuse_port` on every
+///   listener regardless of `options`, so another server of the same user, in this program or
+///   another, can bind the same port without an error and take part of the clients. With one
+///   listener (`BLOOD_THREADS=1`, one CPU, `max_connections == 1`, inside another server's handler,
+///   or outside green carriers), `options` is used as given.
+/// - **Stop.** Cancelling the calling scope's [[std.tasks.scope_token]] closes every listener
+///   (resetting connections still queued in their backlogs). Running handlers keep `grace` time
+///   counted from when the stop is seen, then are cancelled too; a zero or negative `grace` cancels
+///   them at once. `serve` returns when the last handler has ended. A handler that never waits
+///   holds its carrier: clients routed there wait, and after a stop that listener can stay open
+///   until the handler waits or ends. On the caller's carrier it also delays the grace timer.
+/// - **Errors.** Transient accept errors follow [[std.sys.Net.serve_each]]. A fatal accept error on
+///   any carrier stops the whole server like a cancel: every listener closes, running handlers keep
+///   their `grace` time before cancellation, and the first fatal error is raised after the last
+///   handler ends.
+/// - **Where it runs.** Under [[std.tasks.PoolTasks]] (and `GreenTasks` where it runs on
+///   `PoolTasks`, such as macOS and Windows), `serve` opens one non-blocking listener and checks
+///   for a cancel every 10 ms so an idle server stops without another connection; on macOS and
+///   Windows accepted sockets are switched back to blocking mode, and `reuse_port: true` fails
+///   `ENOPROTOOPT` on Windows. A cancel does not wake a `PoolTasks` handler blocked in `recv`, so
+///   set connection timeouts with [[std.sys.Net.set_timeouts]]. For a Unix-domain socket or a
+///   listener you opened yourself, use [[std.sys.Net.serve_each]] on one core.
+/// - **Refused layers.** Fails `IoKind.Invalid` before opening a listener under VM fibers, inside a
+///   recoverable `@export`, on the serial [[std.tasks.Tasks.Deterministic]] layer, and under
+///   [[std.tasks.PoolTasks]] (or `GreenTasks` running on it; under [[std.rt.OffPoolTasks]] the
+///   check counts the compute pool too) when the pool's configured size cannot hold two detached
+///   workers besides the caller, even with a zero grace time. If the helper task is still forced
+///   inline after the listeners open, `serve` closes the listeners and returns `IoKind.Invalid`.
+///   Under `PoolTasks`, a server needs two threads for itself; other jobs that hold the pool's
+///   threads (a `stopper`, for example) need their own on top, otherwise clients wait (with
+///   `GreenTasks` on green threads this does not arise).
+/// - **Slow clients, order, traps.** See [[std.sys.Net.serve_each]].
+/// - **Tested** on Linux only.
+pub fn std.sys.Net.serve(
+    addr: std.sys.SocketAddr,
+    options: std.sys.ListenOptions,
+    max_connections: u64,
+    grace: std.time.Duration = std.time.Duration { ns: 0 },
+    handle: |std.os.Fd| -> () from {},
+) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } requires max_connections > 0u64 {
+    if std.rt.fibers_active() || std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    let grace_ns: u64 = if grace.ns > 0 { grace.ns.to_u64() } else { 0u64 }
+    let result: Option<std.sys.IoError> = scope {
+        // Checks the compute pool's configured capacity (also under `OffPoolTasks`).
+        if !std.rt.green_on_carrier() && std.rt.pool_detached_cap() < 2u64 {
+            Option.Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs capacity for two detached workers besides the caller"))
+        } else if serve_fork_is_inline() {
+            Option.Some(std.sys.io(std.sys.IoKind.Invalid, "Tasks.fork runs inline"))
+        } else {
+            let count = std.num.min<u64>(std.rt.carriers(), max_connections)
+            try {
+                let listeners = serve_listen(addr, options, count, max_connections)?
+                let r: Option<std.sys.IoError> = try {
+                    serve_listeners(listeners, grace_ns, handle)?
+                    Option.None
+                } catch { e => Option.Some(e) }
+                serve_close_all(move listeners)
+                r
+            } catch { e => Option.Some(e) }
+        }
+    }
+    if result is .Some(e) { fail e }
+}
+
+/// Returns `true` when `fork` runs inline on the calling thread (such as native
+/// [[std.tasks.Tasks.Deterministic]] or a pool unable to start a worker thread).
+priv fn serve_fork_is_inline() -> bool needs { std.tasks.Tasks } {
+    let me = std.perf.thread_id()
+    let forked = std.sync.Atomic.new<u64>(0u64)
+    let inline = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        let probe = fork {
+            if forked.load(std.sync.Ordering.Acquire) == 0u64 && std.perf.thread_id() == me {
+                inline.store(1u64, std.sync.Ordering.Release)
+            }
+        }
+        forked.store(1u64, std.sync.Ordering.Release)
+        probe.join_ok()
+    }
+    inline.load(std.sync.Ordering.Acquire) != 0u64
+}
+
+/// Serves an open listener set across its carriers, closing every listener on stop and raising the
+/// first setup, inline-helper, or fatal accept error.
+priv fn serve_listeners(
+    listeners: ServeListeners,
+    grace_ns: u64,
+    handle: |std.os.Fd| -> () from {},
+) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    if std.rt.fibers_active() || std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    let slots: [std.sync.Mutex<Option<std.os.Fd>>] = listeners.slots.view_linear()
+    let count: u64 = slots.len
+    if count == 0u64 { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    let hard = std.tasks.CancelSource.new()
+    let ended = std.sync.WaitFlag.new()
+    let began = std.sync.WaitFlag.new()
+    let forked = std.sync.Atomic.new<u64>(0u64)
+    let inline = std.sync.Atomic.new<u64>(0u64)
+    let fatal = std.sync.Mutex.new<Option<std.sys.IoError>>(Option.None)
+    let me = std.perf.thread_id()
+    let (close_on_exit, result): (bool, Option<std.sys.IoError>) = scope {
+        if std.rt.carriers() < count {
+            (false, Option.Some(std.sys.io(std.sys.IoKind.Invalid, "")))
+        } else {
+            let poll = !(std.os.linux() && std.rt.green_on_carrier())
+            let nb_err: Option<std.sys.IoError> = if poll {
+                let res_opt = slots[0u64].try_with { mut l =>
+                    match l {
+                        .Some(ref_fd) => try { std.sys.Net.set_nonblocking(ref_fd, true)?; Option.None } catch { e => Option.Some(e) },
+                        .None => Option.None,
+                    }
+                }
+                match res_opt {
+                    .Some(e_opt) => e_opt,
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+            if nb_err is .Some(e) {
+                (true, Option.Some(e))
+            } else {
+                let unblock = poll && !std.os.linux()
+                let server = std.tasks.scope_token()
+                let helper = fork { serve_stop(slots, hard, grace_ns, me, forked, inline, began, ended) }
+                forked.store(1u64, std.sync.Ordering.Release)
+                let r: Option<std.sys.IoError> = if !began.wait_cancel(.None) {
+                    Option.None
+                } else if inline.load(std.sync.Ordering.Acquire) != 0u64 {
+                    Option.Some(std.sys.io(std.sys.IoKind.Invalid, ""))
+                } else {
+                    let handlers = if grace_ns == 0u64 { server } else { hard.token() }
+                    std.rt.spawn_each_on<std.os.Fd>(
+                        count,
+                        handlers,
+                        listeners.limit,
+                        || -> Option<std.os.Fd> { serve_slot_next(slots, fatal, server, unblock) },
+                        |move conn: std.os.Fd| -> () { std.sys.Net.close_quiet(move conn) },
+                        handle,
+                    )
+                    Option.None
+                }
+                ended.notify_all()
+                helper.join_ok()
+                (true, r)
+            }
+        }
+    }
+    let fatal_err = std.sync.Mutex.into_inner(move fatal)
+    std.tasks.CancelSource.close(move hard)
+    if close_on_exit {
+        for k in 0u64..count { serve_close(slots, k) }
+    }
+    if result is .Some(e) { fail e }
+    if fatal_err is .Some(e) { fail e }
+}
+
+/// Accepts one connection on the calling carrier's listener slot, or cancels `server` and closes
+/// that slot when stopping.
+priv fn serve_slot_next(
+    slots: [std.sync.Mutex<Option<std.os.Fd>>],
+    fatal: std.sync.Mutex<Option<std.sys.IoError>>,
+    server: std.tasks.CancelToken,
+    unblock: bool,
+) -> Option<std.os.Fd> needs { std.tasks.Tasks, std.sys.Net } {
+    loop {
+        let k: u64 = std.rt.carrier_slot()
+        let res_opt = slots[k].try_with { mut l =>
+            match l {
+                .Some(ref_fd) => serve_next(ref_fd, fatal),
+                .None => Option.None,
+            }
+        }
+        let got: Option<std.os.Fd> = match move res_opt {
+            .Some(opt) => move opt,
+            .None => Option.None,
+        }
+        let .Some(conn) = move got else {
+            server.cancel()
+            if std.tasks.scope_cancelled() { serve_close(slots, k) }
+            return Option.None
+        }
+        if std.tasks.scope_cancelled() { serve_close(slots, k) }
+        if unblock {
+            // Issue #33: on macOS and Windows an accepted socket inherits its non-blocking
+            // listener's mode. Restore blocking mode until accept clears it directly.
+            let ok: bool = try { std.sys.Net.set_nonblocking(conn, false)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                std.sys.Net.close_quiet(move conn)
+                continue
+            }
+        }
+        return Option.Some(move conn)
+    }
+}
+
+/// Closes slot `k`'s listener if the slot is unlocked and still holds one.
+priv fn serve_close(slots: [std.sync.Mutex<Option<std.os.Fd>>], k: u64) needs { std.sys.Net } {
+    let taken_opt = slots[k].try_with { mut l => l.take() }
+    if move taken_opt is .Some(taken) {
+        if move taken is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+/// Helper of [[serve_listeners]]: on cancel, sweeps every unlocked listener slot and cancels
+/// `hard` once `grace_ns` has elapsed since the cancel was observed.
+priv fn serve_stop(
+    slots: [std.sync.Mutex<Option<std.os.Fd>>],
+    hard: std.tasks.CancelSource,
+    grace_ns: u64,
+    loop_thread: u64,
+    forked: std.sync.Atomic<u64>,
+    inline: std.sync.Atomic<u64>,
+    began: std.sync.WaitFlag,
+    ended: std.sync.WaitFlag,
+) needs { std.sys.Net } {
+    if std.perf.thread_id() == loop_thread && (forked.load(std.sync.Ordering.Acquire) == 0u64 || !std.rt.green_on_carrier()) {
+        inline.store(1u64, std.sync.Ordering.Release)
+    }
+    began.notify_all()
+    if inline.load(std.sync.Ordering.Acquire) != 0u64 || ended.wait_cancel(.None) { return }
+    let t0 = std.rt.monotonic_ns()
+    for k in 0u64..slots.len { serve_close(slots, k) }
+    if grace_ns > 0u64 {
+        let now = std.rt.monotonic_ns()
+        let spent = if now >= t0 { now - t0 } else { 0u64 }
+        if spent >= grace_ns || !ended.wait_timeout(grace_ns - spent) { hard.cancel() }
+    }
+}
 
 /// A server: accepts connections on `listener` and calls `handle(conn)` for each in a task of its
 /// own, at most `max_connections` at a time. The connection is closed when `handle` returns. An echo
@@ -43,7 +378,12 @@ namespace std;
 ///   Nothing cancels the handlers before the grace time ends, so let a second stop signal end the
 ///   process. The time runs from the cancel only: after an accept error the handlers finish without a
 ///   limit. It needs a task that runs beside the loop, so `grace` fails `IoKind.Invalid` under
-///   [[std.tasks.Tasks.Deterministic]], inside an `@export`, and when no thread can start.
+///   [[std.tasks.Tasks.Deterministic]], inside an `@export`, under [[std.tasks.PoolTasks]] (or
+///   `GreenTasks` running on it; under [[std.rt.OffPoolTasks]] the check counts the compute pool
+///   too) when the pool's configured size cannot hold two detached workers besides the caller, and
+///   when no thread can start. Under `PoolTasks`, a server with a grace time needs two threads for
+///   itself; other jobs that hold the pool's threads (a `stopper`, for example) need their own on
+///   top, otherwise clients wait (with `GreenTasks` on green threads this does not arise).
 /// - **Stop under [[std.tasks.PoolTasks]],** and under `GreenTasks` where that runs on `PoolTasks`,
 ///   such as on macOS and Windows. A cancel does not wake a blocked accept or `recv`. The
 ///   accept ends with the next connection, which is closed unanswered. To end it without one:
@@ -93,14 +433,19 @@ priv fn serve_grace(listener: std.os.Fd, max_connections: u64, grace_ns: u64, ha
     let inline = std.sync.Atomic.new<u64>(0u64)
     let me = std.perf.thread_id()
     let result: Option<std.sys.IoError> = scope {
-        let helper = fork { serve_hard_stop(hard, grace_ns, me, forked, inline, began, ended) }
-        forked.store(1u64, std.sync.Ordering.Release)
-        let r: Option<std.sys.IoError> = if !began.wait_cancel(.None) { .None } else if inline.load(std.sync.Ordering.Acquire) != 0u64 { .Some(std.sys.io(std.sys.IoKind.Invalid, "")) } else {
-            try { serve_run(listener, max_connections, hard.token(), handle)?; .None } catch { e => .Some(e) }
+        // Checks the compute pool's configured capacity (also under `OffPoolTasks`).
+        if !std.rt.green_on_carrier() && std.rt.pool_detached_cap() < 2u64 {
+            .Some(std.sys.io(std.sys.IoKind.Invalid, "PoolTasks needs capacity for two detached workers besides the caller"))
+        } else {
+            let helper = fork { serve_hard_stop(hard, grace_ns, me, forked, inline, began, ended) }
+            forked.store(1u64, std.sync.Ordering.Release)
+            let r: Option<std.sys.IoError> = if !began.wait_cancel(.None) { .None } else if inline.load(std.sync.Ordering.Acquire) != 0u64 { .Some(std.sys.io(std.sys.IoKind.Invalid, "")) } else {
+                try { serve_run(listener, max_connections, hard.token(), handle)?; .None } catch { e => .Some(e) }
+            }
+            ended.notify_all()
+            helper.join_ok()
+            r
         }
-        ended.notify_all()
-        helper.join_ok()
-        r
     }
     std.tasks.CancelSource.close(move hard)
     if result is .Some(e) { fail e }
@@ -143,7 +488,7 @@ priv fn serve_next(listener: std.os.Fd, fatal: std.sync.Mutex<Option<std.sys.IoE
                     .Skip => (),
                     // The sleep fails only on a cancel.
                     .Wait => if try { std.tasks.sleep(std.time.millis(SERVE_BUSY_MS))? } is .Err(_) { return .None },
-                    .Stop => { fatal.with { mut v => v = .Some(e.clone()) }; return .None },
+                    .Stop => { fatal.with { mut v => if v is .None { v = .Some(e.clone()) } }; return .None },
                 }
             }
         }
