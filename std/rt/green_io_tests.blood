@@ -935,11 +935,15 @@ test "green io: GREEN_IO_ONCE holds until the last waiter has left, whichever wa
     }
 }
 
-/// Counts how often `task` stands in `sched`'s ready queue.
+/// Counts how often `task` stands in `sched`'s ready queue, which must not hold more than 64 entries.
 priv fn gio_times_ready(sched: u64, task: u64) -> u64 {
     let n: u64 = 0u64;
+    let seen: u64 = 0u64;
     let cur: u64 = rt_load_u64(sched, GSCHED_READY_HEAD);
     while cur != 0u64 {
+        // A task queued twice can close the list to a ring.
+        seen += 1u64;
+        assert seen <= 64u64
         if cur == task { n += 1u64 }
         cur = rt_load_u64(cur, GTASK_NEXT)
     }
