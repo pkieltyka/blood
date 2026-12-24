@@ -823,14 +823,11 @@ priv fn chan_can_spin() -> bool {
     cpus > 1
 }
 
-/// Spins or parks briefly waiting for an in-flight peer that already claimed `slot` to publish its
-/// next sequence word. Outlined `@cold` so [[ring_try_send_fast]] and [[ring_try_recv_fast]] stay
-/// compact enough to inline into their wrappers.
-@cold
 /// Short bounded backoff for internal channel retries (`ring_await_published_until`,
 /// `ring_len_snapshot`, `chan_wait_drain`) that finish without needing a sibling on this carrier.
 /// Inside a `run_batch` callback on a green carrier, sleeps briefly on the thread instead of
 /// switching tasks so non-waiting channel operations do not trip `TLS_FLAG_BATCH`.
+@cold
 priv fn chan_backoff(addr: u64, expected: u32, ns: u64) {
     let mask: u64 = std.rt.TLS_FLAG_GREEN | std.rt.TLS_FLAG_BATCH;
     if (std.rt.task_tls_read(std.rt.TLS_FLAGS) & mask) == mask {
@@ -840,6 +837,10 @@ priv fn chan_backoff(addr: u64, expected: u32, ns: u64) {
     }
 }
 
+/// Spins or parks briefly waiting for an in-flight peer that already claimed `slot` to publish its
+/// next sequence word. Outlined `@cold` so [[ring_try_send_fast]] and [[ring_try_recv_fast]] stay
+/// compact enough to inline into their wrappers.
+@cold
 @overflow(wrap)
 priv fn ring_wait_inflight(slot: u64, seq: u64, inflight_i: u32, wait_ns: u64) -> u32 {
     if inflight_i < CHAN_SPIN_RETRIES && chan_can_spin() {

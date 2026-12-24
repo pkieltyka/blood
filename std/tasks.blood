@@ -2519,8 +2519,9 @@ priv fn green_scope_exit(frame: ScopeFrame) {
 /// - A task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
 /// - A `PoolTasks` or `OffPoolTasks` fork inside the scope, or a join of such a handle, traps.
 /// - Not supported, and not checked: `@budget(max_steps: ...)` across a wait; a wait, a yield or a
-///   `Net` or `Poll` call inside a C callback that has captures or can fail when the C function
-///   takes no context argument, which can corrupt memory; a process `fork()` while tasks wait.
+///   `Net`, `Poll` or `Channel` call inside a C callback that has captures or can fail when the C
+///   function takes no context argument, which can corrupt memory; a process `fork()` while tasks
+///   wait.
 ///
 /// Needs a Linux x86-64 program build. On other targets, in library and `--export-rt` builds, with
 /// `BLOOD_RT_LOCKDEP=1`, or where a system feature is missing, every op runs as [[PoolTasks]] does;
