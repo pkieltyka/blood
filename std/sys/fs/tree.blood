@@ -124,8 +124,14 @@ pub fn std.os.lock_file(path: str) -> std.os.Fd needs { std.os.Libc } fails { st
 
 /// Like [[std.os.lock_file]] but waits for an exclusive lock instead of failing `EAGAIN` when
 /// another holder has it: passes `FlockMode.Exclusive`, whose `std.os.flock` retries `EINTR`.
-/// Brackets the blocking `flock` wait with `std.rt.enter_blocking(.Syscall)` on non-WASM targets.
-/// Same regular-file checks (`O_NOFOLLOW`, `fstat`) and descriptor cleanup on failure.
+/// Brackets the blocking `flock` wait with `std.rt.enter_blocking(.Syscall)` on non-WASM targets
+/// off a green carrier. Same regular-file checks (`O_NOFOLLOW`, `fstat`) and descriptor cleanup on
+/// failure.
+///
+/// On a Linux `GreenTasks` carrier, switches to other tasks while waiting by polling non-blocking
+/// `flock` with 1 ms green sleeps: a freed lock is seen up to 1 ms late and each waiter issues one
+/// syscall per millisecond, the waiter is not in the kernel lock queue (so continuous kernel
+/// waiters in other processes can starve it), and scope cancellation does not end the wait.
 pub fn std.os.lock_file_blocking(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     lock_file_with(path, std.os.FlockMode.Exclusive)?
 }
@@ -150,14 +156,7 @@ priv fn lock_file_with(path: str, mode: std.os.FlockMode) -> std.os.Fd needs { s
             if kind is std.sys.FileKind.Dir { std.os.EISDIR } else { std.os.EINVAL }
         } else {
             try {
-                let blocks: bool = !(std.os.target() is .Wasm) && fs_flock_blocks(mode)
-                let tok: std.rt.BlockToken = if blocks {
-                    std.rt.enter_blocking(std.rt.BlockKind.Syscall)
-                } else {
-                    std.rt.block_token_none()
-                }
-                defer std.rt.exit_blocking(tok)
-                std.os.flock(fd, mode)?
+                fs_flock_wait(fd, mode)?
                 0
             } catch {
                 std.os.Errno { code } => code,
