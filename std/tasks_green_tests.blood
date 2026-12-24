@@ -1313,11 +1313,11 @@ priv fn gfl_trap_off_carrier() {
 test "GreenTasks: green_fork_local guards trap at the call before scope exit" {
     if !green_tasks_supported() { return () }
     let (st1, msg1) = green_test_child_report(|| -> () { gfl_trap_wrong_owner() })
-    assert (st1 & 127i32) == 0i32 && ((st1 >> 8i32) & 255i32) == 101i32 && msg1.contains("requires_violation")
+    assert (st1 & 127i32) == 0i32 && ((st1 >> 8i32) & 255i32) == 101i32 && msg1.contains("requires_violation") && msg1.contains("std.tasks.det_owner_check")
     let (st2, msg2) = green_test_child_report(|| -> () { gfl_trap_fork_on_set() })
-    assert (st2 & 127i32) == 0i32 && ((st2 >> 8i32) & 255i32) == 101i32 && msg2.contains("requires_violation")
+    assert (st2 & 127i32) == 0i32 && ((st2 >> 8i32) & 255i32) == 101i32 && msg2.contains("requires_violation") && msg2.contains("std.tasks.det_owner_check")
     let (st3, msg3) = green_test_child_report(|| -> () { gfl_trap_off_carrier() })
-    assert (st3 & 127i32) == 0i32 && ((st3 >> 8i32) & 255i32) == 101i32 && msg3.contains("requires_violation")
+    assert (st3 & 127i32) == 0i32 && ((st3 >> 8i32) & 255i32) == 101i32 && msg3.contains("requires_violation") && msg3.contains("std.tasks.det_owner_check")
 }
 
 /// Builds a probe program using `entry_fn` (`probe_spawn_each_on` or `probe_spawn_each_spread`)

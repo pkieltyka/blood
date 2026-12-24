@@ -4123,7 +4123,7 @@ test "green helpers: thread creation failure, sched failure, tight budget, and f
         }
         let ktid2: u64 = std.rt.atomic_load_at<u64>(spike_probe_addr(t2_ktid), std.sync.Ordering.Acquire)
         assert ktid2 != 0u64
-        let sleep_deadline: u64 = std.rt.monotonic_ns() + 5_000_000_000u64
+        let sleep_deadline: u64 = std.rt.monotonic_ns() + 3_000_000_000u64
         while !green_test_tid_sleeping(ktid2) {
             if std.rt.monotonic_ns() >= sleep_deadline {
                 provide { std.os.Libc } {
@@ -4702,7 +4702,7 @@ priv fn green_test_helper_burst_and_trim(n: u64, hold_extra: bool) -> (u64, u64,
                 let _ = green_park_point(extra_gate_a, 0u32, std.Option.None)
             }
         })
-        green_test_wait_u64_ge(extra_arrived_a, 1u64, 5_000_000_000u64)
+        green_test_wait_u64_ge(extra_arrived_a, 1u64, 3_000_000_000u64)
     }
     for _ in 0u64..n {
         assert green_test_spawn_on_helper(0u64, live_a, || -> () {
@@ -4712,7 +4712,7 @@ priv fn green_test_helper_burst_and_trim(n: u64, hold_extra: bool) -> (u64, u64,
             }
         })
     }
-    green_test_wait_u64_ge(arrived_a, n, 10_000_000_000u64)
+    green_test_wait_u64_ge(arrived_a, n, 3_000_000_000u64)
     // Snapshot peak inside a probe task on helper 0 so owner-only slab count is read safely.
     let peak_slabs_p = SpikeProbe {}
     let peak_slabs_a: u64 = spike_probe_addr(peak_slabs_p)
@@ -4729,7 +4729,7 @@ priv fn green_test_helper_burst_and_trim(n: u64, hold_extra: bool) -> (u64, u64,
     green_wake_u32(gate_a, true)
     green_test_wait_live_zero(live_a)
     // Sentinel proves helper 0 reached an idle wait strictly AFTER all `n` tasks finished.
-    green_test_wait_helper_idle_after(0u64, 10_000_000_000u64)
+    green_test_wait_helper_idle_after(0u64, 3_000_000_000u64)
 
     let after_slabs_p = SpikeProbe {}
     let after_slabs_a: u64 = spike_probe_addr(after_slabs_p)
@@ -4754,7 +4754,7 @@ priv fn green_test_helper_burst_and_trim(n: u64, hold_extra: bool) -> (u64, u64,
         std.rt.atomic_store_at<u32>(extra_gate_a, 1u32, std.sync.Ordering.Release)
         green_wake_u32(extra_gate_a, true)
         green_test_wait_live_zero(extra_live_a)
-        green_test_wait_helper_idle_after(0u64, 10_000_000_000u64)
+        green_test_wait_helper_idle_after(0u64, 3_000_000_000u64)
     }
     (peak_slabs, peak_map, after_slabs, after_map)
 }
@@ -4939,6 +4939,11 @@ test "green spread: spawn_each_on threads, shares, join, sibling progress, count
                     run_seen.push(std.sync.Atomic<u64>.new(0u64))
                     fin_seen.push(std.sync.Atomic<u64>.new(0u64))
                 }
+                let want_shares: [u64; 4] = [3u64, 3u64, 2u64, 2u64]
+                let share_gates: Vec<std.sync.WaitFlag> = Vec.new_linear<std.sync.WaitFlag>()
+                for _ in 0u64..4u64 {
+                    share_gates.push(std.sync.WaitFlag.new())
+                }
                 let slow_done = std.sync.Atomic<u64>.new(0u64)
                 let sib_ticks = std.sync.Atomic<u64>.new(0u64)
                 let sib_stop = std.sync.Atomic<u64>.new(0u64)
@@ -4977,8 +4982,13 @@ test "green spread: spawn_each_on threads, shares, join, sibling progress, count
                             let (_, ok) = peak[s].compare_exchange(old_p, cur, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
                             if ok { break }
                         }
-                        let _ = std.tasks.sleep(if s == 1u64 && q == 0u64 { 50_000_000u64 } else { 5_000_000u64 })
+                        if cur == want_shares[s] {
+                            share_gates[s].notify_all()
+                        } else if q < want_shares[s] {
+                            assert share_gates[s].wait_timeout(2_000_000_000u64)
+                        }
                         if s == 1u64 && q == 0u64 {
+                            let _ = std.tasks.sleep(50_000_000u64)
                             slow_done.store(1u64, std.sync.Ordering.Release)
                         }
                         let _ = run_seen[s * 8u64 + q].fetch_add(1u64, std.sync.Ordering.AcqRel)
@@ -4988,6 +4998,7 @@ test "green spread: spawn_each_on threads, shares, join, sibling progress, count
                 let elapsed: u64 = std.rt.monotonic_ns() - t0
                 sib_stop.store(1u64, std.sync.Ordering.Release)
                 sib.join_ok()
+                for g in move share_gates { std.sync.WaitFlag.close(move g) }
                 assert slow_done.load(std.sync.Ordering.Acquire) == 1u64
                 assert elapsed >= 45_000_000u64
                 assert sib_ticks.load(std.sync.Ordering.Acquire) >= 3u64
@@ -4999,10 +5010,9 @@ test "green spread: spawn_each_on threads, shares, join, sibling progress, count
                         assert ta != slot_tids[b].load(std.sync.Ordering.Acquire)
                     }
                 }
-                let want_shares: [u64; 4] = [3u64, 3u64, 2u64, 2u64]
                 for s in 0u64..4u64 {
                     let p: u64 = peak[s].load(std.sync.Ordering.Acquire)
-                    assert p >= 1u64 && p <= want_shares[s]
+                    assert p == want_shares[s]
                     assert active[s].load(std.sync.Ordering.Acquire) == 0u64
                 }
                 for i in 0u64..32u64 {
@@ -5159,7 +5169,7 @@ test "green spread: tasks of one carrier really take turns (plan test 5)" {
                         assert std.rt.carrier_slot() == 1u64
                         if item == 1u64 {
                             tid1.store(pool_tid(), std.sync.Ordering.Release)
-                            assert flag.wait_timeout(5_000_000_000u64)
+                            assert flag.wait_timeout(3_000_000_000u64)
                         } else {
                             tid2.store(pool_tid(), std.sync.Ordering.Release)
                             flag.notify_all()
@@ -5306,7 +5316,7 @@ test "green spread: cancel before start, while waiting in channel/sleep/socket, 
                 scope {
                     let parent_tok = std.tasks.scope_token()
                     let killer = fork {
-                        let deadline: u64 = std.rt.monotonic_ns() + 5_000_000_000u64
+                        let deadline: u64 = std.rt.monotonic_ns() + 3_000_000_000u64
                         while std.rt.atomic_load_at<u32>(hook + 0u64, std.sync.Ordering.Acquire) == 0u32 {
                             assert std.rt.monotonic_ns() < deadline
                             let _ = provide { ThreadSys } { ThreadSys.yield_now() }
@@ -5544,7 +5554,7 @@ test "green spread: hub locks under concurrent cancel and retirement across carr
                             // Arm a cancellable wait so this item's hub links into parent_tok's hub.
                             let _ = std.tasks.sleep(1_000u64)
                             let _ = lined_up.fetch_add(1u64, std.sync.Ordering.AcqRel)
-                            assert release.wait_timeout(5_000_000_000u64)
+                            assert release.wait_timeout(3_000_000_000u64)
                             let _ = std.tasks.sleep(100_000u64)
                         },
                     )
