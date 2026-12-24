@@ -1380,7 +1380,7 @@ priv fn green_spread_probe_src(entry_fn: str, mode: u64) -> str {
         "            handle,",
         "        )",
         "    }",
-        "    if let Option.Some(e) = std.sync.Mutex.into_inner(move fatal) { fail e }",
+        "    if std.sync.Mutex.into_inner(move fatal) is .Some(e) { fail e }",
         "}",
         "priv fn call_server(listeners: Vec<std.os.Fd>, handlers: std.tasks.CancelToken) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {",
         call_body,
