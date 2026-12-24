@@ -176,6 +176,10 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     fn make_dir_all(path: str) fails { std.sys.IoError };
     /// Removes the file, link or whole directory tree at `path`, like `rm -r`, unlinking a
     /// symlink and never following it. A `path` that is already gone is done, not a failure.
+    ///
+    /// On a Linux `GreenTasks` carrier, `SystemFs` runs the removal on a blocking worker when one
+    /// is free so other tasks on the carrier can run meanwhile, and falls back to a direct call
+    /// when all blocking workers are busy. Scope cancellation does not interrupt the call.
     fn remove_tree(path: str) fails { std.sys.IoError };
     /// Opens `path` as `how` asks (permission bits `0644` when it creates the file). The
     /// descriptor is close-on-exec, and `close` is the only way to give it back.
@@ -186,6 +190,10 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     /// Writes all of `bytes` to `fd`.
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
     /// Flushes `fd`'s written bytes as `how` asks (`std.os.sync_as`).
+    ///
+    /// On a Linux `GreenTasks` carrier, `SystemFs` runs the flush on a blocking worker when one is
+    /// free so other tasks on the carrier can run meanwhile, and falls back to a direct call when
+    /// all blocking workers are busy. Scope cancellation does not interrupt the call.
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError };
     /// Takes the advisory lock `how` names on `fd`, or releases it (`Unlock`). A whole-file lock
     /// request replaces the previous whole-file mode for the same open file description; repeating
@@ -526,8 +534,9 @@ priv fn fs_flock_wait(fd: std.os.Fd, how: std.os.FlockMode) needs { std.os.Libc 
 /// `IoError` raised here, naming the path. Blocking file, lock, sync, listing, mapping,
 /// path-resolve, make_dir_all and remove_tree operations bracket their host calls with
 /// `std.rt.enter_blocking(.Syscall)` on non-WASM targets, skipping zero-length reads/writes
-/// and non-blocking flock modes (blocking flock on a Linux `GreenTasks` carrier polls
-/// non-blocking with 1 ms green sleeps instead); single-step metadata, path-entry and
+/// and non-blocking flock modes (on a Linux `GreenTasks` carrier, blocking flock polls
+/// non-blocking with 1 ms green sleeps, and `sync`/`remove_tree` hand off to a blocking worker
+/// when one is free); single-step metadata, path-entry and
 /// set-times calls stay unbracketed.
 pub layer std.sys.SystemFs: std.sys.Fs {
     /// The file's bytes as one list: the read's buffer handed over whole, not copied byte by
@@ -721,13 +730,15 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn remove_tree(path: str) fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.remove_all(path)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, path),
-        }
+        let code: i32 = fs_errno_parked(|| -> i32 {
+            try {
+                provide { std.os.Libc } { std.os.remove_all(path)? }
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        });
+        if code != 0i32 { fail std.sys.io_of(code, path) }
     }
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         let tok = fs_enter_blocking();
@@ -757,13 +768,15 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.sync_as(fd, how)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
-        }
+        let code: i32 = fs_errno_parked(|| -> i32 {
+            try {
+                provide { std.os.Libc } { std.os.sync_as(fd, how)? }
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        });
+        if code != 0i32 { fail std.sys.io_of(code, "") }
     }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
         try {
