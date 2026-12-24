@@ -102,6 +102,30 @@ The parts were measured one by one and overlap a little, so they do not add up t
 The wait contains a failed read and the look at the socket's mode, 500 to 525 cycles, and then the timeout, two
 `epoll_ctl` calls, one `epoll_wait` and the scheduler's own work. In the server up to 64 waits share an `epoll_wait`.
 
+## After step A of #23: the registration stays between two waits
+
+A wait that ended with an event no longer removes its `epoll` registration, so the next wait makes one `epoll_ctl`
+call instead of two. Three rounds each on one core, before and after in turn, same base and benchmark, window 8 s,
+for `wait-50k-sib` 10 s. Medians.
+
+| Load | | Before | After | |
+|---|---|---|---|---|
+| `record-100` | echoes per second | 113,100 | 126,700 | +12 % |
+| | CPU time per echo | 6.5 µs | 5.6 µs | |
+| `echo-104` | echoes per second | 119,100 | 134,500 | +13 % |
+| | CPU time per echo | 6.0 µs | 5.1 µs | |
+| `echo-1000` | echoes per second | 115,700 | 132,800 | +15 % |
+| | CPU time per echo | 6.3 µs | 5.2 µs | |
+| `wait-50k-sib` | CPU time per request | 13.1 µs | 12.4 µs | |
+| | p99 above 100 ms | 83 ms | 80 ms | unchanged |
+
+- `epoll_ctl` calls per wait, from a trace of `record-100`: 2.00 before, 1.00 after.
+- The gain is mostly in the kernel: the user cycles per `record-100` echo went from about 3,850 to 3,580 and 3,700.
+- Go does 144,500 `record-100` echoes per second with 4.7 µs each (section above).
+- **The late replies of #36 stay.** While the second thread of the core is busy, `wait-50k-sib` still falls behind.
+- One `echo-104` run of each side had a busy second thread (24 % before, 15 % after) and was the slowest of its
+  three. The runs of a side differ by at most 8 % there, 3 % in the other echo loads.
+
 ## The standard library before and after, under PoolTasks
 
 Before is upstream's 60c24dd17b52511a87640942ba29cc56fb86b732. The two `std` are built with the same compiler.
