@@ -2816,7 +2816,7 @@ test "green idle: an idle carrier and a green system wait both call pool_block_h
         let (st, _) = green_test_child(|| -> () { green_owed_blocking_worker_child(how, true) })
         assert st == 0i32
     }
-    // Same check when the parent mapped an empty `pool_page()` (`POOL_IDLE`, `BLK_OWNER_PID_OFF == 0`)
+    // Same check when the parent mapped an empty `pool_page()` (`POOL_IDLE`, `BLK_GREEN_QUEUED_OFF == 0`)
     // before `fork()` and the child inherits it without resetting `ROOT_POOL_PAGE`.
     let (st_fork, msg_fork) = green_test_child(|| -> () {
         std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
@@ -2824,7 +2824,7 @@ test "green idle: an idle carrier and a green system wait both call pool_block_h
         assert page != 0u64 && pool_state() == POOL_IDLE
         let parent_pid: u64 = green_pid_u64()
         assert std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) == parent_pid
-        assert std.rt.atomic_load_at<u64>(page + BLK_OWNER_PID_OFF, std.sync.Ordering.Acquire) == 0u64
+        assert std.rt.atomic_load_at<u64>(page + BLK_GREEN_QUEUED_OFF, std.sync.Ordering.Acquire) == 0u64
         let (cst, cmsg) = green_test_child(|| -> () {
             assert std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) == parent_pid
             assert green_pid_u64() != parent_pid
