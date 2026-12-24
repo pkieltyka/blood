@@ -1362,7 +1362,6 @@ priv fn blocking_wake_green_at(page: u64, live: u64) {
 }
 
 /// [[blocking_wake_green_at]] against the root pool page.
-@overflow(wrap)
 priv fn blocking_wake_green(live: u64) {
     blocking_wake_green_at(0u64, live)
 }
