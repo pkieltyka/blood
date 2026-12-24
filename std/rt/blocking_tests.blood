@@ -2160,7 +2160,7 @@ test "green_offload 18: cold pool admits eight sequential hand-overs concurrentl
                     let h = fork {
                         let ok: bool = green_offload(|| -> () {
                             let _ = entered.fetch_add(1u64, std.sync.Ordering.SeqCst);
-                            let _ = gate.wait_timeout(5_000_000_000u64)
+                            assert gate.wait_cancel(std.Option.None)
                         });
                         if !ok { let _ = refused.fetch_add(1u64, std.sync.Ordering.SeqCst) }
                         ok
