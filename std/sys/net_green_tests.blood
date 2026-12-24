@@ -2088,18 +2088,24 @@ test "net green: a wait that finds no limit is remembered for its direction, onc
         assert ng_recv_late(srv, cli, 2u64)
         assert ng_flags(raw) == Option.Some(std.rt.GREEN_FD_NO_RECV_TIMEOUT)
 
-        // The other direction: a send that waits for room.
+        // The other direction: a send of far more than both buffers hold has to wait for room, because the
+        // reader takes nothing before the note of that wait is there (or five seconds have passed).
         let sent: u64 = ng_fill_send_buf(srv);
         assert sent > 0u64
+        let more: Vec<u8> = Vec.filled<u8>(262144u64, 1u8);
+        let both: u64 = std.rt.GREEN_FD_NO_RECV_TIMEOUT | std.rt.GREEN_FD_NO_SEND_TIMEOUT;
         provide { std.tasks.Tasks = std.tasks.GreenTasks } {
             scope {
-                let writer = fork { try { std.sys.Net.send(srv, [1u8])?; true } catch { std.sys.IoError { .. } => false } };
+                let writer = fork { try { std.sys.Net.send(srv, more.view_of())?; true } catch { std.sys.IoError { .. } => false } };
                 let reader = fork {
-                    ng_sleep_ms(2u64);
+                    for _ in 0u64..5_000u64 {
+                        if ng_flags(raw) == Option.Some(both) { break }
+                        ng_sleep_ms(1u64)
+                    }
                     let sink = std.bytes.Bytes.with_capacity(65536u64);
                     let got: u64 = 0u64;
                     try {
-                        while got < sent + 1u64 {
+                        while got < sent + 262144u64 {
                             sink.clear();
                             let n: u64 = std.sys.Net.recv(cli, mut sink)?;
                             if n == 0u64 { break }
@@ -2111,26 +2117,33 @@ test "net green: a wait that finds no limit is remembered for its direction, onc
                     }
                 };
                 let wrote: bool = writer.join_ok();
-                assert reader.join_ok() == sent + 1u64
+                assert reader.join_ok() == sent + 262144u64
                 assert wrote
             }
         }
-        assert ng_flags(raw) == Option.Some(std.rt.GREEN_FD_NO_RECV_TIMEOUT | std.rt.GREEN_FD_NO_SEND_TIMEOUT)
+        assert ng_flags(raw) == Option.Some(both)
 
         // A number in a part of the table where no task has waited: the first wait only makes the entry.
         let high: i32 = -1i32;
         let from: i32 = 1024i32;
-        while high < 0i32 {
+        while high < 0i32 && from.to_u64() < std.rt.GREEN_FD_MAX {
             if ng_flags(from) is Option.None {
                 high = ng_dup_from(raw, from);
-                if high < 0i32 { return } // RLIMIT_NOFILE ends below every unused part.
+                if high < 0i32 {
+                    provide { std.os.Libc } {
+                        std.os.write_stderr("skip the last part of std.sys.net_green_tests (note-put): RLIMIT_NOFILE is not above $from\n")
+                    }
+                    return
+                }
                 if high >= from + 1024i32 {
-                    assert (try { provide { NetGreenSys } { NetGreenSys.close(high)? } } catch { std.os.Errno { .. } => -1i32 }) == 0i32
+                    assert ng_close_raw(high)
                     high = -1i32
                 }
             }
             from += 1024i32
         }
+        // Every part of the table has an entry already: nothing left to test this on.
+        assert high >= 1024i32
         let far: std.os.Fd = std.os.from_raw(high);
         defer std.sys.Net.close_quiet(move far)
         assert ng_flags(high) is Option.None
@@ -2145,7 +2158,14 @@ test "net green: a wait that finds no limit is remembered for its direction, onc
 
 /// A duplicate of `raw` on the first free number from `from` on, or -1.
 priv fn ng_dup_from(raw: i32, from: i32) -> i32 {
+    if !std.os.linux() { return -1i32 }
     try { provide { NetGreenSys } { NetGreenSys.fcntl(raw, 0i32, from)? } } catch { std.os.Errno { .. } => -1i32 }
+}
+
+/// Closes `raw` as native code does, without a word to std.
+priv fn ng_close_raw(raw: i32) -> bool {
+    if !std.os.linux() { return false }
+    (try { provide { NetGreenSys } { NetGreenSys.close(raw)? } } catch { std.os.Errno { .. } => -1i32 }) == 0i32
 }
 
 /// On a green carrier of its own, limits `recv` on `raw` to 30 ms with `Net.set_timeouts`.
@@ -2246,7 +2266,7 @@ test "net green: a number that std gets back or gives to a new socket starts wit
             fill.push(move f);
             if above { break }
         }
-        assert (try { provide { NetGreenSys } { NetGreenSys.close(old_raw)? } } catch { std.os.Errno { .. } => -1i32 }) == 0i32
+        assert ng_close_raw(old_raw)
         let conn: std.os.Fd = std.sys.Net.accept(l)?;
         defer std.sys.Net.close_quiet(move conn)
         assert conn.borrow().raw_fd() == old_raw
@@ -2288,14 +2308,17 @@ test "net green: an answer that is out of date, unproven or without an entry is 
         assert net_resolve_sock_deadline(raw, false, SockDeadline.Unchecked) is SockDeadline.At { .. }
         std.sys.Net.set_timeouts(srv, Option.None, Option.None)?;
 
-        // The question itself fails: the number was closed a moment ago, in the part of the table in use.
-        let gone: i32 = ng_dup_from(raw, 900i32);
-        assert gone >= 900i32 && gone < 1024i32
-        assert (try { provide { NetGreenSys } { NetGreenSys.close(gone)? } } catch { std.os.Errno { .. } => -1i32 }) == 0i32
-        std.rt.green_fd_note_drop(gone);
-        assert ng_flags(gone) == Option.Some(0u64)
-        assert net_ask_sock_deadline(gone, false, std.rt.green_fd_note(gone)) is SockDeadline.None
-        assert ng_flags(gone) == Option.Some(0u64)
+        // The question itself fails: this descriptor is no socket. Its number is in the part of the table
+        // that `raw` has an entry in.
+        let null_fd: std.os.Fd = std.os.open("/dev/null", 0i32, 0u32)?;
+        defer std.sys.Net.close_quiet(move null_fd)
+        let other: i32 = ng_dup_from(null_fd.borrow().raw_fd(), raw);
+        assert other > raw && other / 1024i32 == raw / 1024i32
+        let no_sock: std.os.Fd = std.os.from_raw(other);
+        defer std.sys.Net.close_quiet(move no_sock)
+        assert ng_flags(other) == Option.Some(0u64)
+        assert net_ask_sock_deadline(other, false, std.rt.green_fd_note(other)) is SockDeadline.None
+        assert ng_flags(other) == Option.Some(0u64)
 
         // A pool thread neither remembers "none" nor relies on it.
         let pool_none: bool = ng_resolves_to_none_off_pool(raw);
