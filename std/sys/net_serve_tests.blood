@@ -1076,6 +1076,195 @@ test "serve: in a scope that is cancelled already it returns at once and the por
     }
 }
 
+priv struct SvModeState {
+    /// How often a listener was set non-blocking.
+    priv sets: std.sync.Atomic<u64>,
+    /// The descriptor that `native_fd` denies, or -1.
+    priv hidden: std.sync.Atomic<i32>,
+}
+
+priv fn sv_mode_hidden(state: std.sync.Shared<SvModeState>) -> i32 {
+    std.sync.Shared.with<SvModeState, i32>(state, |st: SvModeState| -> i32 { st.hidden.load(std.sync.Ordering.Acquire) })
+}
+
+priv layer SvModeNet(move state: std.sync.Shared<SvModeState>): std.sys.Net needs { std.sys.Net } {
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        if on {
+            std.sync.Shared.with<SvModeState, ()>(state, |st: SvModeState| -> () { let _ = st.sets.fetch_add(1u64, std.sync.Ordering.AcqRel) })
+        }
+        std.sys.Net.set_nonblocking(fd, on)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        if sv_mode_hidden(state) == fd.borrow().raw_fd() { return Option.None }
+        std.sys.Net.native_fd(fd)
+    }
+    ..
+}
+
+/// The descriptor in slot `k`, or -1.
+priv fn sv_slot_raw(ls: ServeListeners, k: u64) -> i32 {
+    let slots: [std.sync.Mutex<Option<std.os.Fd>>] = ls.slots.view_linear()
+    let raw = slots[k].try_with { mut l =>
+        match l {
+            .Some(ref_fd) => ref_fd.borrow().raw_fd(),
+            .None => -1i32,
+        }
+    }
+    raw ?? -1i32
+}
+
+priv fn sv_raw_is_nonblocking(raw: i32) -> bool {
+    provide { std.os.Libc } {
+        try { (std.os.Libc.fcntl(raw, std.os.F_GETFL, 0i32)? & std.os.O_NONBLOCK) != 0i32 } catch { std.os.Errno { .. } => false }
+    }
+}
+
+/// Serves 16 clients on two listeners and stops. Returns how many clients got their answer, how many
+/// connections were blocking, how often a listener was set non-blocking, and whether both were non-blocking
+/// while the server ran. With `hide`, `native_fd` denies the second listener.
+priv fn sv_serve_modes(hide: bool) -> (u64, u64, u64, bool) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let ls = serve_listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 2u64, 64u64)?
+    let port = ls.port
+    let raw0 = sv_slot_raw(ls, 0u64)
+    let raw1 = sv_slot_raw(ls, 1u64)
+    let state = std.sync.Shared.new<SvModeState>(SvModeState {
+        sets: std.sync.Atomic.new(0u64),
+        hidden: std.sync.Atomic.new(if hide { raw1 } else { -1i32 }),
+    })
+    defer std.sync.Shared.release<SvModeState>(move state)
+    let answered = std.sync.Atomic.new(0u64)
+    let blocking = std.sync.Atomic.new(0u64)
+    let both = std.sync.Atomic.new(0u64)
+    let ended: Result<(), std.sys.IoError> = scope {
+        let server = std.tasks.scope_token()
+        let clients = fork {
+            for i in 0u64..16u64 {
+                if sv_client(port, (i + 1u64).to_u8()) { let _ = sv_inc(answered) }
+            }
+            if sv_raw_is_nonblocking(raw0) && sv_raw_is_nonblocking(raw1) { let _ = sv_inc(both) }
+            server.cancel()
+        }
+        let h = state.share()
+        let r: Result<(), std.sys.IoError> = provide { SvModeNet(move h) } {
+            try {
+                serve_listeners(ls, 0u64) { conn =>
+                    if sv_fd_is_blocking(conn) { let _ = sv_inc(blocking) }
+                    sv_echo(conn)
+                }?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+        }
+        clients.join_ok()
+        r
+    }
+    serve_close_all(move ls)
+    let sets = std.sync.Shared.with<SvModeState, u64>(state, |st: SvModeState| -> u64 { st.sets.load(std.sync.Ordering.Acquire) })
+    ended?
+    (sv_get(answered), sv_get(blocking), sets, sv_get(both) == 1u64)
+}
+
+test "serve: its listeners are non-blocking and its connections blocking (GreenTasks)" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_two_carriers("listener mode") { return }
+        let (answered, blocking, sets, both) = sv_serve_modes(false)?
+        assert answered == 16u64 && blocking == 16u64
+        assert sets == 2u64 && both
+    }
+}
+
+test "serve: one listener without a native descriptor leaves every listener blocking (GreenTasks)" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_two_carriers("listener without a descriptor") { return }
+        let (answered, blocking, sets, _) = sv_serve_modes(true)?
+        assert answered == 16u64 && blocking == 16u64
+        assert sets == 0u64
+    }
+}
+
+priv struct SvRefuseState {
+    priv refuse: std.sync.Atomic<u64>,
+    priv tries: std.sync.Atomic<u64>,
+}
+
+priv fn sv_refuse_try(state: std.sync.Shared<SvRefuseState>) -> bool {
+    std.sync.Shared.with<SvRefuseState, bool>(state, |st: SvRefuseState| -> bool {
+        let no = sv_get(st.refuse) == 1u64
+        if no { let _ = sv_inc(st.tries) }
+        no
+    })
+}
+
+priv fn sv_refuse_end(state: std.sync.Shared<SvRefuseState>) {
+    std.sync.Shared.with<SvRefuseState, ()>(state, |st: SvRefuseState| -> () { st.refuse.store(0u64, std.sync.Ordering.Release) })
+}
+
+/// Says `WouldBlock` to every accept while `refuse` is set, also when a client waits, and counts those.
+priv layer SvRefuseNet(move state: std.sync.Shared<SvRefuseState>): std.sys.Net needs { std.sys.Net } {
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if sv_refuse_try(state) { fail std.sys.io_of(std.os.EAGAIN, "") }
+        std.sys.Net.accept(listener)?
+    }
+    ..
+}
+
+/// One client waits 300 ms while its accept is refused, then ten more come one after the other. Returns whether
+/// all got their answers, how often accept was refused, after how many milliseconds the refusing ended, and the
+/// nanoseconds of the fastest of the ten.
+priv fn sv_serve_refusing() -> (bool, u64, u64, u64) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let ls = serve_listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }, 1u64, 64u64)?
+    let port = ls.port
+    let state = std.sync.Shared.new<SvRefuseState>(SvRefuseState { refuse: std.sync.Atomic.new(1u64), tries: std.sync.Atomic.new(0u64) })
+    defer std.sync.Shared.release<SvRefuseState>(move state)
+    let answered = std.sync.Atomic.new(0u64)
+    let took_ms = std.sync.Atomic.new(0u64)
+    let fastest = std.sync.Atomic.new(0u64)
+    let t0 = std.rt.monotonic_ns()
+    let ended: Result<(), std.sys.IoError> = scope {
+        let server = std.tasks.scope_token()
+        let client = fork {
+            if sv_client(port, 7u8) { let _ = sv_inc(answered) }
+            let least = 1_000_000_000u64
+            for _ in 0u64..10u64 {
+                // Time for the server to wait again.
+                sv_ms(2i64)
+                let from = std.rt.monotonic_ns()
+                if sv_client(port, 8u8) { let _ = sv_inc(answered) }
+                least = std.num.min<u64>(least, std.rt.monotonic_ns() - from)
+            }
+            fastest.store(least, std.sync.Ordering.Release)
+            server.cancel()
+        }
+        let timer = fork {
+            sv_ms(300i64)
+            sv_refuse_end(state)
+            took_ms.store((std.rt.monotonic_ns() - t0) / 1_000_000u64, std.sync.Ordering.Release)
+        }
+        let h = state.share()
+        let r: Result<(), std.sys.IoError> = provide { SvRefuseNet(move h) } {
+            try { serve_listeners(ls, 0u64) { conn => sv_echo(conn) }?; Result.Ok(()) } catch { e => Result.Err(e) }
+        }
+        client.join_ok()
+        timer.join_ok()
+        r
+    }
+    serve_close_all(move ls)
+    let tries = std.sync.Shared.with<SvRefuseState, u64>(state, |st: SvRefuseState| -> u64 { sv_get(st.tries) })
+    ended?
+    (sv_get(answered) == 11u64, tries, sv_get(took_ms), sv_get(fastest))
+}
+
+test "serve: an accept that a layer refuses while a client waits is tried again after a pause (GreenTasks)" {
+    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
+        if !sv_green("refused accept") { return }
+        let (answered, tries, ms, fastest) = sv_serve_refusing()?
+        assert answered
+        // Two tries, one before the wait and one after it, and then a pause of 10 ms.
+        assert tries >= 4u64 && tries <= 2u64 * (ms / 10u64 + 2u64)
+        // A connection that ends the wait is accepted without the pause.
+        assert fastest < 10_000_000u64
+    }
+}
+
 priv struct SvFailSlotState {
     priv go: std.sync.WaitFlag,
     priv failed_at: std.sync.Atomic<u64>,
