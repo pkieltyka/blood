@@ -3,7 +3,7 @@ namespace std;
 
 priv fn sv_get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
 
-/// Whether `GreenTasks` runs on green threads here. Elsewhere it runs on `PoolTasks`, where a cancel does not wake a waiting accept.
+/// Whether `GreenTasks` runs on green threads here. Elsewhere it runs on `PoolTasks`, where a waiting accept notices a cancel later.
 priv fn sv_green(name: str) -> bool {
     if std.rt.green_platform_ok() { return true }
     if std.os.target_os() < 2u8 {
@@ -86,13 +86,13 @@ test "serve_each: 200 connections, then a cancel wakes the waiting accept (Green
         assert sv_get(n.good) == 200u64 && std.rt.monotonic_ns() - sv_get(n.fired) < 1_000_000_000u64
     }
 }
-test "serve_each: 200 connections, then a cancel and one more connection end it (PoolTasks)" {
+test "serve_each: 200 connections, then a cancel ends the waiting accept (PoolTasks)" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live } {
         let l = sv_listen()?
         defer std.sys.Net.close_quiet(move l)
         let n = sv_count()
-        sv_scope(l, 8u64, 4u64, 50u64, true, 0i64, n)?
-        assert sv_get(n.good) == 200u64
+        sv_scope(l, 8u64, 4u64, 50u64, false, 0i64, n)?
+        assert sv_get(n.good) == 200u64 && std.rt.monotonic_ns() - sv_get(n.fired) < 1_000_000_000u64
     }
 }
 test "serve_each: a cancel ends a non-blocking listener's loop without a connection (PoolTasks)" {
@@ -143,7 +143,7 @@ test "serve_each: every accept error is in its group" {
     }
 }
 
-test "serve_each: a cancel ends the loop within the listener's receive timeout (PoolTasks, GreenTasks)" {
+test "serve_each: a cancel ends the loop of a listener with a receive timeout (PoolTasks, GreenTasks)" {
     // Elsewhere accept ignores that timeout.
     if !std.os.linux() { return }
     provide { std.sys.Net.Live } {
@@ -210,14 +210,14 @@ test "serve_each: a handler finishes within the grace time, and the server ends 
         }
     }
 }
-test "serve_each: a stuck handler ends after the grace time, also at the limit (GreenTasks)" {
-    if !sv_green("stuck handler") { return }
-    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
-        for limit in [1u64, 8u64] {
+test "serve_each: a stuck handler ends after the grace time, also at the limit (GreenTasks, PoolTasks)" {
+    provide { std.sys.Net.Live } {
+        for (green, limit) in [(true, 1u64), (true, 8u64), (false, 1u64), (false, 8u64)] {
+            if green && !sv_green("stuck handler") { continue }
             let l = sv_listen()?
             defer std.sys.Net.close_quiet(move l)
             let n = sv_count()
-            let got = sv_gentle(l, limit, 100i64, false, false, n)?
+            let got = if green { provide { std.tasks.GreenTasks } { sv_gentle(l, limit, 100i64, false, false, n)? } } else { provide { std.tasks.PoolTasks } { sv_gentle(l, limit, 100i64, false, false, n)? } }
             let took = std.rt.monotonic_ns() - sv_get(n.fired)
             assert got == 0u64 && sv_get(n.done) == 0u64 && sv_get(n.most) == 1u64
             assert took >= 100_000_000u64 && took < 5_000_000_000u64
@@ -529,24 +529,29 @@ test "serve_each: in a scope that is cancelled already it returns at once (Green
 }
 
 /// A handler waits for the rest of a request when the scope is cancelled.
-test "serve_each: a cancel in the middle of a request ends the handler and closes the connection (GreenTasks)" {
-    if !sv_green("middle of a request") { return }
-    provide { std.tasks.GreenTasks, std.sys.Net.Live } {
-        let l = sv_listen()?
-        defer std.sys.Net.close_quiet(move l)
-        let port = std.sys.Net.local_port(l)?
-        let n = sv_count()
-        let code = std.sync.Atomic.new<u64>(0u64)
-        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-        defer std.sys.Net.close_quiet(move c)
-        std.sys.Net.send(c, [1u8, 2u8])?
-        scope {
-            let tok = std.tasks.scope_token()
-            sv_midway(l, tok, n, code)
+test "serve_each: a cancel in the middle of a request ends the handler and closes the connection (GreenTasks, PoolTasks)" {
+    for green in [true, false] {
+        if green && !sv_green("middle of a request") { continue }
+        provide { std.sys.Net.Live } {
+            let l = sv_listen()?
+            defer std.sys.Net.close_quiet(move l)
+            let port = std.sys.Net.local_port(l)?
+            let n = sv_count()
+            let code = std.sync.Atomic.new<u64>(0u64)
+            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move c)
+            std.sys.Net.send(c, [1u8, 2u8])?
+            if green { provide { std.tasks.GreenTasks } { sv_midway_scope(l, n, code) } } else { provide { std.tasks.PoolTasks } { sv_midway_scope(l, n, code) } }
+            let rx = std.bytes.Bytes.new()
+            let left: u64 = try { std.sys.Net.recv(c, mut rx)? } catch { std.sys.IoError { .. } => 99u64 }
+            assert sv_get(code) == std.os.ECANCELED.to_u64() && left == 0u64
         }
-        let rx = std.bytes.Bytes.new()
-        let left: u64 = try { std.sys.Net.recv(c, mut rx)? } catch { std.sys.IoError { .. } => 99u64 }
-        assert sv_get(code) == std.os.ECANCELED.to_u64() && left == 0u64
+    }
+}
+priv fn sv_midway_scope(l: std.os.Fd, n: SvCount, code: std.sync.Atomic<u64>) needs { std.tasks.Tasks, std.sys.Net } {
+    scope {
+        let tok = std.tasks.scope_token()
+        sv_midway(l, tok, n, code)
     }
 }
 priv fn sv_midway(l: std.os.Fd, tok: std.tasks.CancelToken, n: SvCount, code: std.sync.Atomic<u64>) needs { std.tasks.Tasks, std.sys.Net } {

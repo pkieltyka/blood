@@ -3767,7 +3767,8 @@ priv const SPAWN_EACH_TRAP_POLL_NS: u64 = 10_000_000u64
 /// - **Stop.** When `next` returns `.None`, the running tasks go on to their end.
 /// - **Cancel.** Cancelling the enclosing scope starts no new item and reaches every `run` and a
 ///   waiting `next`, which must end by themselves; an item `next` still returns is run and
-///   finished. Under [[PoolTasks]] a cancel does not wake a `next` that is blocked in accept.
+///   finished. Under [[PoolTasks]] a `next` that waits in `Net.accept` notices the cancel after up to
+///   250 ms ([[std.sys.Net.Live]] names the exceptions).
 /// - **Errors.** The closures cannot fail and handle their own errors. When `next` or `run` traps,
 ///   `finish` is not called.
 /// - **Layers.** Each task holds a thread under [[PoolTasks]], whose thread cap

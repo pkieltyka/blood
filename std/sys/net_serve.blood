@@ -121,9 +121,9 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 ///   `PoolTasks`, such as macOS and Windows), `serve` opens one non-blocking listener and checks
 ///   for a cancel every 10 ms so an idle server stops without another connection; on macOS and
 ///   Windows accepted sockets are switched back to blocking mode, and `reuse_port: true` fails
-///   `ENOPROTOOPT` on Windows. A cancel does not wake a `PoolTasks` handler blocked in `recv`, so
-///   set connection timeouts with [[std.sys.Net.set_timeouts]]. For a Unix-domain socket or a
-///   listener you opened yourself, use [[std.sys.Net.serve_each]] on one core.
+///   `ENOPROTOOPT` on Windows. A `PoolTasks` handler that waits in `recv` notices a cancel after up to
+///   250 ms. For a Unix-domain socket or a listener you opened yourself, use
+///   [[std.sys.Net.serve_each]] on one core.
 /// - **Refused layers.** Fails `IoKind.Invalid` before opening a listener under VM fibers, inside a
 ///   recoverable `@export`, on the serial [[std.tasks.Tasks.Deterministic]] layer, and under
 ///   [[std.tasks.PoolTasks]] (or `GreenTasks` running on it; under [[std.rt.OffPoolTasks]] the
@@ -408,19 +408,13 @@ priv fn serve_stop(
 ///   itself; other jobs that hold the pool's threads (a `stopper`, for example) need their own on
 ///   top, otherwise clients wait (with `GreenTasks` on green threads this does not arise).
 /// - **Stop under [[std.tasks.PoolTasks]],** and under `GreenTasks` where that runs on `PoolTasks`,
-///   such as on macOS and Windows. A cancel does not wake a blocked accept or `recv`. The
-///   accept ends with the next connection, which is closed unanswered. To end it without one:
-///   - Make the listener non-blocking with [[std.sys.Net.set_nonblocking]]. The loop then looks for a
-///     cancel every 10 ms. On macOS and Windows a connection starts in the listener's mode, so call
-///     `set_nonblocking(conn, false)` first in `handle`.
-///   - On Linux only, a receive timeout on the listener works too ([[std.sys.Net.set_timeouts]]). The
-///     loop looks once per timeout and pauses 10 ms before it accepts again. Each connection starts
-///     with the listener's timeouts, so a quiet client would be cut off after the same time: set the
-///     connection's own timeouts first in `handle`.
-///
-///   Both also apply to every other process that shares the listener. Connections need timeouts of
-///   their own in any case: the cancel after a grace time does not wake a handler blocked in `recv`
-///   either, and the server can outlast it.
+///   such as on macOS and Windows. A waiting accept or `recv` notices a cancel after up to 250 ms, the
+///   later the longer it has waited; a connection that arrives before that is closed unanswered. The
+///   documentation of [[std.sys.Net.Live]] names the calls that a cancel does not end, such as an accept
+///   whose connection went to another process on the same listener. With a non-blocking listener
+///   ([[std.sys.Net.set_nonblocking]]) the loop looks for a cancel every 10 ms instead; this also applies
+///   to every other process that shares it. On macOS and Windows a connection starts in the listener's
+///   mode, so call `set_nonblocking(conn, false)` first in `handle`.
 /// - **Slow clients.** A handler waits for its client without a limit. [[std.sys.Net.set_timeouts]]
 ///   limits each single wait, so a client that sends or takes one byte in time, again and again,
 ///   still keeps its handler. For a deadline on the whole request, put its calls into

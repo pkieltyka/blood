@@ -25,6 +25,8 @@ priv fn green_wait_sites(path: str) -> (u64, u64, u64) {
     if path.ends_with("/rt/term_exit/state.blood") { return (2, 1, 0) }
     // In-flight Waker drain, signal locks and Windows descriptor and directory locks.
     if path.ends_with("/sys/poll.blood") { return (1, 0, 0) }
+    // A pool task's turn at a listener. A green task waits in net_green_accept_loop and takes no turn.
+    if path.ends_with("/sys/net.blood") { return (1, 0, 0) }
     if path.ends_with("/sys/signals.blood") { return (1, 0, 0) }
     if path.ends_with("/sys/signals/linux_tid.blood") { return (1, 0, 0) }
     if path.ends_with("/os/win_fd_table.blood") { return (2, 0, 0) }
@@ -39,8 +41,8 @@ priv fn green_wait_sites(path: str) -> (u64, u64, u64) {
     if path.ends_with("/sync/wait_any.blood") { return (1, 0, 0) }
     // System waiters use private bells. Green waiters use park_cancel on the sequence.
     if path.ends_with("/sync/wait_flag.blood") { return (0, 0, 2) }
-    // Cancel pin drain, deterministic slots and VM timer. The hub links system arms only.
-    if path.ends_with("/tasks.blood") { return (4, 0, 1) }
+    // Cancel pin drain, deterministic slots and both waits of the VM timer. The hub links system arms only.
+    if path.ends_with("/tasks.blood") { return (5, 0, 1) }
     // Raw leaf lock and private bells. WaitFlag notifies green after the uncounted commit.
     if path.ends_with("/rt/wait_line.blood") { return (1, 5, 2) }
     (0, 0, 0)

@@ -62,7 +62,7 @@ Three rare limits:
 ## Servers
 `std.sys.Net.serve(addr, std.sys.ListenOptions {}, 10_000u64, std.time.seconds(10)) { conn => ... }?` listens across green carriers (up to the limit), handles each connection in a task (at most 10,000 at once), then closes it. Examples: `blood show --docs std.sys.Net.serve`.
 - **Stop:** cancel the calling scope's `scope_token()`. The listeners close; handlers are cancelled after the grace time (fourth argument).
-- **A listener of your own:** `Net.serve_each(listener, ...)`, on one core. Under `PoolTasks`, or `GreenTasks` running on it, a cancel wakes no blocked `accept` or `recv` there: make it non-blocking, and limit `recv` with `Net.set_timeouts` (on Linux `accept` too).
+- **A listener of your own:** `Net.serve_each(listener, ...)`, on one core. Under `PoolTasks`, or `GreenTasks` running on it, a waiting `accept` or `recv` notices a cancel after up to 250 ms.
 - Don't `fork` per `accept`: it can't own the `Fd`. Other items: `std.tasks.spawn_each`.
 
 ## Atomics, Mutex, Shared
