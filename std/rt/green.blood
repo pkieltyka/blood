@@ -113,14 +113,16 @@ priv const GFD_LOCK: u64 = 0u64;
 priv const GFD_ARMED: u64 = 4u64;
 priv const GFD_GEN: u64 = 8u64;
 priv const GFD_OWNER: u64 = 16u64;
+/// `u32`: closes of this number in progress.
 priv const GFD_CLOSING: u64 = 24u64;
+/// `u32`: whether a wait asked for [[GREEN_IO_ONCE]] since this number last had no waiter.
+priv const GFD_ONCE: u64 = 28u64;
 priv const GFD_READ_HEAD: u64 = 32u64;
 priv const GFD_WRITE_HEAD: u64 = 40u64;
 /// The scheduler whose epoll holds a registration of this number, or `0`. A registration outlives the
 /// wait that made it: with no waiter it is disarmed (`GFD_ARMED == 0`) and reports nothing.
 priv const GFD_HOLDER: u64 = 48u64;
-/// Whether a wait asked for [[GREEN_IO_ONCE]] since this number last had no waiter.
-priv const GFD_ONCE: u64 = 56u64;
+// The last word, at offset 56, is [[GFD_NOTE]] in `mem.blood`.
 
 /// Stack-allocated waiter node linked into a `GreenFdEntry`'s read or write list while parked.
 @repr(C) @interior_mut
@@ -1819,7 +1821,7 @@ priv fn green_io_entry_sync_epoll_locked(sched: u64, entry: u64, fd: i32, ep: i3
         | (if has_w { GREEN_EPOLLOUT } else { 0u32 });
     let armed: u32 = std.rt.atomic_load_at<u32>(entry + GFD_ARMED, std.sync.Ordering.Relaxed);
     if want == 0u32 {
-        if armed != 0u32 || rt_load_u64(entry, GFD_ONCE) != 0u64 { green_io_entry_drop_locked(entry, fd) }
+        if armed != 0u32 || std.rt.atomic_load_at<u32>(entry + GFD_ONCE, std.sync.Ordering.Relaxed) != 0u32 { green_io_entry_drop_locked(entry, fd) }
         rt_store_u64(entry, GFD_OWNER, 0u64);
         return 0i32
     }
@@ -1868,7 +1870,7 @@ priv fn green_poller_dispatch_event(sched: u64, events: u32, data: u64) {
     green_spin_lock(entry + GFD_LOCK);
     if rt_load_u64(entry, GFD_OWNER) != sched
         || rt_load_u64(entry, GFD_GEN) != ev_gen
-        || rt_load_u64(entry, GFD_CLOSING) != 0u64
+        || std.rt.atomic_load_at<u32>(entry + GFD_CLOSING, std.sync.Ordering.Relaxed) != 0u32
     {
         green_spin_unlock(entry + GFD_LOCK);
         return ()
@@ -2877,10 +2879,10 @@ priv fn green_io_final_poll_entry(page: u64, entry: u64, fd: i32, dir: u32, my_g
     if green_fd_entry_find(table_p, fd) != entry { return GREEN_IO_CLOSED }
     green_spin_lock(entry + GFD_LOCK);
     let gen_p: u64 = rt_load_u64(entry, GFD_GEN);
-    let cls_p: u64 = rt_load_u64(entry, GFD_CLOSING);
+    let cls_p: u32 = std.rt.atomic_load_at<u32>(entry + GFD_CLOSING, std.sync.Ordering.Relaxed);
     green_spin_unlock(entry + GFD_LOCK);
     if gen_p != my_gen { return GREEN_IO_CLOSED }
-    if cls_p != 0u64 { return GREEN_IO_TIMED_OUT }
+    if cls_p != 0u32 { return GREEN_IO_TIMED_OUT }
     let pr: i64 = green_io_poll_zero(fd, dir);
     let table_a: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
     if green_fd_entry_find(table_a, fd) != entry { return GREEN_IO_CLOSED }
@@ -2981,7 +2983,7 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, once: bool, deadline_ns: u64) -> i
             let _ = std.u64.black_box(w_a);
             return GREEN_IO_CLOSED
         }
-        if rt_load_u64(entry, GFD_CLOSING) != 0u64 {
+        if std.rt.atomic_load_at<u32>(entry + GFD_CLOSING, std.sync.Ordering.Relaxed) != 0u32 {
             // A fresh wait observing an in-progress close records `cur_gen` and sleeps green
             // (without attaching or polling) until `closing == 0`; an intervening close returns CLOSED.
             has_saved_gen = true;
@@ -3012,10 +3014,10 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, once: bool, deadline_ns: u64) -> i
             if green_fd_entry_find(table_p, fd) != entry { return GREEN_IO_CLOSED }
             green_spin_lock(entry + GFD_LOCK);
             let gen_p: u64 = rt_load_u64(entry, GFD_GEN);
-            let cls_p: u64 = rt_load_u64(entry, GFD_CLOSING);
+            let cls_p: u32 = std.rt.atomic_load_at<u32>(entry + GFD_CLOSING, std.sync.Ordering.Relaxed);
             green_spin_unlock(entry + GFD_LOCK);
             if gen_p != saved_gen { return GREEN_IO_CLOSED }
-            if cls_p != 0u64 {
+            if cls_p != 0u32 {
                 if sr == GREEN_IO_TIMED_OUT || (deadline_ns != 0u64 && green_sched_now(sched) >= deadline_ns) {
                     return GREEN_IO_TIMED_OUT
                 }
@@ -3044,7 +3046,9 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, once: bool, deadline_ns: u64) -> i
         has_saved_gen = true;
         saved_gen = my_gen;
         let alone: bool = rt_load_u64(entry, GFD_READ_HEAD) == 0u64 && rt_load_u64(entry, GFD_WRITE_HEAD) == 0u64;
-        if once || alone { rt_store_u64(entry, GFD_ONCE, if once { 1u64 } else { 0u64 }) }
+        if once || alone {
+            std.rt.atomic_store_at<u32>(entry + GFD_ONCE, if once { 1u32 } else { 0u32 }, std.sync.Ordering.Relaxed)
+        }
         green_io_waiter_link_locked(entry, w_a, dir);
         let reg_rc: i32 = green_io_entry_sync_epoll_locked(sched, entry, fd, ep);
         if reg_rc < 0i32 {
@@ -3147,7 +3151,7 @@ priv fn green_io_wait_impl(fd: i32, dir: u32, once: bool, deadline_ns: u64) -> i
 /// past `GREEN_FD_GEN_RETIRED` up to `std.u64.MAX` so retired-slot fallback waits still detect
 /// close and reuse), removes `fd` from its holder's epoll while `fd` is still valid,
 /// wakes all linked waiters with `GREEN_IO_CLOSED` using the caller's own scheduler (or `0`, never
-/// the target's), and clears `GFD_OWNER`. Returns `1` iff `GFD_CLOSING` was incremented.
+/// the target's), clears `GFD_OWNER` and drops the number's note. Returns `1` iff `GFD_CLOSING` was incremented.
 @overflow(trap)
 priv fn green_io_close_begin_hook(fd: i32) -> u64 {
     if !std.os.linux() || fd < 0i32 { return 0u64 }
@@ -3159,7 +3163,7 @@ priv fn green_io_close_begin_hook(fd: i32) -> u64 {
     if entry == 0u64 { return 0u64 }
     let caller_sched: u64 = green_caller_sched();
     green_spin_lock(entry + GFD_LOCK);
-    rt_store_u64(entry, GFD_CLOSING, rt_load_u64(entry, GFD_CLOSING) + 1u64);
+    std.rt.atomic_store_at<u32>(entry + GFD_CLOSING, std.rt.atomic_load_at<u32>(entry + GFD_CLOSING, std.sync.Ordering.Relaxed) + 1u32, std.sync.Ordering.Relaxed);
     let gen: u64 = rt_load_u64(entry, GFD_GEN);
     if gen < std.u64.MAX {
         rt_store_u64(entry, GFD_GEN, gen + 1u64)
@@ -3169,10 +3173,12 @@ priv fn green_io_close_begin_hook(fd: i32) -> u64 {
     green_io_wake_queue_locked(page, entry, GFD_READ_HEAD, GREEN_IO_CLOSED, caller_sched);
     green_io_wake_queue_locked(page, entry, GFD_WRITE_HEAD, GREEN_IO_CLOSED, caller_sched);
     green_spin_unlock(entry + GFD_LOCK);
+    green_fd_note_drop(fd);
     1u64
 }
 
-/// Dispatches `GREEN_OP_IO_CLOSE_END`: decrements `GFD_CLOSING` under `entry` lock.
+/// Dispatches `GREEN_OP_IO_CLOSE_END`: decrements `GFD_CLOSING` under `entry` lock and drops the
+/// number's note again, for a task that asked while the old file was still open.
 @overflow(trap)
 priv fn green_io_close_end_hook(fd: i32) {
     if !std.os.linux() || fd < 0i32 { return () }
@@ -3183,11 +3189,12 @@ priv fn green_io_close_end_hook(fd: i32) {
     let entry: u64 = green_fd_entry_find(table, fd);
     if entry == 0u64 { return () }
     green_spin_lock(entry + GFD_LOCK);
-    let c: u64 = rt_load_u64(entry, GFD_CLOSING);
-    if c > 0u64 {
-        rt_store_u64(entry, GFD_CLOSING, c - 1u64)
+    let c: u32 = std.rt.atomic_load_at<u32>(entry + GFD_CLOSING, std.sync.Ordering.Relaxed);
+    if c > 0u32 {
+        std.rt.atomic_store_at<u32>(entry + GFD_CLOSING, c - 1u32, std.sync.Ordering.Relaxed)
     }
-    green_spin_unlock(entry + GFD_LOCK)
+    green_spin_unlock(entry + GFD_LOCK);
+    green_fd_note_drop(fd)
 }
 
 /// Yields the active green task (or carrier root) back to its scheduler loop.

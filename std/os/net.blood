@@ -845,7 +845,7 @@ pub fn std.os.tcp_listen_with(
         fail std.os.Errno { code: std.os.ENOPROTOOPT }
     }
     let raw: i32 = socket_for_family(addr.family(), std.os.SOCK_STREAM)?
-    let fd: std.os.Fd = std.os.Fd { raw }
+    let fd: std.os.Fd = std.os.from_raw(raw)
     let setup_err: Option<i32> = try {
         tcp_bind_listen(fd, addr, options)?
         .None
@@ -945,7 +945,7 @@ priv fn accept_with(listener: std.os.Fd, want_nonblock: bool) -> std.os.Fd needs
             break (value, family == std.os.AF_INET || family == std.os.AF_INET6)
         }
     }
-    let client = std.os.Fd { raw: accepted.raw }
+    let client = std.os.from_raw(accepted.raw)
     errdefer std.os.close_quiet(move client)
     if !accepted.cloexec {
         set_cloexec(accepted.raw)?
@@ -1734,7 +1734,7 @@ priv fn tcp_connect_start_posix_sa(
     namelen: u32,
     already_nonblock: bool,
 ) -> std.os.TcpConnectStart needs { std.os.Libc } fails { std.os.Errno } {
-    let fd: std.os.Fd = std.os.Fd { raw }
+    let fd: std.os.Fd = std.os.from_raw(raw)
     let connected: bool = false
     let setup_err: Option<i32> = try {
         let done: bool = connect_start_nonblocking_sa(raw, sin, namelen, already_nonblock)?
