@@ -340,6 +340,10 @@ priv fn blocking_wake_capacity_with(page: u64, notify_starved: bool) {
         if notify_starved { blocking_wake_waiters_at(page) }
         return ()
     }
+    if std.os.target_os() != 3u8 {
+        let born: u64 = std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire);
+        if born != 0u64 && born != std.os.current_pid().to_u64() { return () }
+    }
     // One reservation at a time: reserve one worker (`BLK_TOTAL_OFF` plus one budget unit) under
     // the lock, spawn it inside a trap firewall ([[blocking_spawn_guarded]], which rolls a failed or
     // trapped spawn back), and only then consider the next, so no trap can strand reservations.
