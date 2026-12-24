@@ -122,12 +122,13 @@ priv fn serve_close_all(move listeners: ServeListeners) needs { std.sys.Net } {
 ///   `ENOPROTOOPT` on Windows. A cancel does not wake a `PoolTasks` handler blocked in `recv`, so
 ///   set connection timeouts with [[std.sys.Net.set_timeouts]]. For a Unix-domain socket or a
 ///   listener you opened yourself, use [[std.sys.Net.serve_each]] on one core.
-/// - **Refused layers.** Fails `IoKind.Invalid` (opening no listener) under VM fibers, inside a
-///   recoverable `@export`, on the serial [[std.tasks.Tasks.Deterministic]] layer, under
+/// - **Refused layers.** Fails `IoKind.Invalid` before opening a listener under VM fibers, inside a
+///   recoverable `@export`, on the serial [[std.tasks.Tasks.Deterministic]] layer, and under
 ///   [[std.tasks.PoolTasks]] (or `GreenTasks` running on it) when fewer than two detached pool
-///   workers besides the caller are available or can start, and when its helper task is forced
-///   inline, even with a zero grace time. That room check runs only at the start; other pool jobs
-///   can still use up the threads later.
+///   workers besides the caller are available or can start, even with a zero grace time. If the
+///   helper task is still forced inline after the listeners open, `serve` closes the listeners and
+///   returns `IoKind.Invalid`. The room check runs only at the start; other pool jobs can still use
+///   up the threads later.
 /// - **Slow clients, order, traps.** See [[std.sys.Net.serve_each]].
 /// - **Tested** on Linux only.
 pub fn std.sys.Net.serve(
