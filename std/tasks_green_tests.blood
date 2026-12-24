@@ -1547,7 +1547,7 @@ test "GreenTasks: spawn_each_on server shape, worker_violation refusals, and Poo
         let se_msg: str = "${se_out.stdout}${se_out.stderr}"
         assert !(se_out.status is std.sys.Exit.Code { code: 0 }) && se_msg.contains("worker_violation")
 
-        // Plan Test 11: PoolTasks program calling `carriers()` and `spawn_each_on()` emits
+        // Plan Test 11: PoolTasks program calling `carriers()`, `offload()` and `spawn_each_on()` emits
         // non-empty IR with zero `green.blood` definitions.
         let pool_ir_src: str = std.text.join([
             "namespace app;",
@@ -1555,6 +1555,7 @@ test "GreenTasks: spawn_each_on server shape, worker_violation refusals, and Poo
             "    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {",
             "        let c: u64 = std.tasks.probe_carriers();",
             "        let _ = c;",
+            "        let _ = std.tasks.offload(|| -> u64 { 7u64 });",
             "        scope {",
             "            let handlers = std.tasks.scope_token();",
             "            std.tasks.probe_spawn_each_on<u64>(",
@@ -1600,4 +1601,95 @@ test "GreenTasks: spawn_each_on server shape, worker_violation refusals, and Poo
         }
         assert checked > 0u64
     }
+}
+
+/// A program that calls [[offload]] directly in `direct` and through a function of its own in
+/// `passed_on`, with a job of `body` that returns `ty` and comes after `setup`.
+priv fn offload_probe_src(setup: str, ty: str, body: str) -> str {
+    std.text.join([
+        "namespace app;",
+        "struct Bound { v: u64, pin: std.Pinned }",
+        "service Tally { fn add() -> u64; }",
+        "layer Tally.Live(state: Bound): Tally { fn add() -> u64 { state.v } }",
+        "fn pass<T: std.Portable>(job: || -> T from {}) -> T needs { std.tasks.Tasks } { std.tasks.offload<T>(job) }",
+        "fn direct() needs { std.tasks.Tasks, Tally } { $setup; let _ = std.tasks.offload(|| -> $ty { $body }) }",
+        "fn passed_on() needs { std.tasks.Tasks, Tally } { $setup; let _ = pass(|| -> $ty { $body }) }",
+        "pub fn main() {",
+        "    provide { std.tasks.Tasks = std.tasks.GreenTasks, Tally.Live(Bound { v: 7u64, pin: std.Pinned {} }) } { direct(); passed_on() }",
+        "}",
+    ], "\n")
+}
+
+test "GreenTasks: offload takes jobs that may cross threads and refuses the others, direct and passed on" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let compiler: str = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WS_TEST_COMPILER") } ?? ""
+        assert compiler.len() > 0u64
+        let std_root: str = find_std_root()?
+        assert std_root.len() > 0u64
+        let root: str = std.os.temp_dir("/tmp", "blood-green-offload-probe")?
+        defer { let _ = try std.os.remove_all(root) }
+        let ws: str = "$root/ws"
+        let db: str = "$root/st"
+        copy_std_sources(std_root, "$ws/std")?
+        std.sys.Fs.write("$ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\", \"app\"] }\n"))?
+        std.sys.Fs.make_dir_all("$ws/app")?
+        std.sys.Fs.write("$ws/app/package.blood", std.bytes.of_str("Package { name: \"app\", entry: \"app.main\", batches: [Batch { name: \"app\", include: [\"app/\"] }] }\n"))?
+        // What comes before the job, its result type, its body, and the code of the refusal ("" for none).
+        let cases: Vec<(str, str, str, str)> = [
+            ("let n = 3u64", "()", "let _ = std.u64.black_box(n)", ""),
+            ("let n = 3u64", "Vec<u64>", "[n, n]", ""),
+            ("let v: Vec<u64> = [1u64, 2u64]; let xs: [u64] = v.view_of()", "u64", "xs[1u64]", ""),
+            ("let n = 0u64", "u64", "n = n + 1u64; n", "worker_violation"),
+            ("let b = Bound { v: 7u64, pin: std.Pinned {} }", "u64", "b.v", "worker_violation"),
+            ("let _ = 0u64", "u64", "Tally.add()", "service_wiring"),
+            ("let _ = 0u64", "Bound", "Bound { v: 7u64, pin: std.Pinned {} }", "trait_impl"),
+        ]
+        let loaded = false
+        for (setup, ty, body, code) in cases {
+            std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(offload_probe_src(setup, ty, body)))?
+            if !loaded {
+                let load = run_blood_isolated_flag(compiler, db, ws, "load", "--stage-only", ".")?
+                if !(load.status is std.sys.Exit.Code { code: 0 }) { let _ = try std.os.eprint("${load.stdout}${load.stderr}") }
+                assert load.status is std.sys.Exit.Code { code: 0 }
+                loaded = true
+            }
+            let out = run_blood_isolated(compiler, db, ws, "check", "app/main.blood")?
+            let said: str = "${out.stdout}${out.stderr}"
+            let passed: bool = out.status is std.sys.Exit.Code { code: 0 }
+            let fits: bool = if code == "" {
+                passed
+            } else {
+                !passed && said.contains(code) && said.contains("app.direct") && said.contains("app.passed_on")
+            }
+            if !fits { let _ = try std.os.eprint("FAIL $body:\n$said") }
+            assert fits
+        }
+    }
+}
+
+/// Stands for the slow call of the example: the first `width` bytes.
+priv fn resize(image: [u8], width: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..image.len() { if i < width.to_u64() { out.push(image[i]) } }
+    out
+}
+
+/// The example in the doc comment of [[offload]], word for word.
+priv fn thumbnail(image: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+    std.tasks.offload(|| -> Vec<u8> { resize(image, 256u32) })
+}
+
+test "GreenTasks: the example of offload gives the same result on every provider" {
+    let image: Vec<u8> = []
+    for i in 0u64..300u64 { image.push((i % 251u64).to_u8()) }
+    let small = resize(image.view_of(), 256u32)
+    let green = provide { GreenTasks } {
+        scope {
+            let t = fork { thumbnail(image.view_of()) }
+            Task.join_ok(move t)
+        }
+    }
+    let pool = provide { PoolTasks } { thumbnail(image.view_of()) }
+    assert small.len() == 256u64 && green == small && pool == small
 }

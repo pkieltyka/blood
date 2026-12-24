@@ -2186,4 +2186,246 @@ test "green_offload 18: cold pool admits eight sequential hand-overs concurrentl
     assert rtb_exited_zero(st)
 }
 
+/// Lets the siblings of the calling green task run until `flag` is set.
+priv fn rtb_wait_set(flag: std.sync.Atomic<u64>) {
+    while flag.load(std.sync.Ordering.Acquire) == 0u64 { let _ = green_yield() }
+}
+
+/// For a job of `offload`: notes its thread in `job_tid` and, on another thread than `carrier`, holds
+/// that one until `gate` is set. On the carrier it returns at once, or nobody could set `gate`.
+priv fn rtb_offload_hold(carrier: u64, job_tid: std.sync.Atomic<u64>, gate: std.sync.Atomic<u64>) {
+    job_tid.store(pool_tid(), std.sync.Ordering.Release);
+    if pool_tid() == carrier { return () }
+    while gate.load(std.sync.Ordering.Acquire) == 0u64 { rtb_sleep_os_ms(1i64) }
+}
+
+/// One round of "offload 1": whether a worker took the first job.
+priv fn rtb_offload_beside_sibling() -> bool needs { std.tasks.Tasks } {
+    let carrier: u64 = pool_tid();
+    let runs = std.sync.Atomic.new<u64>(0u64);
+    let job_tid = std.sync.Atomic.new<u64>(0u64);
+    let gate = std.sync.Atomic.new<u64>(0u64);
+    scope {
+        // A job on a worker ends only after this sibling has had its turns.
+        let sib = fork {
+            rtb_wait_set(job_tid);
+            for _ in 0u64..5u64 { let _ = green_yield() }
+            gate.store(1u64, std.sync.Ordering.Release)
+        };
+        let got: Vec<u64> = std.tasks.offload(|| -> Vec<u64> {
+            let _ = runs.fetch_add(1u64, std.sync.Ordering.SeqCst);
+            rtb_offload_hold(carrier, job_tid, gate);
+            [11u64, 22u64, 33u64]
+        });
+        std.tasks.offload(|| -> () { let _ = runs.fetch_add(10u64, std.sync.Ordering.SeqCst); () });
+        assert got == [11u64, 22u64, 33u64] && runs.load(std.sync.Ordering.SeqCst) == 11u64
+        std.tasks.Task.join_ok(move sib)
+    }
+    assert pool_tid() == carrier
+    job_tid.load(std.sync.Ordering.Acquire) != carrier
+}
+
+// A job is taken back when no worker starts it in time, and then runs on the carrier. So these tests
+// repeat until a worker took one; only the alarm limits that.
+test "offload 1: a job runs once on a worker while a sibling goes on, and its result comes back" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(20u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        let _ = page;
+        provide { std.tasks.GreenTasks } {
+            scope { while !rtb_offload_beside_sibling() {} }
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+/// One round of "offload 2": whether a worker took the job that keeps it busy.
+priv fn rtb_offload_beside_holder() -> bool needs { std.tasks.Tasks } {
+    let carrier: u64 = pool_tid();
+    let runs = std.sync.Atomic.new<u64>(0u64);
+    let held_tid = std.sync.Atomic.new<u64>(0u64);
+    let gate = std.sync.Atomic.new<u64>(0u64);
+    scope {
+        let holder = fork { std.tasks.offload(|| -> () { rtb_offload_hold(carrier, held_tid, gate) }) };
+        rtb_wait_set(held_tid);
+        let held: bool = held_tid.load(std.sync.Ordering.Acquire) != carrier;
+        let got: Vec<u64> = std.tasks.offload(|| -> Vec<u64> {
+            [pool_tid(), runs.fetch_add(1u64, std.sync.Ordering.SeqCst)]
+        });
+        gate.store(1u64, std.sync.Ordering.Release);
+        std.tasks.Task.join_ok(move holder);
+        assert got.len() == 2u64 && got[1] == 0u64 && runs.load(std.sync.Ordering.SeqCst) == 1u64
+        assert !held || got[0] == carrier
+        held
+    }
+}
+
+test "offload 2: with the one worker busy the job runs once on the calling thread" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(20u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        assert blocking_set_cap(1u64) && blocking_cap_at(page) == 1u64
+        provide { std.tasks.GreenTasks } {
+            scope { while !rtb_offload_beside_holder() {} }
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+/// Whether `offload` ran its job once, on the calling thread.
+priv fn rtb_offload_is_direct() -> bool needs { std.tasks.Tasks } {
+    let runs = std.sync.Atomic.new<u64>(0u64);
+    let got: Vec<u64> = std.tasks.offload(|| -> Vec<u64> { [pool_tid(), runs.fetch_add(1u64, std.sync.Ordering.SeqCst)] });
+    got == [pool_tid(), 0u64] && runs.load(std.sync.Ordering.SeqCst) == 1u64
+}
+
+test "offload 3: under PoolTasks and outside any scope the job runs once on the calling thread" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(20u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        let _ = page;
+        provide { std.tasks.PoolTasks } {
+            assert rtb_offload_is_direct()
+            scope {
+                assert rtb_offload_is_direct()
+                let t = fork { rtb_offload_is_direct() };
+                assert std.tasks.Task.join_ok(move t)
+            }
+        }
+        provide { std.tasks.GreenTasks } { assert rtb_offload_is_direct() }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+/// Calls `offload` in a scope below that of `tok`, which is cancelled before the call or while the job
+/// runs. Returns whether a worker took the job.
+priv fn rtb_offload_cancelled(before: bool, tok: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    let carrier: u64 = pool_tid();
+    let runs = std.sync.Atomic.new<u64>(0u64);
+    let job_tid = std.sync.Atomic.new<u64>(0u64);
+    let gate = std.sync.Atomic.new<u64>(0u64);
+    if before { tok.cancel() }
+    scope {
+        let sib = fork {
+            rtb_wait_set(job_tid);
+            if !before { tok.cancel() }
+            for _ in 0u64..5u64 { let _ = green_yield() }
+            gate.store(1u64, std.sync.Ordering.Release)
+        };
+        let got: Vec<u64> = std.tasks.offload(|| -> Vec<u64> {
+            rtb_offload_hold(carrier, job_tid, gate);
+            [pool_tid(), runs.fetch_add(1u64, std.sync.Ordering.SeqCst)]
+        });
+        std.tasks.Task.join_ok(move sib);
+        assert got.len() == 2u64 && got[1] == 0u64 && runs.load(std.sync.Ordering.SeqCst) == 1u64
+        assert tok.is_cancelled()
+        got[0] != carrier
+    }
+}
+
+test "offload 4: a cancel before the call or while the job runs loses neither the job nor its result" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(20u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        let _ = page;
+        provide { std.tasks.GreenTasks } {
+            scope {
+                for before in [true, false] {
+                    let taken = false;
+                    while !taken { taken = scope { rtb_offload_cancelled(before, std.tasks.scope_token()) } }
+                }
+            }
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+/// One round of "offload 5": whether a worker took the job.
+priv fn rtb_offload_with_scope() -> bool needs { std.tasks.Tasks } {
+    let carrier: u64 = pool_tid();
+    let got: Vec<u64> = std.tasks.offload(|| -> Vec<u64> {
+        let me: u64 = pool_tid();
+        if me == carrier { return [me] }
+        provide { std.tasks.GreenTasks } {
+            scope {
+                let on: u64 = if green_on_carrier() { 1u64 } else { 0u64 };
+                let a = fork { pool_tid() };
+                let b = fork { pool_tid() };
+                let a_tid = std.tasks.Task.join_ok(move a);
+                let b_tid = std.tasks.Task.join_ok(move b);
+                [me, on, a_tid, b_tid, std.tasks.offload(|| -> u64 { pool_tid() })]
+            }
+        }
+    });
+    if got == [carrier] { return false }
+    assert got == [got[0], 1u64, got[0], got[0], got[0]]
+    true
+}
+
+test "offload 5: a scope inside the job, and a nested offload, run on the worker's thread" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(20u32);
+        rtb_child_fresh_rt();
+        let page: u64 = rtb_seed_budget(16u64);
+        let _ = page;
+        provide { std.tasks.GreenTasks } {
+            scope { while !rtb_offload_with_scope() {} }
+        }
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
+test "offload 6: four carriers each hand their job to a worker" {
+    if !rtb_green_ok() { return }
+    let (st, report) = rtb_green_child_report(|| -> () {
+        rtb_alarm(20u32);
+        rtb_child_fresh_rt();
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 4u64, std.sync.Ordering.SeqCst);
+        let page: u64 = rtb_seed_budget(32u64);
+        let _ = page;
+        // One byte for each carrier.
+        let given = std.sync.Atomic.new<u64>(0u64);
+        let good = std.sync.Atomic.new<u64>(0u64);
+        provide { std.tasks.GreenTasks } {
+            scope {
+                assert std.rt.carriers() == 4u64
+                std.rt.spawn_each_on<u64>(
+                    4u64,
+                    std.tasks.scope_token(),
+                    4u64,
+                    || -> Option<u64> {
+                        let bit: u64 = 1u64 << (std.rt.carrier_slot() * 8u64);
+                        if (given.load(std.sync.Ordering.Acquire) & bit) != 0u64 { return .None }
+                        let _ = given.fetch_add(bit, std.sync.Ordering.AcqRel);
+                        .Some(bit)
+                    },
+                    |move _bit: u64| -> () {},
+                    |bit: u64| -> () {
+                        let me: u64 = pool_tid();
+                        while std.tasks.offload(|| -> u64 { pool_tid() }) == me {}
+                        if bit == 1u64 << (std.rt.carrier_slot() * 8u64) { let _ = good.fetch_add(bit, std.sync.Ordering.AcqRel) }
+                    },
+                )
+            }
+        }
+        assert good.load(std.sync.Ordering.Acquire) == 0x0101_0101u64
+    });
+    if !rtb_exited_zero(st) { rtb_eprint(report) }
+    assert rtb_exited_zero(st)
+}
+
 namespace std;

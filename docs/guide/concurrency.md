@@ -34,13 +34,13 @@ provide { std.tasks.GreenTasks } {
 }
 ```
 
-**Use it** for many tasks that mostly wait for each other, a channel, a lock, a timer or a socket. **Use `PoolTasks`** for CPU work: tasks on one carrier never run concurrently (`Net.serve` uses several). Keep one outer scope open instead of opening one per item: each outermost scope sets up and frees its stacks.
+**Use it** for many tasks that mostly wait for each other, a channel, a lock, a timer or a socket. **Use `PoolTasks`** for CPU work: tasks on one carrier never run concurrently (`Net.serve` uses several). Keep one outer scope open instead of one per item: each outermost scope sets up and frees its stacks.
 
-These waits switch tasks: `Task.join`, scope exit, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, `Latch`, `Barrier`, `CancelToken`, `tasks.sleep`, `Clock.Live` sleeps, `wait_any` (channels, timers, fds), `Poll.Live.wait`, blocking `Net.Live` (`accept`/`connect`/`send`/`recv`/`send_to`/`recv_from`), blocking `Fs.lock`/`lock_file_blocking` (1 ms, unqueued), and (cancel waits): child waits/pipes, `Signals.wait`, file watches, stdin (anonymous pipes, canonical/`VMIN=1,VTIME=0` ttys), and `Dns.Live.resolve`/`Fs.sync`/`remove_tree` with a free worker. 16 ready socket/poll calls in a row yield; blocking sends slice to 256 KiB (non-blocking `send_from`/`send_vectored2` may hold the thread). Holds the thread: CPU work, other stdin (files, named FIFOs, sockets, other ttys), other `Fs` (`sendfile` fallback), `run_batch`, offloads without a free worker, and C calls.
+These waits switch tasks: `Task.join`, scope exit, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, `Latch`, `Barrier`, `CancelToken`, `tasks.sleep`, `Clock.Live` sleeps, `wait_any` (channels, timers, fds), `Poll.Live.wait`, blocking `Net.Live` (`accept`/`connect`/`send`/`recv`/`send_to`/`recv_from`), blocking `Fs.lock`/`lock_file_blocking` (1 ms, unqueued), and (cancel waits): child waits/pipes, `Signals.wait`, file watches, stdin (anonymous pipes, canonical/`VMIN=1,VTIME=0` ttys), and `Dns.Live.resolve`/`Fs.sync`/`remove_tree`/`tasks.offload` with a free worker. 16 ready socket/poll calls in a row yield; blocking sends slice to 256 KiB (non-blocking `send_from`/`send_vectored2` may hold the thread). Holds the thread: CPU work, other stdin (files, named FIFOs, sockets, other ttys), other `Fs` (`sendfile` fallback), `run_batch`, offloads without a free worker, and other C calls.
 
 **Where it works:** Linux x86-64 programs. On other targets, in library and `--export-rt` builds, with `BLOOD_RT_LOCKDEP=1`, or with a CPU shadow stack or a system call it needs missing, the same program runs on `PoolTasks`.
 
-Write tasks so that these cannot happen:
+Write tasks to avoid these:
 - **Spinning on an atomic** until a sibling changes it never ends. Wait on a `WaitFlag` or a channel.
 - **`par_map` and `par_for`** run one item after another, because `width()` is 1. Items that wait for each other hang; `fork` them.
 - **Deep recursion:** a task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
