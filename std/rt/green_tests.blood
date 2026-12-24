@@ -1944,6 +1944,81 @@ test "green publish: failed membarrier disables green cleanly and keeps wake wra
     assert st == 0i32
 }
 
+test "green publish: a refused expedited barrier falls back to the global one" {
+    if !green_tests_ready("publish_membarrier_fallback") { return }
+    let (st, msg) = green_test_child(|| -> () {
+        green_test_reset_child_env("1")
+        let page: u64 = pool_page()
+        assert page != 0u64 && std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire) == GREEN_PUB_UNSET
+        std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MEMBARRIER_OFF, 2u64, std.sync.Ordering.SeqCst)
+        provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+            scope {
+                let a = fork { if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 { 7u64 } else { 0u64 } }
+                assert a.join_ok() == 7u64
+            }
+        }
+        assert std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MEMBARRIER_OFF, std.sync.Ordering.SeqCst) == 0u64
+        assert std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire) == GREEN_PUB_READY
+    })
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
+}
+
+/// Opens the first `GreenTasks` scope of a process while a pool thread waits already. That thread then
+/// wakes a green task, with the expedited barrier (`fault == 0`) or the global one (`fault == 2`).
+priv fn green_publish_beside_pool_child(fault: u64) {
+    green_test_reset_child_env("2")
+    green_test_seed_budget(8u64)
+    let page: u64 = pool_page()
+    std.rt.atomic_store_at<u64>(page + GREEN_FAULT_MEMBARRIER_OFF, fault, std.sync.Ordering.SeqCst)
+    let up = std.sync.Atomic<u64>.new(0u64)
+    let there = std.sync.Channel.new<u64>(1u64)
+    let back = std.sync.Channel.new<u64>(1u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let peer = fork {
+                up.store(1u64, std.sync.Ordering.Release)
+                let got: u64 = there.recv() ?? 0u64
+                // Longer than the green task needs to park, so that the send has to wake it.
+                let until: u64 = std.rt.monotonic_ns() + 5_000_000u64
+                while std.rt.monotonic_ns() < until { let _ = provide { ThreadSys } { ThreadSys.yield_now() } }
+                back.send(got + 1u64).is_ok()
+            }
+            let deadline: u64 = std.rt.monotonic_ns() + 5_000_000_000u64
+            while up.load(std.sync.Ordering.Acquire) == 0u64 {
+                green_test_req(std.rt.monotonic_ns() < deadline)
+                let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+            }
+            assert green_test_proc_threads() > 1u64
+            assert std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire) == GREEN_PUB_UNSET
+            provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+                scope {
+                    let a = fork {
+                        green_test_req((tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64)
+                        green_test_req(there.send(41u64).is_ok())
+                        back.recv() ?? 0u64
+                    }
+                    assert a.join_ok() == 42u64
+                }
+            }
+            assert peer.join_ok()
+        }
+    }
+    assert std.rt.atomic_load_at<u64>(page + GREEN_FAULT_MEMBARRIER_OFF, std.sync.Ordering.SeqCst) == 0u64
+    assert std.rt.atomic_load_at<u64>(page + GREEN_PUB_STATE_OFF, std.sync.Ordering.Acquire) == GREEN_PUB_READY
+    std.sync.Channel.release(move there)
+    std.sync.Channel.release(move back)
+}
+
+test "green publish: a pool thread that waited before the first scope wakes a green task" {
+    if !green_tests_ready("publish_beside_pool") { return }
+    for fault in [0u64, 2u64] {
+        let (st, msg) = green_test_child(|| -> () { green_publish_beside_pool_child(fault) })
+        if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+        assert st == 0i32
+    }
+}
+
 test "green timers: timeout racing wake and early wake followed by immediate second wait" {
     if !green_tests_ready("timers_race_and_early") { return }
     let sched: u64 = green_sched_new()
