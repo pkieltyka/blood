@@ -8153,8 +8153,8 @@ test "GreenTasks: Fs.sync on a closed fd and Fs.remove_tree on an unremovable pa
                 let ok: bool = try {
                     scope {
                         if !std.rt.green_on_carrier() { return }
-                        // Warm the blocking worker once so worker start does not open `/proc`
-                        // descriptors after `closed.bin` is closed.
+                        // Warm the blocking pool once so an idle worker is ready before probing
+                        // the error paths on the carrier.
                         let warm_fd: std.os.Fd = std.sys.Fs.open(plain.clone(), .ReadWrite)?;
                         defer std.sys.close_quiet(move warm_fd);
                         std.sys.Fs.sync(warm_fd, .Ordered)?;
@@ -8196,15 +8196,17 @@ test "GreenTasks: Fs.sync and Fs.remove_tree still succeed when the sole blockin
                         let main_tid: u64 = std.perf.thread_id();
                         let started = std.sync.WaitFlag.new();
                         let release = std.sync.WaitFlag.new();
-                        let holder_ok = std.sync.Atomic.new<u64>(0u64);
                         let holder = fork {
-                            let did: bool = std.rt.green_offload(|| -> () {
+                            // Repeat if a cold worker start misses `green_offload`'s 10 ms claim
+                            // window; the child's watchdog is the only time limit.
+                            while !std.rt.green_offload(|| -> () {
                                 started.notify_all();
-                                let _ = release.wait_timeout(5_000_000_000u64)
-                            });
-                            if did { holder_ok.store(1u64, std.sync.Ordering.Release) }
+                                assert release.wait_cancel(std.Option.None)
+                            }) {
+                                let _ = try std.tasks.sleep(std.time.millis(1))
+                            }
                         };
-                        assert started.wait_timeout(3_000_000_000u64)
+                        assert started.wait_cancel(std.Option.None)
                         assert std.rt.blocking_counts() == (1u64, 0u64, 0u64)
 
                         let busy_ok: bool = try {
@@ -8233,23 +8235,29 @@ test "GreenTasks: Fs.sync and Fs.remove_tree still succeed when the sole blockin
                         assert std.sync.Atomic.into_inner<u64>(move busy_calls) == 1u64
                         assert std.sync.Atomic.into_inner<u64>(move busy_tid) == main_tid
                         assert counts_during == (1u64, 0u64, 0u64)
-                        assert std.sync.Atomic.into_inner<u64>(move holder_ok) == 1u64
 
-                        // Wait until the sole worker returns to idle, then prove `fs_errno_parked`
-                        // runs the closure exactly once on the worker and carries its result back.
-                        while std.rt.blocking_counts().1 == 0u64 {
+                        // Repeat until the sole worker takes the job (under load an idle wake may
+                        // miss `green_offload`'s 10 ms claim window and fall back inline, which is
+                        // valid). Every attempt must still run the closure once and carry its
+                        // result back; the child's watchdog is the only time limit.
+                        loop {
+                            loop {
+                                let (tot, idle, _) = std.rt.blocking_counts();
+                                if idle > 0u64 || tot == 0u64 { break }
+                                let _ = try std.tasks.sleep(std.time.millis(1))
+                            }
+                            let free_calls = std.sync.Atomic.new<u64>(0u64);
+                            let free_tid = std.sync.Atomic.new<u64>(0u64);
+                            let free_rc: i32 = fs_errno_parked(|| -> i32 {
+                                let _ = free_calls.fetch_add(1u64, std.sync.Ordering.SeqCst);
+                                free_tid.store(std.perf.thread_id(), std.sync.Ordering.Release);
+                                7i32
+                            });
+                            assert free_rc == 7i32
+                            assert std.sync.Atomic.into_inner<u64>(move free_calls) == 1u64
+                            if std.sync.Atomic.into_inner<u64>(move free_tid) != main_tid { break }
                             let _ = try std.tasks.sleep(std.time.millis(1))
                         }
-                        let free_calls = std.sync.Atomic.new<u64>(0u64);
-                        let free_tid = std.sync.Atomic.new<u64>(0u64);
-                        let free_rc: i32 = fs_errno_parked(|| -> i32 {
-                            let _ = free_calls.fetch_add(1u64, std.sync.Ordering.SeqCst);
-                            free_tid.store(std.perf.thread_id(), std.sync.Ordering.Release);
-                            7i32
-                        });
-                        assert free_rc == 7i32
-                        assert std.sync.Atomic.into_inner<u64>(move free_calls) == 1u64
-                        assert std.sync.Atomic.into_inner<u64>(move free_tid) != main_tid
                     }
                     true
                 } catch {
