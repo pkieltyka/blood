@@ -1,4 +1,15 @@
 /// Tests for `std.tasks.GreenTasks` (cooperative stackful green tasks on a single carrier OS thread).
+namespace std.rt;
+
+priv fn gt_test_asan_active() -> bool {
+    asan_nocache_flag() != 0u64
+}
+
+priv fn gt_test_tsan_active() -> bool {
+    if !std.os.linux() { return false }
+    rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__tsan_init") != 0u64
+}
+
 namespace std.tasks;
 
 /// True when green scheduling is enabled on this host.
@@ -1198,7 +1209,11 @@ test "GreenTasks: 2,000 sequential outermost scopes destroy carriers and retire 
         let (rss1, maps1) = green_proc_rss_and_maps()
         let rss_growth: u64 = if rss1 > rss0 { rss1 - rss0 } else { 0u64 }
         let maps_growth: u64 = if maps1 > maps0 { maps1 - maps0 } else { 0u64 }
-        assert rss_growth < 1024u64
+        if std.rt.gt_test_asan_active() || std.rt.gt_test_tsan_active() {
+            provide { std.os.Libc } { std.os.write_stderr("skip std.tasks.green_tests (2000_scopes rss-cap): sanitizer quarantine/shadow retains RSS across scopes\n") }
+        } else {
+            assert rss_growth < 1024u64
+        }
         assert maps_growth < 32u64
     })
     let _ = dbg(msg)

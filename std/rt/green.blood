@@ -21,6 +21,7 @@ priv shareable extern service GreenSys {
     fn longjmp(buf: u64, val: i32) = "_longjmp";
     @indirect fn call_getcontext(fp: u64, ucp: u64) -> i32;
     @indirect fn call_setcontext(fp: u64, ucp: u64) -> i32;
+    @indirect fn call_lsan_ignore_object(fp: u64, ptr: u64);
     fn open_ro(path: str, flags: i32, ...mode: u32) -> i32 = "open";
     fn read_buf(fd: i32, mut buf: GreenReadBuf, len: u64) -> i64 = "read";
     fn read_ptr(fd: i32, buf: u64, len: u64) -> i64 = "read";
@@ -1056,6 +1057,23 @@ priv fn green_sched_recycle_push(page: u64, sched: u64) {
     if lock_a == 0u64 {
         rt_free(sched);
         return ()
+    }
+    // Under ASan/LSan, zero saved register, context, carrier-state, and root wait-address slots
+    // before marking the recycled record ignored so stale pointers from the finished scope do not
+    // retain unrelated heap blocks; every cleared region is reinitialized in `green_sched_new`.
+    if (rt_sanitize_flags() & CACHE_NOCACHE_ON) != 0u64 {
+        for i in 0u64..32u64 {
+            rt_store_u64(sched, GSCHED_JMP + i * 8u64, 0u64)
+        }
+        for i in 0u64..(GREEN_STATE_BYTES / 8u64) {
+            rt_store_u64(sched, GSCHED_ROOT_STATE + i * 8u64, 0u64);
+            rt_store_u64(sched, GSCHED_SCHED_STATE + i * 8u64, 0u64)
+        }
+        for i in 0u64..(GREEN_UCONTEXT_BYTES / 8u64) {
+            rt_store_u64(sched, GSCHED_UCONTEXT + i * 8u64, 0u64)
+        }
+        rt_store_u64(sched + GSCHED_ROOT_TASK, GTASK_WAIT_ADDR, 0u64);
+        green_lsan_ignore_object(sched)
     }
     let table: u64 = lock_a - GTBL_RECYCLE_LOCK;
     green_spin_lock(lock_a);
@@ -3534,6 +3552,21 @@ priv fn green_sched_step_task(sched: u64, task: u64) {
     rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
 }
 
+/// Marks a process-lifetime runtime heap allocation ignored by LeakSanitizer when ASan/LSan is
+/// loaded. Checked only when `CACHE_NOCACHE_ON` is latched (set automatically under ASan by
+/// [[asan_nocache_flag]], and also under `BLOOD_RT_NOCACHE=1` or `BLOOD_RT_GUARD=1`, where the
+/// optional lookup returns `0` cleanly when ASan is absent), so normal programs pay one flag bit
+/// test on cold paths.
+@cold
+priv fn green_lsan_ignore_object(ptr: u64) {
+    if !std.os.linux() || ptr == 0u64 { return () }
+    if (rt_sanitize_flags() & CACHE_NOCACHE_ON) == 0u64 { return () }
+    let fp: u64 = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__lsan_ignore_object");
+    if fp != 0u64 {
+        provide { GreenSys } { GreenSys.call_lsan_ignore_object(fp, ptr) }
+    }
+}
+
 /// Allocates and initializes a single-carrier `GreenSched`, or returns `0` if unsupported/OOM.
 /// Ensures the calling thread has an active alternate signal stack (preserving any existing one,
 /// else installing Blood's default via [[ThreadSys.thread_init]]) so green stack overflows produce
@@ -3989,6 +4022,7 @@ priv fn green_helper_main(page: u64) {
     let root_task: u64 = sched + GSCHED_ROOT_TASK;
     rt_store_u64(root_task, GTASK_IS_ROOT, GREEN_ROOT_HELPER);
     let _ = green_carrier_enter(sched);
+    green_lsan_ignore_object(sched);
     let spin_a: u64 = table + GTBL_HELPERS_SPIN_OFF;
     green_spin_lock(spin_a);
     let arr: u64 = std.rt.atomic_load_at<u64>(table + GTBL_HELPERS_ARR_OFF, std.sync.Ordering.Acquire);
@@ -4060,6 +4094,7 @@ pub fn green_helpers_ensure() -> u64 {
     for i in 0..want {
         rt_store_u64(arr, i * 8u64, 0u64)
     }
+    green_lsan_ignore_object(arr);
     std.rt.atomic_store_at<u64>(table + GTBL_HELPERS_ARR_OFF, arr, std.sync.Ordering.Release);
     let created_count: u64 = 0u64;
     for i in 0..want {

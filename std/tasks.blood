@@ -2521,6 +2521,12 @@ priv fn green_scope_exit(frame: ScopeFrame) {
 /// - Not supported, and not checked: `@budget(max_steps: ...)` across a wait; a wait inside a C
 ///   callback that has captures or can fail when the C function takes no context argument, which can
 ///   corrupt memory; a process `fork()` while tasks wait.
+/// - Sanitizers: `GreenTasks` runs under `--asan` and `--tsan`. Under `--asan`, stack switches print
+///   ASan's `__asan_handle_no_return` warning because the runtime does not register fiber switches
+///   with ASan yet (ASan says false reports may follow; the runtime's tests show none), and a
+///   program that exits while green threads still wait can get false leak reports because LSan does
+///   not scan their stacks. Under `--tsan`, starting new helper carriers after a multi-threaded
+///   `fork()` is refused by TSan (`die_after_fork=1`).
 ///
 /// Needs a Linux x86-64 program build. On other targets, in library and `--export-rt` builds, with
 /// `BLOOD_RT_LOCKDEP=1`, or where a system feature is missing, every op runs as [[PoolTasks]] does;
