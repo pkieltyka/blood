@@ -2156,6 +2156,124 @@ test "net green: a wait that finds no limit is remembered for its direction, onc
     }
 }
 
+/// How much one large `send_from` or `send_vectored2` wrote whose sixteenth call in a row lets a waiting
+/// sibling run first, which makes the socket non-blocking. 0 when the sibling ran earlier or not at all.
+/// `ready_rx` holds at least 15 bytes to read.
+priv fn ng_send_across_yield(tx: std.os.Fd, ready_rx: std.os.Fd, vectored: bool) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let changed = std.sync.Atomic.new<u64>(0u64);
+    let ready = std.sync.WaitFlag.new();
+    defer std.sync.WaitFlag.close(move ready)
+    provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+        scope {
+            let sibling = fork {
+                let _ = ready.wait_cancel(Option.None);
+                let ok: bool = try { std.sys.Net.set_nonblocking(tx, true)?; true } catch { std.sys.IoError { .. } => false };
+                if ok { changed.store(1u64, std.sync.Ordering.Release) }
+            };
+            let writer = fork {
+                let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_194_304u64);
+                data.push_bytes(Vec.filled<u8>(4_194_304u64, 7u8).view_of());
+                // A switch, so that the count of calls starts at zero.
+                ng_sleep_ms(5u64);
+                ready.notify_all();
+                // Fifteen calls that find their byte ready and so do not wait.
+                let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64);
+                for _ in 0u64..15u64 { let _ = try std.sys.Net.recv_upto(ready_rx, mut one, 1u64) }
+                let early: bool = changed.load(std.sync.Ordering.Acquire) != 0u64;
+                let n: u64 = try {
+                    if vectored { std.sys.Net.send_vectored2(tx, data.view_of()[0u64..8u64], data.view_of())? } else { std.sys.Net.send_from(tx, data, 0u64)? }
+                } catch { std.sys.IoError { .. } => 0u64 };
+                if !early && changed.load(std.sync.Ordering.Acquire) != 0u64 { n } else { 0u64 }
+            };
+            let n: u64 = writer.join_ok();
+            sibling.join_ok();
+            n
+        }
+    }
+}
+
+/// A default pair whose socket buffers are as large as the system lets them be, up to 2 MiB.
+priv fn ng_tcp_pair_large() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let (rx, tx) = ng_tcp_pair_default()?;
+    provide { std.os.Libc } {
+        let _ = try std.os.set_option(tx, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 2_097_152i32);
+        let _ = try std.os.set_option(rx, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 2_097_152i32);
+    }
+    (move rx, move tx)
+}
+
+test "net green: a socket made non-blocking while a large send yields gets no artificial short write" {
+    if !ng_green_ready("cap-after-yield") { return }
+    provide { std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live } {
+        // What such a pair takes in one non-blocking write with no carrier and so no cap. Nobody reads the
+        // other side, so with small buffers no write could be larger than the cap.
+        let (probe_rx, probe) = ng_tcp_pair_large()?;
+        defer std.sys.Net.close_quiet(move probe_rx)
+        defer std.sys.Net.close_quiet(move probe)
+        std.sys.Net.set_nonblocking(probe, true)?;
+        let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_194_304u64);
+        data.push_bytes(Vec.filled<u8>(4_194_304u64, 7u8).view_of());
+        let room: u64 = std.sys.Net.send_from(probe, data, 0u64)?;
+        if room < NET_GREEN_WRITE_CAP + 65_536u64 {
+            provide { std.os.Libc } {
+                std.os.write_stderr("skip std.sys.net_green_tests (cap-after-yield): the socket buffers here take only $room bytes at once\n")
+            }
+            return
+        }
+        let (ready_rx, ready_tx) = ng_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move ready_rx)
+        defer std.sys.Net.close_quiet(move ready_tx)
+        for vectored in [false, true] {
+            let (rx, tx) = ng_tcp_pair_large()?;
+            defer std.sys.Net.close_quiet(move rx)
+            defer std.sys.Net.close_quiet(move tx)
+            std.sys.Net.send(ready_tx, [1u8; 15])?;
+            assert ng_send_across_yield(tx, ready_rx, vectored) > NET_GREEN_WRITE_CAP
+        }
+    }
+}
+
+/// Receives a byte in a task whose scope it has cancelled itself, in a `defer` when `cleanup`. 1 is the byte,
+/// 2 is `ECANCELED`.
+priv fn ng_recv_cancelled(rx: std.os.Fd, cleanup: bool) -> u64 needs { std.sys.Net, std.tasks.Tasks } {
+    let saw = std.sync.Atomic.new<u64>(0u64);
+    scope {
+        let tok = std.tasks.scope_token();
+        let t = fork {
+            tok.cancel();
+            if cleanup {
+                defer { saw.store(ng_recv_saw(rx), std.sync.Ordering.Release) }
+            } else {
+                saw.store(ng_recv_saw(rx), std.sync.Ordering.Release)
+            }
+        };
+        t.join_ok()
+    }
+    saw.load(std.sync.Ordering.Acquire)
+}
+priv fn ng_recv_saw(rx: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let one = std.bytes.Bytes.with_capacity(8u64);
+    try { std.sys.Net.recv_upto(rx, mut one, 1u64)? } catch {
+        std.sys.IoError { kind, .. } => if kind is .Other { code } { if code == std.os.ECANCELED { 2u64 } else { 3u64 } } else { 3u64 },
+    }
+}
+
+test "net green: a socket wait in a defer ignores the cancel, any other ends" {
+    if !ng_green_ready("defer-wait") { return }
+    provide { std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, std.tasks.Tasks = std.tasks.GreenTasks } {
+        let (rx, tx) = ng_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move rx)
+        defer std.sys.Net.close_quiet(move tx)
+        assert ng_recv_cancelled(rx, false) == 2u64
+        let (saw, sent): (u64, bool) = scope {
+            let late = fork { ng_sleep_ms(30u64); try { std.sys.Net.send(tx, [7u8])?; true } catch { std.sys.IoError { .. } => false } };
+            let saw: u64 = ng_recv_cancelled(rx, true);
+            (saw, late.join_ok())
+        };
+        assert sent && saw == 1u64
+    }
+}
+
 /// A duplicate of `raw` on the first free number from `from` on, or -1.
 priv fn ng_dup_from(raw: i32, from: i32) -> i32 {
     if !std.os.linux() { return -1i32 }
@@ -2321,6 +2439,19 @@ test "net green: an answer that is out of date, failed or without an entry is no
             provide { std.os.Libc } {
                 std.os.write_stderr("skip one part of std.sys.net_green_tests (note-race): no free number beside $raw\n")
             }
+        }
+
+        // The question gives no answer: this descriptor is no socket.
+        let null_fd: std.os.Fd = std.os.open("/dev/null", 0i32, 0u32)?;
+        defer std.sys.Net.close_quiet(move null_fd)
+        let dup: i32 = ng_dup_from(null_fd.borrow().raw_fd(), part * 1024i32);
+        if dup >= 0i32 && dup / 1024i32 == part {
+            let no_sock: std.os.Fd = std.os.from_raw(dup);
+            defer std.sys.Net.close_quiet(move no_sock)
+            assert net_ask_end_ns(dup, NET_SO_RCVTIMEO, std.rt.green_fd_note(dup))? is .None
+            assert ng_flags(dup) == Option.Some(0u64)
+        } else if dup >= 0i32 {
+            assert ng_close_raw(dup)
         }
 
         // A pool thread neither remembers "none" nor relies on it.

@@ -373,7 +373,8 @@ pub const TLS_CANCEL_HUB: u64 = 80
 pub const TLS_CANCEL_WAIT: u64 = 144
 /// Monotonic watermarks of TLS counters already flushed into `ROOT_PROF_*`, this thread's
 /// lazily allocated 512-slot per-site allocation table, and per-thread profiling state
-/// (bit 0 = owner thread that latched `ROOT_PROF_CTL`, bits 1..63 = active job depth) (words 13..17).
+/// (bit 0 = owner thread that latched `ROOT_PROF_CTL`, bit 1 = thread managed by the runtime, bits 2..63 =
+/// active job depth) (words 13..17).
 pub const TLS_PROF_FLUSHED_ALLOCS: u64 = 104u64;
 pub const TLS_PROF_FLUSHED_BYTES: u64 = 112u64;
 pub const TLS_PROF_FLUSHED_COPIES: u64 = 120u64;
