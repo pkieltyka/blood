@@ -777,9 +777,9 @@ priv fn batch_run(
 /// POSIX capture for a process supervisor which already knows how to launch each child.
 /// A successful launch transfers its two read ends and process group to this window. The
 /// launcher must restore `mask` in the child; the supervisor keeps its signal guard.
-/// `launch` must not wait or yield: under [[std.tasks.GreenTasks]] a green switch inside
-/// `launch` ends the program with an error (`batch signals blocked`), and programs of the
-/// batch that still run may be left behind.
+/// `launch` must not wait, yield, or call `spawn_each`: under [[std.tasks.GreenTasks]] a green
+/// switch inside `launch` ends the program with an error (`batch signals blocked`), and programs
+/// of the batch that still run may be left behind.
 pub fn std.sys.run_prepared_batch(
     cmds: Vec<std.sys.Command>, width: u64,
     launch: |std.sys.Command, std.sys.SigSet| -> Result<std.sys.Child, std.sys.IoError>,
@@ -811,6 +811,9 @@ priv fn batch_window(
     let next: u64 = 0;
     let idle_us: i32 = BATCH_NAP_MIN_US;
     let prior: std.sys.SigSet = provide { std.sys.ProcSys } { hold_signals() };
+    // Mark `TLS_FLAG_BATCH` while the thread-wide signal mask is held. A recovered `@export` trap
+    // skips the restore below and leaves the bit set, which is harmless because `green_platform_ok`
+    // disables green threads in any host with recoverable `@export` unwind.
     let prior_batch_flag: u64 = if std.os.linux() {
         let f: u64 = std.rt.task_tls_read(std.rt.TLS_FLAGS);
         std.rt.task_tls_write(std.rt.TLS_FLAGS, f | std.rt.TLS_FLAG_BATCH);
@@ -1146,9 +1149,9 @@ priv fn first_spawn_error(bytes: [std.sys.BytesOutput]) -> Option<std.sys.IoErro
 /// started too, and `SIGHUP`, `SIGINT` and `SIGTERM` are held back while the batch runs: one that
 /// arrives kills and reaps every child's group, then lands, so a stopped caller leaves no orphans.
 /// An error that stops the whole batch, such as a denied spawn, leaves `out` as it was.
-/// `on_done` must not wait or yield: under [[std.tasks.GreenTasks]] a green switch inside
-/// `on_done` ends the program with an error (`batch signals blocked`), and programs of the
-/// batch that still run may be left behind.
+/// `on_done` must not wait, yield, or call `spawn_each`: under [[std.tasks.GreenTasks]] a green
+/// switch inside `on_done` ends the program with an error (`batch signals blocked`), and programs
+/// of the batch that still run may be left behind.
 pub fn std.sys.run_batch_each(
     cmds: Vec<std.sys.Command>,
     width: u64,

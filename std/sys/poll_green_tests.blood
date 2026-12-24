@@ -1126,6 +1126,38 @@ test "poll green: suspending inside run_batch_each on_done or run_prepared_batch
             }
         }
     });
+    // 7. Nested inner batch followed by a yield inside outer on_done still traps (outer bit kept).
+    pg_batch_trap_child(|| -> () {
+        provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Process = std.sys.SystemProcess } {
+            scope {
+                let outer_out: Vec<std.sys.Output> = Vec.new<std.sys.Output>();
+                let outer_prog = std.sys.batch_progress();
+                let _ = std.sys.run_batch_each(pg_missing_cmd(), 1u64, mut outer_out, mut outer_prog, |_p: std.sys.BatchProgress, _o: std.sys.Output| -> bool {
+                    let inner_out: Vec<std.sys.Output> = Vec.new<std.sys.Output>();
+                    let inner_prog = std.sys.batch_progress();
+                    let _ = std.sys.run_batch_each(pg_missing_cmd(), 1u64, mut inner_out, mut inner_prog, |_p2: std.sys.BatchProgress, _o2: std.sys.Output| -> bool {
+                        true
+                    });
+                    let _ = std.rt.green_yield();
+                    true
+                });
+            }
+        }
+    });
+    // 8. Short user WaitFlag.wait_timeout(20 us) on an unset flag inside on_done still traps.
+    pg_batch_trap_child(|| -> () {
+        provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Process = std.sys.SystemProcess } {
+            let flag = std.sync.WaitFlag.new();
+            scope {
+                let out: Vec<std.sys.Output> = Vec.new<std.sys.Output>();
+                let progress = std.sys.batch_progress();
+                let _ = std.sys.run_batch_each(pg_missing_cmd(), 1u64, mut out, mut progress, |_p: std.sys.BatchProgress, _o: std.sys.Output| -> bool {
+                    let _ = flag.wait_timeout(20_000u64);
+                    true
+                });
+            }
+        }
+    });
 }
 
 test "poll green: non-suspending and nested run_batch_each callbacks keep mask clean under GreenTasks and PoolTasks" {
@@ -1148,6 +1180,7 @@ test "poll green: non-suspending and nested run_batch_each callbacks keep mask c
                     hits = hits + 1u64;
                     true
                 });
+                assert (std.rt.task_tls_read(std.rt.TLS_FLAGS) & std.rt.TLS_FLAG_BATCH) != 0u64
                 hits = hits + 1u64;
                 true
             });
@@ -1177,6 +1210,7 @@ test "poll green: non-suspending and nested run_batch_each callbacks keep mask c
                     hits = hits + 1u64;
                     true
                 });
+                assert (std.rt.task_tls_read(std.rt.TLS_FLAGS) & std.rt.TLS_FLAG_BATCH) != 0u64
                 hits = hits + 1u64;
                 true
             });
@@ -1187,4 +1221,90 @@ test "poll green: non-suspending and nested run_batch_each callbacks keep mask c
     };
     assert pool_hits == 2u64
     assert (pg_sigmask_set().words[0u64] & std.sys.BATCH_GUARD_BITS) == before_guard
+}
+
+@repr(C)
+@derive(Copy)
+priv struct PgRlimit {
+    cur: u64,
+    max: u64,
+}
+
+@target(os: "linux")
+priv shareable extern service PgRlimitSys {
+    fn getrlimit(resource: i32, mut rlim: PgRlimit) -> i32 = "getrlimit";
+    fn setrlimit(resource: i32, rlim: PgRlimit) -> i32 = "setrlimit";
+}
+
+test "poll green: ready Net calls in on_done suppress I/O-tick yield and batch errors clear TLS_FLAG_BATCH" {
+    if !pg_green_ready("batch-io-tick-and-err") { return }
+    // 1. 20 ready Net.send calls inside on_done must not trip the 16-call I/O-tick yield; the
+    //    first ready Net.send immediately after the batch yields so the ready sibling runs.
+    provide {
+        std.os.Libc,
+        std.tasks.Tasks = std.tasks.GreenTasks,
+        std.sys.Net = std.sys.Net.Live,
+        std.sys.Process = std.sys.SystemProcess,
+    } {
+        let (srv, cli) = pg_tcp_pair()?;
+        defer std.sys.Net.close_quiet(move srv)
+        defer std.sys.Net.close_quiet(move cli)
+        scope {
+            let sib_ran = std.sync.Atomic.new<u64>(0u64);
+            let sib = fork {
+                let _ = sib_ran.fetch_add(1u64, std.sync.Ordering.AcqRel);
+                true
+            };
+            let saw_sib_during: u64 = 99u64;
+            let sent_in_cb: u64 = 0u64;
+            let out: Vec<std.sys.Output> = Vec.new<std.sys.Output>();
+            let prog = std.sys.batch_progress();
+            let _ = std.sys.run_batch_each(pg_missing_cmd(), 1u64, mut out, mut prog, |_p: std.sys.BatchProgress, _o: std.sys.Output| -> bool {
+                for _ in 0u64..20u64 {
+                    let ok: bool = try { std.sys.Net.send(srv, b"a")?; true } catch { std.sys.IoError { .. } => false };
+                    if ok { sent_in_cb = sent_in_cb + 1u64; }
+                }
+                saw_sib_during = sib_ran.load(std.sync.Ordering.Acquire);
+                true
+            });
+            assert sent_in_cb == 20u64
+            assert saw_sib_during == 0u64
+            // Count was clamped to GREEN_IO_TICK_LIMIT - 1 (15), so the very next ready Net.send yields.
+            let send_after_ok: bool = try { std.sys.Net.send(srv, b"b")?; true } catch { std.sys.IoError { .. } => false };
+            let ran_after_one_send: u64 = sib_ran.load(std.sync.Ordering.Acquire);
+            assert sib.join_ok()
+            let _ = std.sync.Atomic.into_inner(move sib_ran);
+            assert send_after_ok && ran_after_one_send == 1u64
+        }
+    }
+
+    // 2. When batch_window fails with an error (Poll.open() fails EMFILE with RLIMIT_NOFILE=0),
+    //    TLS_FLAG_BATCH and the signal mask are restored and a subsequent green yield succeeds.
+    let (st_err, msg_err) = provide { std.test.TrapChild, std.os.Libc } {
+        std.test.child_report(|| -> () {
+            let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(10u32) };
+            let before_guard: u64 = pg_sigmask_set().words[0u64] & std.sys.BATCH_GUARD_BITS;
+            provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Process = std.sys.SystemProcess } {
+                scope {
+                    let orig = PgRlimit { cur: 0u64, max: 0u64 };
+                    assert provide { PgRlimitSys } { PgRlimitSys.getrlimit(7i32, mut orig) } == 0i32
+                    let zero = PgRlimit { cur: 0u64, max: orig.max };
+                    assert provide { PgRlimitSys } { PgRlimitSys.setrlimit(7i32, zero) } == 0i32
+                    let failed: bool = try {
+                        let _ = std.sys.run_batch(pg_missing_cmd(), 1u64)?;
+                        false
+                    } catch {
+                        std.sys.IoError { .. } => true,
+                    };
+                    let _ = provide { PgRlimitSys } { PgRlimitSys.setrlimit(7i32, orig) };
+                    assert failed
+                    assert (std.rt.task_tls_read(std.rt.TLS_FLAGS) & std.rt.TLS_FLAG_BATCH) == 0u64
+                    assert (pg_sigmask_set().words[0u64] & std.sys.BATCH_GUARD_BITS) == before_guard
+                    let _ = std.rt.green_yield();
+                }
+            }
+        })?
+    };
+    if st_err != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg_err) } }
+    assert st_err == 0i32
 }

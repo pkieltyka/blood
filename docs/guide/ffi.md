@@ -15,7 +15,7 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 - `std.ffi.{Ptr, MutPtr}`: `from_raw`/`read`/`write`/arithmetic need `std.Unsafe` (local `ffi` only); `raw`/`null`/`is_null` don't. `CSize.from_u64`/`to_u64`.
 - Handles (`@objc`/`@objc_class`/`@objc_super`, `Option<Handle>` for nullable C pointers): `@repr(transparent) struct Handle { priv raw: u64 }` (`priv` required; `pkg/objc` or one-`priv`-variant `u64` enum).
 - `@objc_block("once"|"repeatable") fn mk(f: A -> R) -> objc.ObjcBlock<fn(A) -> R>` (`OnceBlock` for `"once"`, no `fails`): closure parameter, `fn(...)` type argument. Linear 64-bit Darwin heap block; release via `objc.block_release`/`once_block_release` (`BlockSys`, `DarwinBlockRuntime`); `"once"` traps on reuse. Captures copyable values (`"once"` also moves owned; no borrows/`mut`/`linear`/pinned/atomics/align>16); may run off-thread.
-- Under `GreenTasks`, a callback with captures or `fails` must not wait unless the C function and the callback both take a `std.ffi.Ctx` (pass `Ctx.null()`): it can run with another task's captures and **corrupt memory**. Otherwise collect in the callback and wait after the C call returns.
+- Under `GreenTasks`, a callback with captures or `fails` must not wait, yield or call `Net` or `Poll` (they may switch even when ready) unless it and the C function both take a `std.ffi.Ctx` (pass `Ctx.null()`): it can get another task's captures and **corrupt memory**. Else do it after the C call.
 
 ## Exports: `@export`, `@c_fn`
 
