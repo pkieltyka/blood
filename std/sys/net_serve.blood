@@ -154,6 +154,10 @@ pub fn std.sys.Listeners.listen(
 ///   (non-blocking setup failure, fatal accept error, or a helper task forced inline).
 /// - **A second `serve` on the same `l`** fails `IoKind.Invalid` without touching any listener,
 ///   both while the first is serving and after it has returned.
+///
+/// If you call this from a detached `PoolTasks` worker, allow at least four pool slots in all — the
+/// main thread, the caller, the stop helper and a handler. The startup check counts the caller's
+/// slot as available, so with three slots clients can wait indefinitely.
 pub fn std.sys.Listeners.serve(
     l: std.sys.Listeners,
     grace: std.time.Duration = std.time.Duration { ns: 0 },
@@ -246,7 +250,10 @@ pub fn std.sys.Listeners.close(move l: std.sys.Listeners) needs { std.sys.Net } 
 ///   inline after the listeners open, `serve` closes the listeners and returns `IoKind.Invalid`.
 ///   Under `PoolTasks`, a server needs two threads for itself; other jobs that hold the pool's
 ///   threads (a `stopper`, for example) need their own on top, otherwise clients wait (with
-///   `GreenTasks` on green threads this does not arise).
+///   `GreenTasks` on green threads this does not arise). If you call this from a detached
+///   `PoolTasks` worker, allow at least four pool slots in all — the main thread, the caller, the
+///   stop helper and a handler. The startup check counts the caller's slot as available, so with
+///   three slots clients can wait indefinitely.
 /// - **Slow clients, order, traps.** See [[std.sys.Net.serve_each]].
 /// - **Port and readiness.** For the port, or to know that the server listens, see
 ///   [[std.sys.Listeners]].
@@ -521,7 +528,10 @@ priv fn serve_stop(
 ///   too) when the pool's configured size cannot hold two detached workers besides the caller, and
 ///   when no thread can start. Under `PoolTasks`, a server with a grace time needs two threads for
 ///   itself; other jobs that hold the pool's threads (a `stopper`, for example) need their own on
-///   top, otherwise clients wait (with `GreenTasks` on green threads this does not arise).
+///   top, otherwise clients wait (with `GreenTasks` on green threads this does not arise). If you
+///   call this from a detached `PoolTasks` worker, allow at least four pool slots in all — the main
+///   thread, the caller, the stop helper and a handler. The startup check counts the caller's slot
+///   as available, so with three slots clients can wait indefinitely.
 /// - **Stop under [[std.tasks.PoolTasks]],** and under `GreenTasks` where that runs on `PoolTasks`,
 ///   such as on macOS and Windows. A waiting accept or `recv` notices a cancel after up to 250 ms, the
 ///   later the longer it has waited; a connection that arrives before that is closed unanswered. The

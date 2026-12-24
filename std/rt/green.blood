@@ -2536,6 +2536,25 @@ priv fn green_current_waiter(sched: u64) -> u64 {
     if task != 0u64 { task } else { sched + GSCHED_ROOT_TASK }
 }
 
+/// Terminates the process when a green switch is attempted while `std.sys.run_batch` holds the
+/// thread-wide signal mask (`TLS_FLAG_BATCH`), preventing siblings from running with blocked signals.
+@cold
+priv fn green_batch_suspend_trap() {
+    if !std.os.linux() { return () }
+    let (ptr, len, _) = rt_str_parts("batch signals blocked: run_batch_each on_done and run_prepared_batch launch must not suspend\n");
+    let _ = provide { GreenSys } { GreenSys.write_ptr(2i32, ptr, len) };
+    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+}
+
+/// Clears `TLS_FLAG_GREEN` on handoff to the carrier scheduler, trapping fatally first if
+/// `TLS_FLAG_BATCH` is set on this thread.
+@inline
+priv fn green_clear_flag_or_trap_batch() {
+    let flags: u64 = tls_get(TLS_FLAGS);
+    if (flags & TLS_FLAG_BATCH) != 0u64 { green_batch_suspend_trap() }
+    tls_set(TLS_FLAGS, flags & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+}
+
 /// Suspends the current task and switches back to the carrier's scheduler loop.
 /// Kept non-inlined so its `_setjmp` frame stays live on the task's stack while paused.
 /// When `is_yield` is `true`, marks `GTASK_YIELDED = 1` and `GREEN_TASK_READY` so the scheduler
@@ -2558,7 +2577,7 @@ priv fn green_task_switch_to_sched(is_yield: bool) {
         } else {
             rt_store_u64(task, GTASK_YIELDED, 0u64)
         }
-        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+        green_clear_flag_or_trap_batch();
         green_swap_state(task + GTASK_SAVED, sched + GSCHED_SCHED_STATE);
         tls_set(TLS_GREEN_TASK, 0u64);
         provide { GreenSys } { GreenSys.longjmp(sched + GSCHED_JMP, 1i32) }
@@ -2761,7 +2780,7 @@ priv fn green_root_wait_until_consumed(sched: u64, root_task: u64) {
     defer rt_store_u64(sched, GSCHED_RUNNING, 0u64);
     green_prof_carrier_enter(sched);
     green_prof_flush_counters();
-    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    green_clear_flag_or_trap_batch();
     green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
     tls_set(TLS_GREEN_TASK, 0u64);
 
@@ -3293,15 +3312,23 @@ priv fn green_yield_second_current() {
 
 /// Dispatches `GREEN_OP_IO_TICK`: increments `GSCHED_IO_TICKS` on the active carrier and yields
 /// with `GSCHED_POLL_DUE = 1` every `GREEN_IO_TICK_LIMIT` (16) consecutive calls without a switch.
+/// While `TLS_FLAG_BATCH` is set, clamps the count just below the limit instead of yielding so
+/// ready `Net`/`Poll` calls inside a batch callback never switch, and the next call after the
+/// batch yields immediately.
 @overflow(trap)
 priv fn green_io_tick_hook() {
     if !std.os.linux() || std.perf.steps() != 0u64 { return () }
-    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) == 0u64 { return () }
+    let flags: u64 = tls_get(TLS_FLAGS);
+    if (flags & TLS_FLAG_GREEN) == 0u64 { return () }
     let sched: u64 = tls_get(TLS_GREEN_SCHED);
     if sched == 0u64 { return () }
     let ticks: u64 = rt_load_u64(sched, GSCHED_IO_TICKS) + 1u64;
     if ticks < GREEN_IO_TICK_LIMIT {
         rt_store_u64(sched, GSCHED_IO_TICKS, ticks);
+        return ()
+    }
+    if (flags & TLS_FLAG_BATCH) != 0u64 {
+        rt_store_u64(sched, GSCHED_IO_TICKS, GREEN_IO_TICK_LIMIT - 1u64);
         return ()
     }
     rt_store_u64(sched, GSCHED_IO_TICKS, 0u64);
@@ -3847,7 +3874,7 @@ pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
     green_prof_carrier_enter(sched);
     green_prof_flush_counters();
     // Enter scheduler context: save root state, load scheduler state, clear TLS_FLAG_GREEN.
-    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+    green_clear_flag_or_trap_batch();
     green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
     tls_set(TLS_GREEN_SCHED, sched);
     tls_set(TLS_GREEN_TASK, 0u64);

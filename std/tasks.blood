@@ -2518,9 +2518,10 @@ priv fn green_scope_exit(frame: ScopeFrame) {
 ///   each other hang there and need `fork`.
 /// - A task has about 240 KiB of stack. Past that the program stops with `possible stack overflow`.
 /// - A `PoolTasks` or `OffPoolTasks` fork inside the scope, or a join of such a handle, traps.
-/// - Not supported, and not checked: `@budget(max_steps: ...)` across a wait; a wait inside a C
-///   callback that has captures or can fail when the C function takes no context argument, which can
-///   corrupt memory; a process `fork()` while tasks wait.
+/// - Not supported, and not checked: `@budget(max_steps: ...)` across a wait; a wait, a yield or a
+///   `Net`, `Poll` or `Channel` call inside a C callback that has captures or can fail when the C
+///   function takes no context argument, which can corrupt memory; a process `fork()` while tasks
+///   wait.
 /// - Sanitizers: `GreenTasks` runs under `--asan` and `--tsan`. Under `--asan`, stack switches print
 ///   ASan's `__asan_handle_no_return` warning because the runtime does not register fiber switches
 ///   with ASan yet (ASan says false reports may follow; the runtime's tests show none), and a

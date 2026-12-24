@@ -823,6 +823,20 @@ priv fn chan_can_spin() -> bool {
     cpus > 1
 }
 
+/// Short bounded backoff for internal channel retries (`ring_await_published_until`,
+/// `ring_len_snapshot`, `chan_wait_drain`) that finish without needing a sibling on this carrier.
+/// Inside a `run_batch` callback on a green carrier, sleeps briefly on the thread instead of
+/// switching tasks so non-waiting channel operations do not trip `TLS_FLAG_BATCH`.
+@cold
+priv fn chan_backoff(addr: u64, expected: u32, ns: u64) {
+    let mask: u64 = std.rt.TLS_FLAG_GREEN | std.rt.TLS_FLAG_BATCH;
+    if (std.rt.task_tls_read(std.rt.TLS_FLAGS) & mask) == mask {
+        std.rt.park_u32_timeout(addr, expected, ns)
+    } else {
+        std.rt.park_point(addr, expected, .Some(ns))
+    }
+}
+
 /// Spins or parks briefly waiting for an in-flight peer that already claimed `slot` to publish its
 /// next sequence word. Outlined `@cold` so [[ring_try_send_fast]] and [[ring_try_recv_fast]] stay
 /// compact enough to inline into their wrappers.
@@ -1102,7 +1116,7 @@ priv fn ring_await_published_until(rp: u64, has_deadline: bool, deadline: u64, h
         } else {
             let lo: u32 = std.rt.atomic_load_at<u32>(slot, Ordering.Relaxed);
             if std.rt.atomic_load_at<u64>(slot, Ordering.Acquire) == pending_seq {
-                std.rt.park_point(slot, lo, .Some(wait_ns))
+                chan_backoff(slot, lo, wait_ns)
             }
         }
     }
@@ -1216,7 +1230,7 @@ priv fn ring_len_snapshot(rp: u64) -> (u64, bool) {
         // guaranteeing a bounded backoff pause under sustained contention), then re-seed
         // `h1`/`t1` while keeping `mlo`/`mhi2` across the call.
         let wait_w = Atomic.new<u32>(0u32);
-        std.rt.park_point(atomic_addr_of(wait_w), 0u32, .Some(RING_LEN_BACKOFF_NS));
+        chan_backoff(atomic_addr_of(wait_w), 0u32, RING_LEN_BACKOFF_NS);
         let _ = Atomic.into_inner<u32>(move wait_w);
         let nh: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.SeqCst);
         let nt: u64 = std.rt.atomic_load_at<u64>(tail_a, Ordering.SeqCst);
@@ -1578,7 +1592,7 @@ priv fn chan_wait_drain(firing_a: u64) {
             chan_pause(spin);
             continue(spin + 1u32)
         }
-        std.rt.park_point(firing_a, pins, .Some(CHAN_WAIT_DRAIN_NS));
+        chan_backoff(firing_a, pins, CHAN_WAIT_DRAIN_NS);
         continue(spin)
     }
 }

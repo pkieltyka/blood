@@ -35,7 +35,7 @@ priv fn green_wait_sites(path: str) -> (u64, u64, u64) {
     if path.ends_with("/sync/atomic.blood") { return (3, 4, 0) }
     // In-flight ring slot publication, the recoverable export unwind (green disabled) and "not empty"
     // after its green wake.
-    if path.ends_with("/sync/channel.blood") { return (1, 2, 0) }
+    if path.ends_with("/sync/channel.blood") { return (2, 2, 0) }
     // Leaf lock plus the system fallback after green_park_point.
     if path.ends_with("/sync/mutex.blood") { return (4, 1, 0) }
     // VM fiber only. Native callers use park_point.
