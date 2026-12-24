@@ -1547,7 +1547,7 @@ test "GreenTasks: spawn_each_on server shape, worker_violation refusals, and Poo
         let se_msg: str = "${se_out.stdout}${se_out.stderr}"
         assert !(se_out.status is std.sys.Exit.Code { code: 0 }) && se_msg.contains("worker_violation")
 
-        // Plan Test 11: PoolTasks program calling `carriers()` and `spawn_each_on()` emits
+        // Plan Test 11: PoolTasks program calling `carriers()`, `offload()` and `spawn_each_on()` emits
         // non-empty IR with zero `green.blood` definitions.
         let pool_ir_src: str = std.text.join([
             "namespace app;",
@@ -1555,6 +1555,7 @@ test "GreenTasks: spawn_each_on server shape, worker_violation refusals, and Poo
             "    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {",
             "        let c: u64 = std.tasks.probe_carriers();",
             "        let _ = c;",
+            "        let _ = std.tasks.offload(|| -> u64 { 7u64 });",
             "        scope {",
             "            let handlers = std.tasks.scope_token();",
             "            std.tasks.probe_spawn_each_on<u64>(",
@@ -1667,25 +1668,28 @@ test "GreenTasks: offload takes jobs that may cross threads and refuses the othe
     }
 }
 
-priv fn offload_resize(image: [u8], step: u64) -> Vec<u8> {
+/// Stands for the slow call of the example: the first `width` bytes.
+priv fn resize(image: [u8], width: u32) -> Vec<u8> {
     let out: Vec<u8> = []
-    for i in 0u64..image.len() { if i % step == 0u64 { out.push(image[i]) } }
+    for i in 0u64..image.len() { if i < width.to_u64() { out.push(image[i]) } }
     out
 }
 
-/// The example in the doc comment of [[offload]].
-priv fn offload_thumbnail(image: [u8]) -> Vec<u8> needs { Tasks } {
-    std.tasks.offload(|| -> Vec<u8> { offload_resize(image, 2u64) })
+/// The example in the doc comment of [[offload]], word for word.
+priv fn thumbnail(image: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+    std.tasks.offload(|| -> Vec<u8> { resize(image, 256u32) })
 }
 
 test "GreenTasks: the example of offload gives the same result on every provider" {
-    let image: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let image: Vec<u8> = []
+    for i in 0u64..300u64 { image.push((i % 251u64).to_u8()) }
+    let small = resize(image.view_of(), 256u32)
     let green = provide { GreenTasks } {
         scope {
-            let t = fork { offload_thumbnail(image.view_of()) }
+            let t = fork { thumbnail(image.view_of()) }
             Task.join_ok(move t)
         }
     }
-    let pool = provide { PoolTasks } { offload_thumbnail(image.view_of()) }
-    assert green == [1u8, 3u8, 5u8] && pool == [1u8, 3u8, 5u8]
+    let pool = provide { PoolTasks } { thumbnail(image.view_of()) }
+    assert small.len() == 256u64 && green == small && pool == small
 }

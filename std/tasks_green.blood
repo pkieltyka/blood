@@ -1,19 +1,22 @@
 /// [[offload]]: slow work beside green threads. Kept apart from `std/tasks.blood` so that file stays as
-/// it is upstream. Programs without [[GreenTasks]] link neither `std/rt/green.blood` nor the blocking
-/// worker pool ([[std.rt.green_offload]] goes through `POOL_HOOK_GREEN`).
+/// it is upstream. Programs without [[GreenTasks]] do not link `std/rt/green.blood`
+/// ([[std.rt.green_offload]] goes through `POOL_HOOK_GREEN`).
 namespace std.tasks;
 
 /// Runs `job` and returns its result without holding up the other green threads of this thread. For a
 /// slow call into a C library, or any call that would hold the thread:
 ///
 /// ```blood
-/// fn thumbnail(image: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+/// priv fn thumbnail(image: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
 ///     std.tasks.offload(|| -> Vec<u8> { resize(image, 256u32) })
 /// }
 /// ```
 ///
-/// - On a [[GreenTasks]] carrier the job runs on a blocking worker while the task waits. With no worker
-///   free it runs on the calling thread and holds it. Everywhere else it runs on the calling thread.
+/// - On a [[GreenTasks]] carrier the job runs on a blocking worker while the task waits. When no worker
+///   takes it (for example all 64 are busy, or none within 10 ms), it runs in a new green task on the
+///   calling thread instead. There it holds the thread, so it must not wait for another task of that
+///   thread, and it has a stack of about 240 KiB where a worker has 8 MiB. A job must work in both places.
+///   Everywhere else it runs on the calling thread.
 /// - `job` may view `Shareable` values of the caller and returns a `Portable` value.
 /// - A cancel does not stop a job on a worker.
 /// - It costs a task and two thread wake-ups, so make a short call directly.
