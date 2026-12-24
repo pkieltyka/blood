@@ -911,6 +911,15 @@ pub const GREEN_OP_SPREAD_SET: u64 = 15u64;
 pub const GREEN_OP_SPREAD: u64 = 16u64;
 pub const GREEN_OP_SPAWN_LOCAL: u64 = 17u64;
 
+/// Word of a descriptor's 64-byte entry (the others are `GFD_*` in `green.blood`): what std remembers
+/// about the open file behind the number. Bits 0 to 3 are flags, bits 4 to 63 count the drops, so an
+/// answer read before a drop is never stored after it. Atomic access only, never under the entry's lock.
+priv const GFD_NOTE: u64 = 56u64;
+priv const GREEN_FD_NOTE_SHIFT: u64 = 4u64;
+/// Flags of [[green_fd_note]]: `SO_RCVTIMEO` or `SO_SNDTIMEO` was zero when a wait asked for it.
+pub const GREEN_FD_NO_RECV_TIMEOUT: u64 = 1u64;
+pub const GREEN_FD_NO_SEND_TIMEOUT: u64 = 2u64;
+
 /// Direction flags and result codes for [[green_io_wait]].
 pub const GREEN_IO_READ: u32 = 1u32;
 pub const GREEN_IO_WRITE: u32 = 2u32;
@@ -1157,6 +1166,55 @@ pub fn green_io_close_end(fd: i32) {
     let code: u64 = std.rt.atomic_load_at<u64>(page + GREEN_HOOK_CODE_OFF, std.sync.Ordering.Acquire);
     if code == 0u64 { return () }
     let _ = det_sched_dispatch(POOL_HOOK_GREEN, page + GREEN_LINE_OFF, code, GREEN_OP_IO_CLOSE_END, fd_u);
+}
+
+/// Address of `fd`'s [[GFD_NOTE]] word, or `0` with no green table, no entry for `fd`, off Linux or
+/// under the BIR VM. At most three plain loads, as in [[green_io_close_begin]].
+@inline
+@overflow(wrap)
+priv fn green_fd_note_at(fd: i32) -> u64 {
+    if !std.os.linux() || std.perf.steps() != 0u64 || fd < 0i32 { return 0u64 }
+    let fd_u: u64 = fd.to_u64();
+    if fd_u >= GREEN_FD_MAX { return 0u64 }
+    let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire);
+    if page == 0u64 { return 0u64 }
+    let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire);
+    if table == 0u64 { return 0u64 }
+    let chunk: u64 = std.rt.atomic_load_at<u64>(table + GTBL_FD_DIR_OFF + ((fd_u >> 10u64) << 3u64), std.sync.Ordering.Acquire);
+    if chunk == 0u64 { return 0u64 }
+    chunk + ((fd_u & 1023u64) << 6u64) + GFD_NOTE
+}
+
+/// What std remembers about `fd`: `GREEN_FD_NO_*` flags and the count of drops. `.Some(0)` is an entry
+/// that remembers nothing, `.None` a number without an entry. To store an answer, read the note first,
+/// then ask the kernel, then [[green_fd_note_put]].
+pub fn green_fd_note(fd: i32) -> Option<u64> {
+    let at: u64 = green_fd_note_at(fd);
+    if at == 0u64 { return Option.None }
+    Option.Some(std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Acquire))
+}
+
+/// Adds the flags `bits` to `fd`'s note if it still is `seen`; otherwise the answer may be out of date
+/// and is not stored.
+pub fn green_fd_note_put(fd: i32, seen: u64, bits: u64) {
+    let at: u64 = green_fd_note_at(fd);
+    if at == 0u64 { return () }
+    let _ = std.rt.atomic_cas_at<u64>(at, seen, seen | bits, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire);
+}
+
+/// Forgets what std remembers about `fd`, from any thread. Whoever changes a remembered fact calls it
+/// after the system call that changed it.
+@overflow(wrap)
+pub fn green_fd_note_drop(fd: i32) {
+    let at: u64 = green_fd_note_at(fd);
+    if at == 0u64 { return () }
+    let seen: u64 = std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Acquire);
+    loop {
+        let next: u64 = ((seen >> GREEN_FD_NOTE_SHIFT) + 1u64) << GREEN_FD_NOTE_SHIFT;
+        let (now, won): (u64, bool) = std.rt.atomic_cas_at<u64>(at, seen, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire);
+        if won { return () }
+        seen = now
+    }
 }
 
 /// Returns the address of the completion sequence `u32` word in `page`'s published `GreenTable`
