@@ -552,3 +552,375 @@ test "SystemStdio skips enter_blocking on is_tty and zero-length calls" {
         if std.rt.pool_width() >= 2 { assert rc == 0 } else { assert rc == 0 || rc == 100 }
     }
 }
+
+namespace std;
+
+@target(os = "linux")
+priv extern service StdioGreenFifoSys {
+    fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+}
+
+priv fn stdio_green_watchdog(secs: u32, body: || -> ()) needs { std.r#test.Asserts } {
+    provide { std.r#test.TrapChild } {
+        let status: i32 = try {
+            std.r#test.run_child() {
+                let _ = provide { std.r#test.TrapChild } { std.r#test.TrapChild.alarm(secs) };
+                body()
+            }?
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        };
+        assert status >= 0i32 && (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
+    }
+}
+
+test "GreenTasks: sys_read_stdin_fd_max parks on an anonymous pipe until a sibling writes or closes" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    stdio_green_watchdog(10u32, || -> () {
+        provide { std.os.Libc, std.sys.ProcSys, std.tasks.GreenTasks } {
+            let ok: bool = try {
+                let p1 = std.sys.PipePair { read: -1i32, write: -1i32 };
+                let _ = std.sys.ProcSys.pipe(mut p1)?;
+                let r1: i32 = p1.read;
+                defer std.os.close_quiet(move std.os.from_raw(r1));
+
+                let p2 = std.sys.PipePair { read: -1i32, write: -1i32 };
+                let _ = std.sys.ProcSys.pipe(mut p2)?;
+                let r2: i32 = p2.read;
+                defer std.os.close_quiet(move std.os.from_raw(r2));
+
+                let wrote = std.sync.Atomic.new<u64>(0u64);
+                let closed = std.sync.Atomic.new<u64>(0u64);
+                let wrong_tid = std.sync.Atomic.new<u64>(0u64);
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                let w1_cell = std.sync.Atomic.new<i32>(p1.write);
+                let w2_cell = std.sync.Atomic.new<i32>(p2.write);
+                scope {
+                    if std.rt.green_on_carrier() {
+                        ran.store(1u64, std.sync.Ordering.Release);
+                        let main_tid: u64 = std.perf.thread_id();
+                        let sib1 = fork {
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            if std.perf.thread_id() != main_tid {
+                                wrong_tid.store(1u64, std.sync.Ordering.Release)
+                            }
+                            wrote.store(1u64, std.sync.Ordering.Release);
+                            let wfd: i32 = w1_cell.swap(-1i32, std.sync.Ordering.AcqRel);
+                            if wfd >= 0i32 {
+                                let _ = try std.os.write_raw_all(wfd, b"hello");
+                                std.os.close_quiet(move std.os.from_raw(wfd))
+                            }
+                        };
+                        let buf1 = std.bytes.Bytes.new();
+                        let n1: u64 = try {
+                            sys_read_stdin_fd_max(r1, mut buf1, 16u64)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                0u64
+                            },
+                        };
+                        std.tasks.Task.join_ok(move sib1);
+                        assert n1 == 5u64 && buf1.view_of().eq(b"hello")
+
+                        let sib2 = fork {
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            if std.perf.thread_id() != main_tid {
+                                wrong_tid.store(1u64, std.sync.Ordering.Release)
+                            }
+                            closed.store(1u64, std.sync.Ordering.Release);
+                            let wfd: i32 = w2_cell.swap(-1i32, std.sync.Ordering.AcqRel);
+                            if wfd >= 0i32 { std.os.close_quiet(move std.os.from_raw(wfd)) }
+                        };
+                        let buf2 = std.bytes.Bytes.new();
+                        let n2: u64 = try {
+                            sys_read_stdin_fd_max(r2, mut buf2, 16u64)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                99u64
+                            },
+                        };
+                        std.tasks.Task.join_ok(move sib2);
+                        assert n2 == 0u64 && buf2.len() == 0u64
+                    }
+                }
+                let rem1: i32 = std.sync.Atomic.into_inner<i32>(move w1_cell);
+                if rem1 >= 0i32 { std.os.close_quiet(move std.os.from_raw(rem1)) }
+                let rem2: i32 = std.sync.Atomic.into_inner<i32>(move w2_cell);
+                if rem2 >= 0i32 { std.os.close_quiet(move std.os.from_raw(rem2)) }
+                let did_run: u64 = std.sync.Atomic.into_inner<u64>(move ran);
+                let did_write: u64 = std.sync.Atomic.into_inner<u64>(move wrote);
+                let did_close: u64 = std.sync.Atomic.into_inner<u64>(move closed);
+                let bad_tid: u64 = std.sync.Atomic.into_inner<u64>(move wrong_tid);
+                if did_run != 0u64 {
+                    assert did_write == 1u64 && did_close == 1u64 && bad_tid == 0u64
+                }
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            };
+            assert ok
+        }
+    })
+}
+
+test "GreenTasks: SystemStdio.read_in parks on a pipe stdin until a sibling writes or closes" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    stdio_green_watchdog(10u32, || -> () {
+        provide { std.os.Libc, std.r#test.TrapChild, std.sys.SystemStdio, std.tasks.GreenTasks } {
+            let ok: bool = try {
+                let p = std.sys.PipePair { read: -1i32, write: -1i32 };
+                let _ = std.r#test.TrapChild.pipe(mut p)?;
+                let dup_ok: bool = (try std.r#test.TrapChild.dup2(p.read, 0i32)).is_ok();
+                if p.read != 0i32 { std.os.close_quiet(move std.os.from_raw(p.read)) }
+                assert dup_ok
+                let wrote = std.sync.Atomic.new<u64>(0u64);
+                let closed = std.sync.Atomic.new<u64>(0u64);
+                let wrong_tid = std.sync.Atomic.new<u64>(0u64);
+                let ran = std.sync.Atomic.new<u64>(0u64);
+                let w_cell = std.sync.Atomic.new<i32>(p.write);
+                let got_first = std.sync.WaitFlag.new();
+                scope {
+                    if std.rt.green_on_carrier() {
+                        ran.store(1u64, std.sync.Ordering.Release);
+                        let main_tid: u64 = std.perf.thread_id();
+                        let sib = fork {
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            if std.perf.thread_id() != main_tid {
+                                wrong_tid.store(1u64, std.sync.Ordering.Release)
+                            }
+                            wrote.store(1u64, std.sync.Ordering.Release);
+                            let wfd: i32 = w_cell.load(std.sync.Ordering.Acquire);
+                            if wfd >= 0i32 {
+                                let _ = try std.os.write_raw_all(wfd, b"world")
+                            }
+                            assert got_first.wait_cancel(std.Option.None)
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            if std.perf.thread_id() != main_tid {
+                                wrong_tid.store(1u64, std.sync.Ordering.Release)
+                            }
+                            closed.store(1u64, std.sync.Ordering.Release);
+                            let cfd: i32 = w_cell.swap(-1i32, std.sync.Ordering.AcqRel);
+                            if cfd >= 0i32 { std.os.close_quiet(move std.os.from_raw(cfd)) }
+                        };
+                        let buf1 = std.bytes.Bytes.new();
+                        let n1: u64 = try {
+                            std.sys.Stdio.read_in(mut buf1)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                0u64
+                            },
+                        };
+                        assert n1 == 5u64 && buf1.view_of().eq(b"world")
+                        got_first.notify_all();
+                        let buf2 = std.bytes.Bytes.new();
+                        let n2: u64 = try {
+                            std.sys.Stdio.read_in(mut buf2)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                99u64
+                            },
+                        };
+                        std.tasks.Task.join_ok(move sib);
+                        assert n2 == 0u64 && buf2.len() == 0u64
+                    }
+                }
+                std.sync.WaitFlag.close(move got_first);
+                let rem: i32 = std.sync.Atomic.into_inner<i32>(move w_cell);
+                if rem >= 0i32 { std.os.close_quiet(move std.os.from_raw(rem)) }
+                let did_run: u64 = std.sync.Atomic.into_inner<u64>(move ran);
+                let did_write: u64 = std.sync.Atomic.into_inner<u64>(move wrote);
+                let did_close: u64 = std.sync.Atomic.into_inner<u64>(move closed);
+                let bad_tid: u64 = std.sync.Atomic.into_inner<u64>(move wrong_tid);
+                if did_run != 0u64 {
+                    assert did_write == 1u64 && did_close == 1u64 && bad_tid == 0u64
+                }
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            };
+            assert ok
+        }
+    })
+}
+
+test "GreenTasks: stdin controls return immediately on nonblocking pipe, writerless FIFO, regular file, and zero bytes" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_gstdin_ctrl")?;
+        defer std.r#test.TempDir.close_quiet(move td);
+        let fifo_path: str = std.path.join(std.r#test.TempDir.path(td), "empty.fifo");
+        let reg_path: str = std.path.join(std.r#test.TempDir.path(td), "regular.txt");
+        provide { StdioGreenFifoSys } { let _ = StdioGreenFifoSys.mkfifo(fifo_path, 384u32)? };
+        std.sys.write_text(reg_path, "abc")?;
+        stdio_green_watchdog(10u32, || -> () {
+            provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.tasks.GreenTasks } {
+                let ok: bool = try {
+                    // 1. Empty pipe with O_NONBLOCK and writer open: immediate EAGAIN / WouldBlock.
+                    let nbp = std.sys.PipePair { read: -1i32, write: -1i32 };
+                    let _ = std.sys.ProcSys.pipe(mut nbp)?;
+                    let nb_r: i32 = nbp.read;
+                    let nb_w: i32 = nbp.write;
+                    defer {
+                        std.os.close_quiet(move std.os.from_raw(nb_r));
+                        std.os.close_quiet(move std.os.from_raw(nb_w))
+                    }
+                    let nb_fl: i32 = std.os.Libc.fcntl(nb_r, std.os.F_GETFL, 0i32)?;
+                    let _ = std.os.Libc.fcntl(nb_r, std.os.F_SETFL, nb_fl | std.os.O_NONBLOCK)?;
+
+                    // 2. Named FIFO opened O_RDONLY|O_NONBLOCK without a writer, then O_NONBLOCK
+                    // cleared via F_SETFL: direct read returns EOF (0) immediately without parking.
+                    let fifo_fd: std.os.Fd = std.os.open(fifo_path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)?;
+                    defer std.os.close_quiet(move fifo_fd);
+                    let fifo_raw: i32 = fifo_fd.borrow().raw_fd();
+                    let f_fl: i32 = std.os.Libc.fcntl(fifo_raw, std.os.F_GETFL, 0i32)?;
+                    let _ = std.os.Libc.fcntl(fifo_raw, std.os.F_SETFL, f_fl & ~std.os.O_NONBLOCK)?;
+
+                    // 3. Regular file.
+                    let reg_fd: std.os.Fd = std.os.open(reg_path, std.os.O_RDONLY, 0u32)?;
+                    defer std.os.close_quiet(move reg_fd);
+                    let reg_raw: i32 = reg_fd.borrow().raw_fd();
+
+                    // 4. Blocking empty pipe read with max_bytes == 0.
+                    let zp = std.sys.PipePair { read: -1i32, write: -1i32 };
+                    let _ = std.sys.ProcSys.pipe(mut zp)?;
+                    let z_r: i32 = zp.read;
+                    let z_w: i32 = zp.write;
+                    defer {
+                        std.os.close_quiet(move std.os.from_raw(z_r));
+                        std.os.close_quiet(move std.os.from_raw(z_w))
+                    }
+
+                    scope {
+                        if std.rt.green_on_carrier() {
+                            let b1 = std.bytes.Bytes.new();
+                            let got_wouldblock: bool = try {
+                                let _ = sys_read_stdin_fd_max(nb_r, mut b1, 16u64)?;
+                                false
+                            } catch {
+                                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.WouldBlock,
+                            };
+                            assert got_wouldblock
+
+                            let b2 = std.bytes.Bytes.new();
+                            let n_fifo: u64 = try {
+                                sys_read_stdin_fd_max(fifo_raw, mut b2, 16u64)?
+                            } catch {
+                                std.sys.IoError { .. } => {
+                                    assert false
+                                    99u64
+                                },
+                            };
+                            assert n_fifo == 0u64 && b2.len() == 0u64
+
+                            let b3 = std.bytes.Bytes.new();
+                            let n_reg: u64 = try {
+                                sys_read_stdin_fd_max(reg_raw, mut b3, 16u64)?
+                            } catch {
+                                std.sys.IoError { .. } => {
+                                    assert false
+                                    0u64
+                                },
+                            };
+                            assert n_reg == 3u64 && b3.view_of().eq(b"abc")
+
+                            let b4 = std.bytes.Bytes.new();
+                            let n_zero: u64 = try {
+                                sys_read_stdin_fd_max(z_r, mut b4, 0u64)?
+                            } catch {
+                                std.sys.IoError { .. } => {
+                                    assert false
+                                    99u64
+                                },
+                            };
+                            assert n_zero == 0u64 && b4.cap() == 0u64
+                        }
+                    }
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                };
+                assert ok
+            }
+        })
+    }
+}
+
+test "GreenTasks: sys_read_stdin_fd_max ignores scope cancellation before and during the wait" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    stdio_green_watchdog(10u32, || -> () {
+        provide { std.os.Libc, std.sys.ProcSys, std.tasks.GreenTasks } {
+            let ok: bool = try {
+                let p = std.sys.PipePair { read: -1i32, write: -1i32 };
+                let _ = std.sys.ProcSys.pipe(mut p)?;
+                let r_raw: i32 = p.read;
+                let w_raw: i32 = p.write;
+                defer {
+                    std.os.close_quiet(move std.os.from_raw(r_raw));
+                    std.os.close_quiet(move std.os.from_raw(w_raw))
+                }
+                let pre_done = std.sync.Atomic.new<u64>(0u64);
+                let mid_done = std.sync.Atomic.new<u64>(0u64);
+                scope {
+                    if std.rt.green_on_carrier() {
+                        let tok_a = std.tasks.scope_token();
+                        tok_a.cancel();
+                        let sib_a = fork {
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            assert std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+                            assert pre_done.load(std.sync.Ordering.Acquire) == 0u64
+                            let _ = try std.os.write_raw_all(w_raw, b"pre")
+                        };
+                        let ba = std.bytes.Bytes.new();
+                        let na: u64 = try {
+                            sys_read_stdin_fd_max(r_raw, mut ba, 16u64)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                0u64
+                            },
+                        };
+                        pre_done.store(1u64, std.sync.Ordering.Release);
+                        std.tasks.Task.join_ok(move sib_a);
+                        assert na == 3u64 && ba.view_of().eq(b"pre")
+                        assert std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+                    }
+                }
+                scope {
+                    if std.rt.green_on_carrier() {
+                        let tok_b = std.tasks.scope_token();
+                        let sib_b = fork {
+                            let _ = std.rt.green_yield();
+                            tok_b.cancel();
+                            for _ in 0u64..3u64 { let _ = std.rt.green_yield() }
+                            assert mid_done.load(std.sync.Ordering.Acquire) == 0u64
+                            let _ = try std.os.write_raw_all(w_raw, b"mid")
+                        };
+                        let bb = std.bytes.Bytes.new();
+                        let nb: u64 = try {
+                            sys_read_stdin_fd_max(r_raw, mut bb, 16u64)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                assert false
+                                0u64
+                            },
+                        };
+                        mid_done.store(1u64, std.sync.Ordering.Release);
+                        std.tasks.Task.join_ok(move sib_b);
+                        assert nb == 3u64 && bb.view_of().eq(b"mid")
+                        assert std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+                    }
+                }
+                let _ = std.sync.Atomic.into_inner<u64>(move pre_done);
+                let _ = std.sync.Atomic.into_inner<u64>(move mid_done);
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            };
+            assert ok
+        }
+    })
+}

@@ -271,8 +271,76 @@ priv fn stdio_enter_blocking() -> std.rt.BlockToken {
     }
 }
 
+/// Linux `PIPEFS_MAGIC` (`<linux/magic.h>`, `0x50495045`): `fstatfs` `f_type` for anonymous pipes.
+priv const LINUX_PIPEFS_MAGIC: u64 = 0x5049_5045u64;
+/// Linux `O_PATH` (`<asm-generic/fcntl.h>`, shared by `x86_64` and `aarch64`).
+priv const LINUX_STDIO_O_PATH: i32 = 0x0020_0000i32;
+
+/// Whether a read of `raw_fd` waits exactly as long as the poller reports nothing to read: a
+/// descriptor open for reading without `O_NONBLOCK` that is an anonymous pipe, or a terminal in
+/// canonical mode or with `VMIN == 1` and `VTIME == 0`. False for everything else, a named FIFO
+/// included, and when a look fails.
+priv fn stdin_read_parks(raw_fd: i32) -> bool {
+    if !std.os.linux() || raw_fd < 0i32 { return false }
+    let fl: i32 = provide { std.os.Libc } {
+        loop {
+            let got: std.os.Attempt<i32> = try {
+                std.os.Attempt.Done { value: std.os.Libc.fcntl(raw_fd, std.os.F_GETFL, 0i32)? }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            };
+            match got {
+                std.os.Attempt.Done { value } => break value,
+                std.os.Attempt.Again => continue,
+                std.os.Attempt.Err { .. } => return false,
+            }
+        }
+    };
+    let acc: i32 = fl & 3i32;
+    if (acc != std.os.O_RDONLY && acc != std.os.O_RDWR)
+        || (fl & std.os.O_NONBLOCK) != 0i32
+        || (fl & LINUX_STDIO_O_PATH) != 0i32
+    {
+        return false
+    }
+    let tios: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
+    let is_tty: bool = try {
+        linux_tty_ioctl(raw_fd, LINUX_TCGETS, mut tios)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if is_tty {
+        let lflag: u32 = std.os.SockValue.load_u32_le(tios, LINUX_TERMIOS_LFLAG_OFF);
+        if (lflag & LINUX_ICANON) != 0u32 { return true }
+        return tios.bytes[LINUX_TERMIOS_CC_OFF + LINUX_VMIN] == 1u8
+            && tios.bytes[LINUX_TERMIOS_CC_OFF + LINUX_VTIME] == 0u8
+    }
+    let magic: u64 = provide { std.os.Libc } {
+        try { linux_fs_magic_raw(raw_fd)? } catch { std.os.Errno { .. } => 0u64 }
+    };
+    magic == LINUX_PIPEFS_MAGIC
+}
+
+/// On a Linux `GreenTasks` carrier, for a descriptor that [[stdin_read_parks]] accepts: parks the
+/// task until `raw_fd` can be read, deaf to a cancel. Returns at once in every other case.
+priv fn stdin_park(raw_fd: i32) fails { std.sys.IoError } {
+    if !std.os.linux() || !std.rt.green_on_carrier() || !stdin_read_parks(raw_fd) {
+        return
+    }
+    let gr: i64 = std.rt.green_io_wait_deaf(
+        raw_fd,
+        std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE,
+        0u64,
+    );
+    if gr == std.rt.GREEN_IO_CLOSED {
+        fail std.sys.io_of(std.os.EBADF, "<stdin>")
+    }
+}
+
 priv fn sys_read_stdin_fd_max(raw_fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
     if max_bytes == 0u64 { return 0u64 };
+    stdin_park(raw_fd)?;
     let tok = stdio_enter_blocking();
     defer std.rt.exit_blocking(tok);
     let want: u64 = stdio_read_cap(into, max_bytes);
@@ -340,7 +408,10 @@ priv shareable extern service std.sys.StdioSys {
 /// The machine's standard streams: Win32 `ReadFile`/`WriteFile`/`GetConsoleMode` on Windows,
 /// and descriptors `0`, `1` and `2` retrying `EINTR` on POSIX. Blocking reads and writes
 /// bracket their host call with `std.rt.enter_blocking(.Syscall)` on non-WASM targets, skipping
-/// `is_tty` and zero-length calls.
+/// `is_tty` and zero-length calls. On a Linux `GreenTasks` carrier, reads of a blocking anonymous
+/// pipe or an ordinary terminal (canonical mode or `VMIN == 1, VTIME == 0`) park the green task
+/// until readable (a cancel does not end the wait); regular files, named FIFOs, sockets,
+/// non-blocking descriptors and other terminal modes read directly.
 pub layer std.sys.SystemStdio: std.sys.Stdio {
     fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
         let tok = stdio_enter_blocking();
@@ -352,6 +423,7 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
                 std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
             }
         } else {
+            stdin_park(0i32)?;
             let stdin: std.os.Fd = std.os.from_raw(0);
             let got: std.os.Attempt<u64> = try {
                 std.os.Attempt.Done { value: provide { std.os.Libc } { into.read_from_fd(stdin, std.sys.READ_SPARE)? } }

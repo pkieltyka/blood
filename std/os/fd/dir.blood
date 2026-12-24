@@ -657,15 +657,15 @@ pub fn std.os.DirFd.unlink_at_bytes(dir: std.os.DirFd, rel: [u8], flags: i32)
     dir.borrow_dir().unlink_at_bytes(rel, flags)?
 }
 
-/// Queries Linux `fstatfs(2)` `f_type` magic for open directory `dir` (`0` on non-Linux).
-pub fn std.os.BorrowedDirFd.linux_fs_magic(dir: std.os.BorrowedDirFd) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+/// Queries Linux `fstatfs(2)` `f_type` magic for raw descriptor `raw` (`0` on non-Linux).
+priv fn linux_fs_magic_raw(raw: i32) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
     if !std.os.linux() { return 0u64 }
     let nr: i64 = nr_fstatfs()
-    let raw: i64 = dir.raw_fd().to_i64()
+    let fd: i64 = raw.to_i64()
     let sfs: LinuxStatfsBuf = LinuxStatfsBuf { f_type: 0i64, rest: [0i64; 19] }
     loop {
         let got: std.os.Attempt<()> = try {
-            fstatfs_once(nr, raw, mut sfs)?
+            fstatfs_once(nr, fd, mut sfs)?
             std.os.Attempt.Done { value: () }
         } catch {
             std.os.Errno { code } => std.os.interrupted(code),
@@ -673,6 +673,11 @@ pub fn std.os.BorrowedDirFd.linux_fs_magic(dir: std.os.BorrowedDirFd) -> u64 nee
         if std.os.settle(got)? is std.Option.Some { .. } { break }
     }
     sfs.f_type.to_u64()
+}
+
+/// Queries Linux `fstatfs(2)` `f_type` magic for open directory `dir` (`0` on non-Linux).
+pub fn std.os.BorrowedDirFd.linux_fs_magic(dir: std.os.BorrowedDirFd) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    linux_fs_magic_raw(dir.raw_fd())?
 }
 
 /// Queries Linux `fstatfs(2)` `f_type` magic for open directory `dir` (`0` on non-Linux).
