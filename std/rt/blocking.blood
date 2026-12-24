@@ -51,14 +51,59 @@ pub const BLK_DONE_WAKE_OFF: u64 = 17668u64;
 /// that read it when reserving its worker resets the backoff only if no failure armed one since
 /// ([[blocking_finish_spawn_since]]), so a stale success never erases a newer backoff.
 priv const BLK_SPAWN_ARM_GEN_OFF: u64 = 17672;
+/// Test-only fault injection: countdown of upcoming [[blocking_worker_main_on]] starts that abort
+/// during worker initialization (`0` in production).
+priv const BLK_FAULT_INIT_OFF: u64 = 17680u64;
+/// Test-only pause hook: pointer to a 2-word `[reached, go]` cell paused inside
+/// [[blocking_wake_green_at]] right before waking the green completion word (`0` in production).
+priv const BLK_FAULT_WAKE_HOOK_OFF: u64 = 17688u64;
+/// Test-only fault injection: countdown of upcoming [[blocking_spawn_on]] calls that fail as if
+/// OS thread creation returned `EAGAIN` (`0` in production).
+priv const BLK_FAULT_SPAWN_OFF: u64 = 17696u64;
+/// Number of queued green-offload nodes currently linked on `page`'s blocking FIFO queue
+/// (incremented before linking in [[blocking_admit_green]], decremented under `BLK_LOCK_OFF`
+/// after removal on pop, unlink, or drain). Stays `0` whenever no green offload is queued, so
+/// non-`GreenTasks` programs take the base path with zero `getpid` syscalls.
+pub const BLK_GREEN_QUEUED_OFF: u64 = 17704u64;
 
-/// Heap FIFO node for `std.rt.OffPoolTasks`: `{ next, code, live, pay, gen, _pad, env... }` (16-byte aligned payload).
+/// True when `page` carries at least one queued green-offload node inherited from a parent
+/// process across `fork()`. Fast-paths to `false` with no `getpid` syscall when
+/// `BLK_GREEN_QUEUED_OFF == 0`. Uses `RtProfPosix.getpid` (internal `std.rt` extern, POSIX only)
+/// rather than `std.os.current_pid` so `park_point` / `Tasks.Deterministic` stay pure for VM fibers
+/// and `caps: []` packages.
+priv fn blocking_has_foreign_green(page: u64) -> bool {
+    if page == 0u64 || std.os.target_os() >= 2u8 { return false }
+    if std.rt.atomic_load_at<u64>(page + BLK_GREEN_QUEUED_OFF, std.sync.Ordering.Acquire) == 0u64 {
+        return false
+    }
+    let born: u64 = std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire);
+    let pid: i32 = provide { RtProfPosix } { RtProfPosix.getpid() };
+    born != 0u64 && pid > 0i32 && born != pid.to_u64()
+}
+
+/// Decrements `BLK_GREEN_QUEUED_OFF` under `BLK_LOCK_OFF` after removing a `BLK_NODE_GREEN` node.
+@inline
+@overflow(wrap)
+priv fn blocking_dec_green_queued_locked(page: u64, node: u64) {
+    if rt_load_u64(node, BLK_NODE_GREEN) != 0u64 {
+        let gq: u64 = sub_sat_u64(pool_ld(page + BLK_GREEN_QUEUED_OFF), 1u64);
+        std.rt.atomic_store_at<u64>(page + BLK_GREEN_QUEUED_OFF, gq, std.sync.Ordering.Release)
+    }
+}
+
+/// Heap FIFO node for `std.rt.OffPoolTasks` and [[green_offload]]: `{ next, code, live, pay, gen, green, env... }` (16-byte aligned payload).
 pub const BLK_NODE_NEXT: u64 = 0u64;
 pub const BLK_NODE_CODE: u64 = 8u64;
 pub const BLK_NODE_LIVE: u64 = 16u64;
 pub const BLK_NODE_PAY: u64 = 24u64;
 pub const BLK_NODE_GEN: u64 = 32u64;
+/// `1` when a green task waits on `live` via [[green_offload]], `0` for `std.rt.OffPoolTasks`.
+priv const BLK_NODE_GREEN: u64 = 40u64;
 pub const BLK_NODE_ENV: u64 = 48u64;
+
+/// How long [[green_offload]] waits for a worker to pop its admitted job before reclaiming it
+/// (guards against a newly started worker that dies during startup).
+priv const GREEN_OFFLOAD_CLAIM_NS: u64 = 10_000_000u64;
 
 /// Why [[blocking_fork]] did not queue a job. Only `.Overloaded` leaves the pool untouched; it and
 /// `.SpawnFailed` (the job's worker failed to start and the job was taken back unrun) hand the job
@@ -94,6 +139,7 @@ pub fn unwind_drain_blk(page: u64, my_tid: u64, live: u64) {
             if prev == 0u64 { pool_st(hp, next) } else { rt_store_u64(prev, BLK_NODE_NEXT, next) }
             if pool_ld(tp) == cur { pool_st(tp, prev) }
             std.rt.atomic_store_at<u64>(qp, sub_sat_u64(pool_ld(qp), 1), std.sync.Ordering.Release);
+            blocking_dec_green_queued_locked(page, cur);
             rt_free(cur);
             let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
             drained = true
@@ -209,6 +255,12 @@ pub fn blocking_counts() -> (u64, u64, u64) {
 /// `ROOT_POOL_PAGE` swap never moves it onto another page); `created_a` as in [[spawn_worker_raw]].
 @overflow(trap)
 priv fn blocking_spawn_on(page: u64, created_a: u64) -> bool {
+    if page != 0u64 {
+        let fault: u64 = std.rt.atomic_load_at<u64>(page + BLK_FAULT_SPAWN_OFF, std.sync.Ordering.SeqCst);
+        if fault != 0u64 && std.rt.atomic_cas_at<u64>(page + BLK_FAULT_SPAWN_OFF, fault, fault - 1u64, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 {
+            return false
+        }
+    }
     let arg: u64 = if page != 0 && (page & 3) == 0 && page > POOL_SLOTS { page | POOL_BLOCKING_ARG_TAG } else { BLOCKING_ENTRY_ARG };
     spawn_worker_raw(arg, created_a)
 }
@@ -271,6 +323,7 @@ priv fn blocking_unlink_at_locked(page: u64, target: u64, gen: u64) -> bool {
             if pool_ld(page + BLK_TAIL_OFF) == cur { pool_st(page + BLK_TAIL_OFF, prev) }
             let q: u64 = sub_sat_u64(pool_ld(page + BLK_QUEUED_OFF), 1);
             std.rt.atomic_store_at<u64>(page + BLK_QUEUED_OFF, q, std.sync.Ordering.Release);
+            blocking_dec_green_queued_locked(page, cur);
             if q <= pool_ld(page + BLK_IDLE_OFF) {
                 pool_st(page + BLK_SPAWN_FAIL_OFF, 0);
                 std.rt.atomic_store_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, 0, std.sync.Ordering.Release)
@@ -319,6 +372,7 @@ priv fn blocking_wake_capacity_with(page: u64, notify_starved: bool) {
         if notify_starved { blocking_wake_waiters_at(page) }
         return ()
     }
+    if blocking_has_foreign_green(page) { return () }
     // One reservation at a time: reserve one worker (`BLK_TOTAL_OFF` plus one budget unit) under
     // the lock, spawn it inside a trap firewall ([[blocking_spawn_guarded]], which rolls a failed or
     // trapped spawn back), and only then consider the next, so no trap can strand reservations.
@@ -533,6 +587,7 @@ priv fn blocking_node_new(live: u64, code: u64, env: u64, pay: u64) -> u64 {
     rt_store_u64(node, BLK_NODE_CODE, code);
     rt_store_u64(node, BLK_NODE_LIVE, live);
     rt_store_u64(node, BLK_NODE_PAY, pay);
+    rt_store_u64(node, BLK_NODE_GREEN, 0u64);
     if pay <= JOB_INLINE {
         for i: u64 in 0u64..5u64 { rt_store_u64(node, BLK_NODE_ENV + (i << 3u64), 0u64) }
     }
@@ -598,6 +653,7 @@ pub fn blocking_fork(live: u64, code: u64, env: u64, pay: u64) -> std.Result<(),
         rt_trap(pt, 0)
     }
     if page == 0 { return .Err(.OutOfMemory) }
+    if blocking_has_foreign_green(page) { return .Err(.Overloaded) }
     if !blocking_reserve_at(page) { return .Err(.Overloaded) }
     let nt: u8 = rt_try_run(rt_job_parts_fn(|| -> () { rt_store_u64(nc_a, 0, blocking_node_new(live, code, env, pay)) }));
     let node: u64 = rt_load_u64(nc_a, 0);
@@ -885,6 +941,7 @@ priv fn blocking_pop_locked(page: u64) -> u64 {
     if next == 0 { pool_st(page + BLK_TAIL_OFF, 0) }
     let q: u64 = sub_sat_u64(pool_ld(page + BLK_QUEUED_OFF), 1);
     std.rt.atomic_store_at<u64>(page + BLK_QUEUED_OFF, q, std.sync.Ordering.Release);
+    blocking_dec_green_queued_locked(page, head);
     if q <= pool_ld(page + BLK_IDLE_OFF) {
         pool_st(page + BLK_SPAWN_FAIL_OFF, 0);
         std.rt.atomic_store_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, 0, std.sync.Ordering.Release)
@@ -1076,6 +1133,7 @@ priv fn blocking_worker_recover(ctx_a: u64, step_trap: u8) {
         std.sync.fence(std.sync.Ordering.SeqCst);
         let p2: u64 = if page != 0u64 { page } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
         if p2 != 0u64 { blocking_wake_waiters_at(p2) }
+        blocking_wake_green_at(p2, live)
     }
     if heap != 0u64 { let _ = rt_try_free(heap) }
     if rt_load_u64(ctx_a, WCTX_EXIT) != 0u64 {
@@ -1103,7 +1161,18 @@ pub fn blocking_worker_main_on(page: u64, spawned: bool) -> u64 {
     let ctx = WorkerCtx { slot: BLOCKING_ENTRY_ARG, is_blk: 1, page };
     let ctx_a: u64 = worker_ctx_addr(ctx);
     tls_set(TLS_WORKER_CTX, ctx_a);
-    let init_trap: u8 = rt_try_run(rt_job_parts_fn(|| -> () { blocking_worker_init_step(ctx_a) }));
+    let page0: u64 = blocking_ctx_page(ctx_a);
+    let init_fault_hit: bool = if page0 != 0u64 {
+        let f: u64 = std.rt.atomic_load_at<u64>(page0 + BLK_FAULT_INIT_OFF, std.sync.Ordering.SeqCst);
+        f != 0u64 && std.rt.atomic_cas_at<u64>(page0 + BLK_FAULT_INIT_OFF, f, f - 1u64, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1
+    } else {
+        false
+    };
+    let init_trap: u8 = if init_fault_hit {
+        TRAP_ARENA_OUT_OF_MEMORY
+    } else {
+        rt_try_run(rt_job_parts_fn(|| -> () { blocking_worker_init_step(ctx_a) }))
+    };
     if init_trap != 0u8 {
         let _ = rt_try_run(rt_job_parts_fn(|| -> () { blocking_worker_abort_exit(ctx_a) }));
         tls_set(TLS_WORKER_CTX, 0u64);
@@ -1146,6 +1215,7 @@ priv fn blocking_run_node_exec(node: u64, san: bool, arena_cap: u64, top: bool, 
     let code: u64 = rt_load_u64(node, BLK_NODE_CODE);
     let live: u64 = rt_load_u64(node, BLK_NODE_LIVE);
     let pay: u64 = rt_load_u64(node, BLK_NODE_PAY);
+    let is_green: bool = rt_load_u64(node, BLK_NODE_GREEN) != 0u64;
     let prev_frame: u64 = tls_get(TLS_POOL_RUN_HEAD);
     let prev_tag: u64 = tls_get(TLS_POOL_ROOT_TAG);
     let prev_cancel_cell: u64 = tls_get(TLS_CANCEL_CELL);
@@ -1172,6 +1242,7 @@ priv fn blocking_run_node_exec(node: u64, san: bool, arena_cap: u64, top: bool, 
             std.sync.fence(std.sync.Ordering.SeqCst);
             let p2: u64 = if page != 0u64 { page } else { rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64) };
             if p2 != 0u64 { blocking_wake_waiters_at(p2) }
+            if is_green { blocking_wake_green_at(p2, live) }
             return ()
         }
         let env = JobEnv { cell: e0, w1: e1, w2: e2, w3: e3, w4: e4 };
@@ -1277,10 +1348,230 @@ priv fn blocking_run_node_exec(node: u64, san: bool, arena_cap: u64, top: bool, 
         std.sync.fence(std.sync.Ordering.SeqCst);
         let p2: u64 = if page != 0u64 { page } else { rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64) };
         if p2 != 0u64 { blocking_wake_waiters_at(p2) }
+        if is_green { blocking_wake_green_at(p2, live) }
     } else {
         if ctx != 0u64 { rt_store_u64(ctx, WCTX_LIVE, 0u64) }
         if ctx != 0 && page != 0 { blocking_done_at(page, live) } else { blocking_done(live) }
+        if is_green { blocking_wake_green_at(page, live) }
     }
+}
+
+/// Stack-pinned live-job count word owned by [[green_offload]].
+@repr(C)
+@interior_mut
+priv struct GreenOffloadLive { priv val: u64 = 1u64 }
+
+priv fn green_offload_live_addr(cell: GreenOffloadLive) -> u64 = @intrinsic("atomic_addr");
+
+/// Wakes a green task parked on `live`'s completion word in `page`'s published `GreenTable`, if
+/// any. Uses `live` only as an address key (never dereferences `live`), so it is safe after `live`
+/// reached zero and the caller's stack frame moved on.
+@overflow(wrap)
+priv fn blocking_wake_green_at(page: u64, live: u64) {
+    if live == 0u64 || std.os.target_os() == 3u8 { return () }
+    let p: u64 = if page != 0u64 {
+        page
+    } else {
+        std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire)
+    };
+    if p == 0u64 { return () }
+    let hook: u64 = std.rt.atomic_load_at<u64>(p + BLK_FAULT_WAKE_HOOK_OFF, std.sync.Ordering.Acquire);
+    if hook != 0u64 {
+        std.rt.atomic_store_at<u64>(hook, 1u64, std.sync.Ordering.Release);
+        while std.rt.atomic_load_at<u64>(hook + 8u64, std.sync.Ordering.Acquire) == 0u64 {
+            pool_yield()
+        }
+    }
+    let cw: u64 = green_completion_word(p, live);
+    if cw != 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u32>(cw, 1u32, std.sync.Ordering.SeqCst);
+        std.rt.wake_all_u32(cw)
+    }
+    if hook != 0u64 {
+        std.rt.atomic_store_at<u64>(hook, 2u64, std.sync.Ordering.Release)
+    }
+}
+
+/// [[blocking_wake_green_at]] against the root pool page.
+priv fn blocking_wake_green(live: u64) {
+    blocking_wake_green_at(0u64, live)
+}
+
+/// Admits a single job from a `GreenTasks` carrier onto the cached blocking OS-thread pool when a
+/// worker is immediately available for it (an idle worker, or a newly reserved worker below the
+/// pool's cap and shared OS-thread budget). Never queues behind busy workers and never books
+/// `BLK_SPAWN_DEFERRED_OFF`. Returns `(node, gen)` on admission, or `(0, 0)` on refusal with the
+/// pool's state unchanged.
+@overflow(trap)
+priv fn blocking_admit_green(live: u64, code: u64, env: u64, pay: u64) -> (u64, u64) {
+    if std.os.target_os() == 3u8 { return (0u64, 0u64) }
+    if blocking_in_job() { return (0u64, 0u64) }
+    let page: u64 = pool_page();
+    if page == 0u64 { return (0u64, 0u64) }
+    if std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) != std.os.current_pid().to_u64() {
+        return (0u64, 0u64)
+    }
+    let _ = rt_sanitize_flags();
+    blocking_ensure_budget(page);
+    if !blocking_reserve_at(page) { return (0u64, 0u64) }
+    let nc = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 };
+    let nc_a: u64 = job_env_addr(nc);
+    let nt: u8 = rt_try_run(rt_job_parts_fn(|| -> () {
+        rt_store_u64(nc_a, 0u64, blocking_node_new(live, code, env, pay))
+    }));
+    let node: u64 = rt_load_u64(nc_a, 0u64);
+    let _ = std.u64.black_box(nc_a);
+    pool_lock_no_hint(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+    pool_st(page + BLK_RESERVED_OFF, sub_sat_u64(pool_ld(page + BLK_RESERVED_OFF), 1u64));
+    if nt != 0u8 || node == 0u64 {
+        std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+        if nt != 0u8 {
+            if node != 0u64 { let _ = rt_try_free(node) }
+            rt_trap(nt, 0u64)
+        }
+        return (0u64, 0u64)
+    }
+    let queued: u64 = pool_ld(page + BLK_QUEUED_OFF) + 1u64;
+    let idle: u64 = pool_ld(page + BLK_IDLE_OFF);
+    let total: u64 = pool_ld(page + BLK_TOTAL_OFF);
+    let base_cap: u64 = blocking_base_cap_at(page);
+    let wake_one: bool = false;
+    let need_spawn: bool = false;
+    let arm_gen: u64 = pool_ld(page + BLK_SPAWN_ARM_GEN_OFF);
+    if queued <= idle {
+        pool_st(page + BLK_SPAWN_FAIL_OFF, 0u64);
+        std.rt.atomic_store_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, 0u64, std.sync.Ordering.Release);
+        let _ = std.rt.atomic_fetch_add_at<u32>(page + BLK_WAKE_OFF, 1u32, std.sync.Ordering.Release);
+        wake_one = true
+    } else if total < base_cap && shared_budget_try_reserve(page) {
+        std.rt.atomic_store_at<u64>(page + BLK_TOTAL_OFF, total + 1u64, std.sync.Ordering.SeqCst);
+        need_spawn = true
+    } else {
+        std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+        let _ = rt_try_free(node);
+        return (0u64, 0u64)
+    }
+    let gen: u64 = blocking_next_gen_locked(page);
+    rt_store_u64(node, BLK_NODE_GEN, gen);
+    rt_store_u64(node, BLK_NODE_GREEN, 1u64);
+    let gq: u64 = pool_ld(page + BLK_GREEN_QUEUED_OFF) + 1u64;
+    std.rt.atomic_store_at<u64>(page + BLK_GREEN_QUEUED_OFF, gq, std.sync.Ordering.Release);
+    let tail: u64 = pool_ld(page + BLK_TAIL_OFF);
+    if tail == 0u64 { pool_st(page + BLK_HEAD_OFF, node) } else { rt_store_u64(tail, BLK_NODE_NEXT, node) }
+    pool_st(page + BLK_TAIL_OFF, node);
+    std.rt.atomic_store_at<u64>(page + BLK_QUEUED_OFF, queued, std.sync.Ordering.SeqCst);
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    if need_spawn && std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) == POOL_RUNNING {
+        pool_full_wake_deep_on(page)
+    }
+    if wake_one {
+        std.rt.wake_one_u32(page + BLK_WAKE_OFF);
+        return (node, gen)
+    }
+    if need_spawn {
+        let (started, kept) = blocking_spawn_guarded(page, node, gen);
+        if !started {
+            if kept { return (node, gen) }
+            return (0u64, 0u64)
+        }
+        blocking_finish_spawn_since(page, arm_gen)
+    }
+    (node, gen)
+}
+
+/// Unlinks and frees a still-queued green offload node `(node, gen)` on `page` under
+/// `BLK_LOCK_OFF` without touching `BLK_WAITERS_OFF`. Returns `true` if the node was still
+/// queued and reclaimed unrun, or `false` if a worker already popped it or `page` belongs to a
+/// parent process after `fork()` (avoiding an inherited `BLK_LOCK_OFF` or re-running a parent job).
+@overflow(wrap)
+priv fn blocking_reclaim_green(page: u64, node: u64, gen: u64) -> bool {
+    if std.os.target_os() != 3u8
+        && std.rt.atomic_load_at<u64>(page + POOL_BORN_PID_OFF, std.sync.Ordering.Acquire) != std.os.current_pid().to_u64()
+    {
+        return false
+    }
+    pool_lock_no_hint(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+    let unlinked: bool = blocking_unlink_at_locked(page, node, gen);
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+    if unlinked {
+        rt_free(node);
+        true
+    } else {
+        false
+    }
+}
+
+/// Waits on a green carrier until `live_a`'s job count reaches zero, or reclaims `(node, gen)`
+/// once `GREEN_OFFLOAD_CLAIM_NS` elapses without a worker popping it (when `!already_claimed`).
+/// Checks only `LIVE_COUNT` (ignoring recorded trap bits while count is still 1), uses the
+/// carrier's own monotonic clock (`green_io_deadline`) so a failed or backward raw clock cannot
+/// loop forever, and bounds every pre-claim park to the remaining claim time so early wakes on a
+/// shared completion word never reset the deadline or park unbounded before a worker owns the job.
+@overflow(trap)
+priv fn green_offload_wait(page: u64, live_a: u64, node: u64, gen: u64, already_claimed: bool) -> bool {
+    let cw: u64 = green_completion_word(page, live_a);
+    let claim_dl: u64 = if already_claimed { 0u64 } else { green_io_deadline(std.Option.Some(GREEN_OFFLOAD_CLAIM_NS)) };
+    let claimed: bool = already_claimed;
+    let timed_out: bool = false;
+    loop {
+        let seq: u32 = std.rt.atomic_load_at<u32>(cw, std.sync.Ordering.SeqCst);
+        let lv: u64 = std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.SeqCst);
+        if (lv & LIVE_COUNT) == 0u64 { return true }
+        if !claimed {
+            let now_p1: u64 = green_io_deadline(std.Option.Some(1u64));
+            let now: u64 = sub_sat_u64(now_p1, 1u64);
+            if timed_out || claim_dl == 0u64 || now_p1 == 0u64 || now >= claim_dl {
+                if blocking_reclaim_green(page, node, gen) {
+                    return false
+                }
+                claimed = true;
+                continue
+            }
+            let rem: u64 = claim_dl - now;
+            park_point(cw, seq, std.Option.Some(rem));
+            if std.rt.atomic_load_at<u32>(cw, std.sync.Ordering.Acquire) == seq {
+                timed_out = true
+            }
+        } else {
+            park_point(cw, seq, std.Option.None)
+        }
+    }
+}
+
+/// [[green_offload_wait]] followed by raising any recorded trap status on `live_a` in the caller.
+@overflow(trap)
+priv fn green_offload_wait_and_check(page: u64, live_a: u64, node: u64, gen: u64, already_claimed: bool) -> bool {
+    if !green_offload_wait(page, live_a, node, gen, already_claimed) {
+        let _ = std.rt.atomic_fetch_add_at<u64>(live_a, LIVE_DONE, std.sync.Ordering.SeqCst);
+        return false
+    }
+    pool_wait_check_trap(live_a, 0u64);
+    true
+}
+
+/// Hook-dispatched body of [[green_offload]]: runs `(code, raw_env, pay)` on a blocking worker
+/// and parks the calling green task until it has returned. Called only from `green_hook_run`
+/// (`GREEN_OP_OFFLOAD`) while `TLS_FLAG_GREEN` is set and the green hook is published.
+@overflow(trap)
+priv fn green_offload_parts(code: u64, raw_env: u64, pay: u64) -> bool {
+    let live = GreenOffloadLive { val: 1u64 };
+    let live_a: u64 = green_offload_live_addr(live);
+    let page0: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page0 == 0u64 || green_completion_word(page0, live_a) == 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(live_a, LIVE_DONE, std.sync.Ordering.SeqCst);
+        let _ = std.u64.black_box(live_a);
+        return false
+    }
+    let (node, gen) = blocking_admit_green(live_a, code, raw_env, pay);
+    if node == 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(live_a, LIVE_DONE, std.sync.Ordering.SeqCst);
+        let _ = std.u64.black_box(live_a);
+        return false
+    }
+    let ran: bool = green_offload_wait_and_check(page0, live_a, node, gen, false);
+    let _ = std.u64.black_box(live_a);
+    ran
 }
 
 namespace std;

@@ -815,6 +815,18 @@ priv fn green_pid_u64() -> u64 {
     if p > 0i32 { p.to_u64() } else { 0u64 }
 }
 
+/// True when `page` carries a running compute pool started by a parent process before `fork()`,
+/// so an idle green carrier copied into the child must not enter or hint that vanished pool.
+/// A child-started pool (`POOL_PID_OFF == current PID`) and an idle page (`POOL_IDLE`) return `false`.
+priv fn green_pool_is_foreign(page: u64) -> bool {
+    if page == 0u64 || !std.os.linux() { return false }
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING {
+        return false
+    }
+    let pid: u64 = std.rt.atomic_load_at<u64>(page + POOL_PID_OFF, std.sync.Ordering.Acquire);
+    pid != 0u64 && pid != green_pid_u64()
+}
+
 /// Checks whether a `GREEN_PUB_STATE_OFF` value represents an in-progress publication owned by a
 /// different process (parent before `fork()`). If so, transitions this child's private pool page
 /// to `GREEN_PUB_FAILED` and returns `GREEN_PUB_FAILED` so green stays disabled in the child.
@@ -2398,7 +2410,11 @@ priv fn green_sched_idle_wait(sched: u64, page: u64, seq: u32) {
     let next_dl: u64 = green_timer_peek_deadline(sched);
     green_prof_carrier_leave(sched);
     let _ = std.rt.atomic_fetch_add_at<u64>(sched + GSCHED_IDLE_WAITS, 1u64, std.sync.Ordering.Release);
-    let tok = enter_blocking(.Readiness);
+    // In a forked child carrying a foreign running compute pool, skip `enter_blocking` and wait
+    // slicing so the carrier does not touch vanished parent pool state; a child-started pool and
+    // an idle page (`POOL_IDLE`) lend their permit and run local retries as usual.
+    let foreign_pool: bool = green_pool_is_foreign(page);
+    let tok = if foreign_pool { block_token_none() } else { enter_blocking(.Readiness) };
     // Re-read `pool_host_wait_slice_ns()` on every idle wait (changes as rescue threads
     // start/stop), clamp to the smaller of the next timer and the slice, and call
     // `pool_block_hint()` BEFORE `exit_blocking(tok)` when a non-zero slice times out: on a
@@ -2406,7 +2422,7 @@ priv fn green_sched_idle_wait(sched: u64, page: u64, seq: u32) {
     // the blocking interval must still be open for `exit_blocking(tok)` to take it back
     // before resuming tasks (not observable on a main-thread carrier). When `slice == 0`,
     // sleep untimed without periodic wakeups.
-    let slice: u64 = pool_host_wait_slice_ns();
+    let slice: u64 = if foreign_pool { 0u64 } else { pool_host_wait_slice_ns() };
     let ep_p1: u64 = if rt_load_u64(sched, GSCHED_IO_WAITERS) != 0u64 {
         std.rt.atomic_load_at<u64>(sched + GSCHED_EPOLL_FD, std.sync.Ordering.Acquire)
     } else {
@@ -3104,6 +3120,18 @@ priv fn green_io_tick_hook() {
     green_yield_current()
 }
 
+/// Dispatches `GREEN_OP_OFFLOAD`: copies the three job words from `req_a` before parking, runs
+/// [[green_offload_parts]], and writes the boolean outcome back after the task resumes.
+@overflow(trap)
+priv fn green_offload_hook(req_a: u64) {
+    if req_a == 0u64 { return () }
+    let code: u64 = rt_load_u64(req_a, 0u64);
+    let env: u64 = rt_load_u64(req_a, 8u64);
+    let pay: u64 = rt_load_u64(req_a, 16u64);
+    let ran: bool = green_offload_parts(code, env, pay);
+    rt_store_u64(req_a, 24u64, if ran { 1u64 } else { 0u64 })
+}
+
 /// Shared hook job invoked through `det_sched_dispatch(POOL_HOOK_GREEN, slot, hook_code, op, arg)`.
 priv fn green_hook_run() {
     let op: u64 = tls_get(TLS_GREEN_ARG0);
@@ -3141,6 +3169,9 @@ priv fn green_hook_run() {
         1u64
     } else if op == GREEN_OP_HELPER_MAIN {
         green_helper_main(arg);
+        1u64
+    } else if op == GREEN_OP_OFFLOAD {
+        green_offload_hook(arg);
         1u64
     } else {
         0u64
