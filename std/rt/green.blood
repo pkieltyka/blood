@@ -706,7 +706,7 @@ priv fn green_guard_uses_madv(page: u64) -> bool {
 priv fn green_membarrier_ok(page: u64) -> bool {
     let st: u64 = std.rt.atomic_load_at<u64>(page + GREEN_MEMBARRIER_OFF, std.sync.Ordering.Acquire);
     if st != 0u64 { return st == 1u64 }
-    let ok: bool = if std.os.linux() && std.os.host_arch_raw() == .Some(.X86_64) {
+    let ok: bool = if std.os.linux() && std.os.host_arch_raw() == .Some(.X86_64) && linux_membarrier_allowed() {
         let mask: i64 = provide { GreenSys } {
             GreenSys.syscall2(GREEN_SYS_MEMBARRIER_X64, GREEN_MEMBARRIER_CMD_QUERY, 0i64)
         };
@@ -878,7 +878,6 @@ priv fn green_pub_state_check_fork(page: u64, cur: u64) -> u64 {
 pub fn green_platform_ok() -> bool {
     if !std.os.linux() || std.perf.steps() != 0u64 { return false }
     if std.os.host_arch_raw() != .Some(.X86_64) { return false }
-    if !rt_tls_has_ext512() { return false }
     if rt_state_get(STATE_ARGV) == 0u64 { return false }
     if tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64 { return false }
     if det_sched_slot() != 0u64 { return false }
@@ -907,7 +906,7 @@ pub fn green_platform_ok() -> bool {
 /// while other threads are alive. `MEMBARRIER_CMD_GLOBAL` waits about 10 ms even in a process with one
 /// thread, so it is only the fallback for a kernel or filter that refuses the other two.
 priv fn green_publish_barrier(page: u64) -> bool {
-    if !std.os.linux() { return false }
+    if !std.os.linux() || !linux_membarrier_allowed() { return false }
     let injected: u64 = green_fault_take(page, GREEN_FAULT_MEMBARRIER_OFF);
     if injected == 1u64 { return false }
     provide { GreenSys } {
@@ -2018,7 +2017,7 @@ priv fn green_notify_carrier(sched: u64) {
 
 /// Returns the caller's active green carrier scheduler if [[TLS_FLAG_GREEN]] is set, else `0`.
 priv fn green_caller_sched() -> u64 {
-    if rt_tls_has_ext512() && (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 {
+    if (tls_get(TLS_FLAGS) & TLS_FLAG_GREEN) != 0u64 {
         tls_get(TLS_GREEN_SCHED)
     } else {
         0u64
@@ -2875,10 +2874,52 @@ priv fn green_park_switch_current() {
     }
 }
 
+/// Advances `budget` after one green park step of `step_ns`: a timer expiry (`timed_out`) earns
+/// `step_ns` of sleep credit if the raw clock stayed at or below `budget.last_now`; a spurious
+/// wake (`!timed_out`) earns `0` sleep credit and only charges raw time strictly past
+/// `budget.last_now`. Matches `park_point_system` / `wait_budget_charge` while keeping scheduler
+/// deadlines strictly on the carrier clock (`green_sched_now`).
+@inline
+@overflow(trap)
+priv fn green_park_budget_step(
+    budget: WaitBudget,
+    raw_now: u64,
+    step_ns: u64,
+    timed_out: bool,
+) -> WaitBudget {
+    let raw: u64 = if budget.last_now == std.u64.MAX { 0u64 } else { raw_now };
+    let slept: u64 = if timed_out { step_ns } else { 0u64 };
+    wait_budget_charge(budget, raw, slept)
+}
+
+/// Sleeps green for `nap_ns` on a private stack word without touching the caller's wait address
+/// or checking cancellation, returning whether the timer expired. Matches `futex.blood`'s
+/// `wait_stalled_nap_ns` fallback so a stream of uncharged wakes under a stalled or sleep-only
+/// clock still drains `WaitBudget` in bounded time without blocking the carrier OS thread.
+@cold
+@overflow(trap)
+priv fn green_park_stalled_nap(task: u64, now: u64, nap_ns: u64) -> bool {
+    let w = GreenIoWord {};
+    let word_a: u64 = green_io_word_addr(w);
+    let snap: u32 = std.rt.atomic_load_at<u32>(word_a, std.sync.Ordering.Relaxed);
+    let dl: u64 = green_deadline_from(now, nap_ns);
+    let timed_out: bool = false;
+    if green_park_link_deadline(word_a, snap, dl) {
+        green_park_switch_current();
+        timed_out = rt_load_u64(task, GTASK_TIMED_OUT) != 0u64
+    }
+    let _ = std.u64.black_box(word_a);
+    timed_out
+}
+
 /// Dispatches `GREEN_OP_PARK_POINT` from `park_point`: copies fields from the caller-stack
 /// [[GreenParkReq]] before switching, links the task (with optional timer), and switches.
-/// For timed waits, matches `park_point_system`'s contract: a spurious wake that leaves `*addr ==
-/// expect` before the original deadline re-parks for the remaining time instead of returning early.
+/// For timed waits, matches `park_point_system`'s contract: tracks remaining time with
+/// `WaitBudget` (honoring `min_last_now` on raw elapsed-time accounting, `std.u64.MAX` as
+/// sleep-only, and `wait_stalled_nap_ns` after repeated uncharged wakes) while scheduling each
+/// timer strictly relative to `green_sched_now(sched)`, so a spurious wake or raw catch-up
+/// re-parks for the remaining budget without ever mixing raw watermarks into carrier-clock
+/// deadlines.
 @overflow(trap)
 priv fn green_park_point_hook(req_a: u64) {
     if req_a == 0u64 { return () }
@@ -2886,6 +2927,7 @@ priv fn green_park_point_hook(req_a: u64) {
     let expect: u32 = rt_load_u64(req_a, 8u64).to_u32();
     let has_to: u64 = rt_load_u64(req_a, 16u64);
     let to_ns: u64 = rt_load_u64(req_a, 24u64);
+    let min_last_now: u64 = rt_load_u64(req_a, 32u64);
     if has_to == 0u64 {
         if !green_park_link_deadline(addr, expect, 0u64) { return () }
         green_park_switch_current();
@@ -2895,14 +2937,28 @@ priv fn green_park_point_hook(req_a: u64) {
     let sched: u64 = tls_get(TLS_GREEN_SCHED);
     let task: u64 = green_current_waiter(sched);
     if task == 0u64 { return () }
-    let now0: u64 = green_sched_now(sched);
-    let deadline: u64 = green_deadline_from(now0, to_ns);
-    while true {
+    let now: u64 = green_sched_now(sched);
+    let raw0: u64 = if min_last_now == std.u64.MAX { 0u64 } else { rt_load_u64(sched, GSCHED_CLOCK_RAW) };
+    let budget: WaitBudget = wait_budget_start(to_ns, raw0, min_last_now);
+    while budget.rem != 0u64 {
+        let step_ns: u64 = budget.rem;
+        let deadline: u64 = green_deadline_from(now, step_ns);
         if !green_park_link_deadline(addr, expect, deadline) { return () }
         green_park_switch_current();
-        if rt_load_u64(task, GTASK_TIMED_OUT) != 0u64 { return () }
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect { return () }
-        if green_sched_now(sched) >= deadline { return () }
+        let timed_out: bool = rt_load_u64(task, GTASK_TIMED_OUT) != 0u64;
+        now = green_sched_now(sched);
+        let raw_now: u64 = if budget.last_now == std.u64.MAX { 0u64 } else { rt_load_u64(sched, GSCHED_CLOCK_RAW) };
+        budget = green_park_budget_step(budget, raw_now, step_ns, timed_out);
+        if budget.rem == 0u64 { break }
+        let nap_ns: u64 = wait_stalled_nap_ns(budget);
+        if nap_ns != 0u64 {
+            let nap_timed_out: bool = green_park_stalled_nap(task, now, nap_ns);
+            if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect { return () }
+            now = green_sched_now(sched);
+            let nap_raw: u64 = if budget.last_now == std.u64.MAX { 0u64 } else { rt_load_u64(sched, GSCHED_CLOCK_RAW) };
+            budget = green_park_budget_step(budget, nap_raw, nap_ns, nap_timed_out)
+        }
     }
 }
 

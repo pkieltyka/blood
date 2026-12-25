@@ -183,7 +183,8 @@ pub fn Thread.spawn<A: ?Discard + std.Portable, T: ?Discard + std.Portable>(
 ///
 /// Requires no `needs { Threads }`: the sealed linear handle is the capability witness, so
 /// joining still works inside `provide { Threads.Denied }`. Yields a `PoolTasks` carrier's
-/// runnable token while waiting.
+/// runnable token while waiting. Under `GreenTasks`, this is an OS join that holds the carrier
+/// thread until `t` exits; do not join from a green scope when `t` depends on a sibling task.
 ///
 /// Traps `TRAP_DEADLOCK` on direct self-join (mutual join, such as A joining B while B joins A,
 /// is not detected and will deadlock). In native C libraries, re-raises the first trap

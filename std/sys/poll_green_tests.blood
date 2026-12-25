@@ -1308,3 +1308,50 @@ test "poll green: ready Net calls in on_done suppress I/O-tick yield and batch e
     if st_err != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg_err) } }
     assert st_err == 0i32
 }
+
+test "poll green: timed_out_ns records finite bound on timeout and clears on wake and cancel" {
+    if !std.rt.green_platform_ok() { return }
+    provide { std.tasks.Tasks = std.tasks.GreenTasks, std.sys.Poll.Live, std.sys.Clock.Live } {
+        // 1. Clean finite empty wait records the finite bound in p.timed_out_ns.
+        scope {
+            let p: std.sys.Poller = std.sys.Poll.open()?;
+            defer { std.sys.Poll.close(mut p) ?? () };
+            let out: Vec<std.sys.PollEvent> = [];
+            let wait_ns: u64 = 10_000_000u64;
+            let n: u64 = std.sys.Poll.wait(mut p, mut out, .Some(wait_ns))?;
+            assert n == 0u64
+            assert p.timed_out_ns == .Some(wait_ns)
+
+            // 2. Woken wait clears p.timed_out_ns.
+            let w: std.sys.Waker = p.waker(std.sys.Token { raw: 77u64 })?;
+            defer std.sys.Waker.release(move w);
+            let waker_task = fork {
+                std.sys.Clock.sleep(std.time.millis(5i64));
+                w.wake()
+            };
+            let n2: u64 = (try std.sys.Poll.wait(mut p, mut out, .Some(500_000_000u64))).ok() ?? 999u64;
+            let _ = std.tasks.Task.join_ok(move waker_task);
+            assert n2 == 1u64
+            assert p.timed_out_ns is .None
+        }
+
+        // 3. Cancelled green wait clears p.timed_out_ns even though its final poll returns 0.
+        scope {
+            let tok = std.tasks.scope_token();
+            let p2: std.sys.Poller = std.sys.Poll.open()?;
+            defer { std.sys.Poll.close(mut p2) ?? () };
+            let out2: Vec<std.sys.PollEvent> = [];
+            // Seed a non-None timed_out_ns first to prove cancel actively clears it.
+            let _ = std.sys.Poll.wait(mut p2, mut out2, .Some(2_000_000u64))?;
+            assert p2.timed_out_ns == .Some(2_000_000u64)
+            let canceller = fork {
+                std.sys.Clock.sleep(std.time.millis(10i64));
+                tok.cancel()
+            };
+            let n3: u64 = (try std.sys.Poll.wait(mut p2, mut out2, .Some(2_000_000_000u64))).ok() ?? 999u64;
+            let _ = std.tasks.Task.join_ok(move canceller);
+            assert n3 == 0u64
+            assert p2.timed_out_ns is .None
+        }
+    }
+}

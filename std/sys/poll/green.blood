@@ -17,11 +17,13 @@ priv fn system_wait_green(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEv
     loop {
         let n: u64 = system_wait(mut p, mut out, std.Option.Some { value: 0u64 })?;
         if n > 0u64 || p.interrupted { return std.Option.Some { value: n } }
+        p.timed_out_ns = .None;
         let pre_cancelled: bool = std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED;
         let r: i64 = std.rt.green_io_wait(p.fd, std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE, d);
         if r == std.rt.GREEN_IO_READY {
             continue
         } else if r == std.rt.GREEN_IO_TIMED_OUT {
+            p.timed_out_ns = timeout_ns;
             return std.Option.Some { value: 0u64 }
         } else if r == std.rt.GREEN_IO_CANCELLED {
             if pre_cancelled {
@@ -38,7 +40,9 @@ priv fn system_wait_green(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEv
                     let _ = std.rt.green_sleep_ns(cap);
                 }
             }
-            return std.Option.Some { value: system_wait(mut p, mut out, std.Option.Some { value: 0u64 })? }
+            let n_after: u64 = system_wait(mut p, mut out, std.Option.Some { value: 0u64 })?;
+            p.timed_out_ns = .None;
+            return std.Option.Some { value: n_after }
         } else if r == std.rt.GREEN_IO_CLOSED {
             fail std.sys.io_of(std.os.EBADF, "")
         } else if r == std.rt.GREEN_IO_OFF {

@@ -454,13 +454,13 @@ pub const TLS_CONT_END: u64 = 336u64;
 /// (`ST_PREEMPT`) on the global root pool page (word 43), or `0` when not attached to a global
 /// pool slot.
 pub const TLS_PREEMPT_PTR: u64 = 344u64;
-/// Active `GreenSched` carrier pointer on this OS thread (word 60, requires [[rt_tls_has_ext512]]).
+/// Active `GreenSched` carrier pointer on this OS thread (word 60).
 pub const TLS_GREEN_SCHED: u64 = 480u64;
-/// Currently running `GreenTask` record pointer (or root record) on this carrier (word 61, requires [[rt_tls_has_ext512]]).
+/// Currently running `GreenTask` record pointer (or root record) on this carrier (word 61).
 pub const TLS_GREEN_TASK: u64 = 488u64;
-/// First argument / return word for `POOL_HOOK_GREEN` dispatch through `blood_rt_pool_hook` (word 62, requires [[rt_tls_has_ext512]]).
+/// First argument / return word for `POOL_HOOK_GREEN` dispatch through `blood_rt_pool_hook` (word 62).
 pub const TLS_GREEN_ARG0: u64 = 496u64;
-/// Second argument word for `POOL_HOOK_GREEN` dispatch through `blood_rt_pool_hook` (word 63, requires [[rt_tls_has_ext512]]).
+/// Second argument word for `POOL_HOOK_GREEN` dispatch through `blood_rt_pool_hook` (word 63).
 pub const TLS_GREEN_ARG1: u64 = 504u64;
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;

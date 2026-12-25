@@ -76,7 +76,6 @@ priv fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
 /// Returns the running task's `(stack_base, stack_top)` on a carrier, or `(0, 0)`.
 /// `pub` for `std/sync/sync_on_green_tests.blood`.
 pub fn green_current_stack_bounds() -> (u64, u64) {
-    if !rt_tls_has_ext512() { return (0u64, 0u64) }
     let task: u64 = green_current_waiter(tls_get(TLS_GREEN_SCHED));
     if task == 0u64 { return (0u64, 0u64) }
     (rt_load_u64(task, GTASK_STACK_BASE), rt_load_u64(task, GTASK_STACK_TOP))
@@ -762,7 +761,7 @@ priv fn green_host_status_allows(status: str) -> bool {
 priv fn green_host_allows_green() -> bool {
     if !std.os.linux() || std.perf.steps() != 0u64 { return false }
     if std.os.host_arch_raw() != .Some(.X86_64) { return false }
-    if !rt_tls_has_ext512() || rt_state_get(STATE_ARGV) == 0u64 { return false }
+    if rt_state_get(STATE_ARGV) == 0u64 { return false }
     if tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64 || det_sched_slot() != 0u64 { return false }
     let _ = rt_sanitize_flags()
     if !green_lockdep_off() { return false }
@@ -771,6 +770,7 @@ priv fn green_host_allows_green() -> bool {
     }
     let g: u64 = provide { RtSys } { RtSys.dlsym(LINUX_RTLD_DEFAULT, "getcontext") }
     let s: u64 = provide { RtSys } { RtSys.dlsym(LINUX_RTLD_DEFAULT, "setcontext") }
+    if !linux_membarrier_allowed() { return false }
     let mask: i64 = provide { GreenSys } { GreenSys.syscall2(324i64, 0i64, 0i64) }
     if g == 0u64 || s == 0u64 || mask <= 0i64 || (mask & 1i64) == 0i64 { return false }
     // Independently probe MADV_WIPEONFORK on a 1-page anonymous mapping (matching green_publish).
@@ -6760,4 +6760,163 @@ test "green sanitizers: recycled scheduler and live helpers with slab and timer 
             assert msg_leak.contains("Direct leak of 2560 byte")
         }
     }
+}
+
+test "green park_point: min_last_now floors raw catch-up without shifting carrier deadlines and treats u64.MAX as sleep-only" {
+    // 1. Recovery case (different clock origins, matching `fr0, rr0` in the clock test above):
+    //    carrier clock is at 10 ms after a failed-clock sleep while raw time recovered to 500 s.
+    //    A fresh 5 ms park with `min_last_now = rr0` must schedule at `fr0 + 5 ms` (NOT 500.005 s)
+    //    and charge raw progress relative to `rr0`.
+    let (fz0, rz0) = green_clock_advance(0u64, 0u64, 0u64, 0u64)
+    let (fz1, rz1) = green_clock_advance(fz0, rz0, 0u64, 10_000_000u64)
+    let (fr0, rr0) = green_clock_advance(fz1, rz1, 500_000_000_000u64, 0u64)
+    assert fr0 == 10_000_000u64 && rr0 == 500_000_000_000u64
+    let br0: WaitBudget = wait_budget_start(5_000_000u64, rr0, rr0)
+    assert br0.rem == 5_000_000u64 && br0.last_now == rr0
+    assert green_deadline_from(fr0, br0.rem) == 15_000_000u64
+    let br1: WaitBudget = green_park_budget_step(br0, rr0 + 1_000_000u64, br0.rem, false)
+    assert br1.rem == 4_000_000u64 && br1.last_now == rr0 + 1_000_000u64
+    let (fr_mid, rr_mid) = green_clock_advance(fr0, rr0, rr0 + 1_000_000u64, 0u64)
+    assert fr_mid == 11_000_000u64 && rr_mid == rr0 + 1_000_000u64
+    assert green_deadline_from(fr_mid, br1.rem) == 15_000_000u64
+    let br2: WaitBudget = green_park_budget_step(br1, rr0 + 5_000_000u64, br1.rem, true)
+    assert br2.rem == 0u64
+
+    // 2. Prior watermark ahead of raw (`raw0 = 1000`, `min_last_now = 2000`, `to_ns = 500`):
+    //    - Spurious wake during catch-up below watermark (`raw = 1999`) credits 0.
+    //    - Catch-up jump past watermark (`raw = 2100`, even if timer fired) credits only `100` past
+    //      the watermark, leaving `400` remaining.
+    //    - Normal timer expiry while raw stays at/below watermark (`raw = 1500`) credits `step_ns`
+    //      and finishes after the requested `500` instead of adding `2000 - 1000`.
+    let bw0: WaitBudget = wait_budget_start(500u64, 1_000u64, 2_000u64)
+    assert bw0.rem == 500u64 && bw0.last_now == 2_000u64
+    let bw_spur: WaitBudget = green_park_budget_step(bw0, 1_999u64, bw0.rem, false)
+    assert bw_spur.rem == 500u64 && bw_spur.last_now == 2_000u64
+    let bw_catch: WaitBudget = green_park_budget_step(bw_spur, 2_100u64, bw_spur.rem, true)
+    assert bw_catch.rem == 400u64 && bw_catch.last_now == 2_100u64
+    let bw_done: WaitBudget = green_park_budget_step(bw0, 1_500u64, bw0.rem, true)
+    assert bw_done.rem == 0u64
+
+    // 3. Sleep-only sentinel (`std.u64.MAX`): ignores raw clock jumps on spurious wakes and finishes
+    //    on timer expiry without using `u64.MAX` as a deadline.
+    let bm0: WaitBudget = wait_budget_start(500u64, 0u64, std.u64.MAX)
+    assert bm0.rem == 500u64 && bm0.last_now == std.u64.MAX
+    let bm1: WaitBudget = green_park_budget_step(bm0, 500_000_000_000u64, bm0.rem, false)
+    assert bm1.rem == 500u64 && bm1.last_now == std.u64.MAX
+    let bm2: WaitBudget = green_park_budget_step(bm1, 500_000_000_000u64, bm1.rem, true)
+    assert bm2.rem == 0u64 && bm2.last_now == std.u64.MAX
+
+    // 4. Stalled-retry progress rule (`wait_stalled_nap_ns`): 63 uncharged wakes owe no nap; the
+    //    64th owes `min(rem, WAIT_FALLBACK_INIT_NS)`, and charging that nap resets the counter.
+    let bs: WaitBudget = wait_budget_start(500_000u64, 0u64, std.u64.MAX)
+    for _ in 0u32..(WAIT_STALLED_RETRY_LIMIT - 1u32) {
+        bs = green_park_budget_step(bs, 500_000_000_000u64, bs.rem, false)
+        assert wait_stalled_nap_ns(bs) == 0u64
+    }
+    bs = green_park_budget_step(bs, 500_000_000_000u64, bs.rem, false)
+    assert bs.stalled_retries == WAIT_STALLED_RETRY_LIMIT
+    assert wait_stalled_nap_ns(bs) == WAIT_FALLBACK_INIT_NS
+    bs = green_park_budget_step(bs, 500_000_000_000u64, WAIT_FALLBACK_INIT_NS, true)
+    assert bs.rem == 400_000u64 && bs.stalled_retries == 0u32 && wait_stalled_nap_ns(bs) == 0u64
+    // Budget smaller than `WAIT_FALLBACK_INIT_NS` drains to 0 on one nap.
+    let bsmall: WaitBudget = wait_budget_start(50_000u64, 0u64, std.u64.MAX)
+    for _ in 0u32..WAIT_STALLED_RETRY_LIMIT {
+        bsmall = green_park_budget_step(bsmall, 500_000_000_000u64, bsmall.rem, false)
+    }
+    assert wait_stalled_nap_ns(bsmall) == 50_000u64
+    bsmall = green_park_budget_step(bsmall, 500_000_000_000u64, 50_000u64, true)
+    assert bsmall.rem == 0u64
+
+    if !green_tests_ready("park_point_min_last_now") { return }
+    let (st, msg) = green_test_child(|| -> () {
+        let sched: u64 = green_sched_new()
+        assert sched != 0u64
+        let sib_ran = SpikeProbe {}
+        let sib_a: u64 = spike_probe_addr(sib_ran)
+        let go2 = SpikeProbe {}
+        let go2_a: u64 = spike_probe_addr(go2)
+        let w = SpikeProbe {}
+        let w_a: u64 = spike_probe_addr(w)
+        let dt_max_box = SpikeProbe {}
+        let dt_max_a: u64 = spike_probe_addr(dt_max_box)
+        let dt_wm_box = SpikeProbe {}
+        let dt_wm_a: u64 = spike_probe_addr(dt_wm_box)
+        let ok_box = SpikeProbe {}
+        let ok_a: u64 = spike_probe_addr(ok_box)
+
+        // Task 1: parks with u64.MAX sleep-only sentinel, then parks with a watermark 200 ms ahead
+        // and a 5 ms timeout. Both must wait ~5 ms (never hanging and never adding the 200 ms
+        // watermark gap), and the sibling must have run *before* each park resumes (proving neither
+        // park blocked the carrier OS thread).
+        assert green_sched_spawn(sched, || -> () {
+            let t0: u64 = std.rt.monotonic_ns()
+            park_point(w_a, 0u32, std.Option.Some(5_000_000u64), std.u64.MAX)
+            let t1: u64 = std.rt.monotonic_ns()
+            let sib_after_max: u64 = rt_load_u64(sib_a, 0u64)
+            rt_store_u64(dt_max_a, 0u64, if t1 >= t0 { t1 - t0 } else { 0u64 })
+
+            std.rt.atomic_store_at<u32>(go2_a, 1u32, std.sync.Ordering.Release)
+            std.rt.wake_one_u32(go2_a)
+
+            let t2: u64 = std.rt.monotonic_ns()
+            let wm: u64 = add_sat_u64(t2, 200_000_000u64)
+            park_point(w_a, 0u32, std.Option.Some(5_000_000u64), wm)
+            let t3: u64 = std.rt.monotonic_ns()
+            let sib_after_wm: u64 = rt_load_u64(sib_a, 0u64)
+            rt_store_u64(dt_wm_a, 0u64, if t3 >= t2 { t3 - t2 } else { 0u64 })
+            if sib_after_max == 1u64 && sib_after_wm == 2u64 {
+                rt_store_u64(ok_a, 0u64, 1u64)
+            }
+        })
+        assert green_sched_spawn(sched, || -> () {
+            rt_store_u64(sib_a, 0u64, 1u64)
+            while std.rt.atomic_load_at<u32>(go2_a, std.sync.Ordering.Acquire) == 0u32 {
+                park_point(go2_a, 0u32, std.Option.None)
+            }
+            rt_store_u64(sib_a, 0u64, 2u64)
+        })
+        let (ok, _) = green_sched_run_all(sched)
+        assert ok
+        assert rt_load_u64(ok_a, 0u64) == 1u64
+        let dt_max: u64 = rt_load_u64(dt_max_a, 0u64)
+        let dt_wm: u64 = rt_load_u64(dt_wm_a, 0u64)
+        assert dt_max >= 3_000_000u64 && dt_max < 150_000_000u64
+        assert dt_wm >= 3_000_000u64 && dt_wm < 150_000_000u64
+
+        // Live stalled-nap termination: a continuous stream of unchanged wakes in sleep-only mode
+        // (`u64.MAX`) must still end a 1 ms timed park while the waker stays willing to keep waking.
+        let sw = SpikeProbe {}
+        let sw_a: u64 = spike_probe_addr(sw)
+        let done_box = SpikeProbe {}
+        let done_a: u64 = spike_probe_addr(done_box)
+        let wakes_box = SpikeProbe {}
+        let wakes_a: u64 = spike_probe_addr(wakes_box)
+        let quit_box = SpikeProbe {}
+        let quit_a: u64 = spike_probe_addr(quit_box)
+        assert green_sched_spawn(sched, || -> () {
+            park_point(sw_a, 0u32, std.Option.Some(1_000_000u64), std.u64.MAX)
+            std.rt.atomic_store_at<u64>(done_a, 1u64, std.sync.Ordering.Release)
+        })
+        assert green_sched_spawn(sched, || -> () {
+            let wakes: u64 = 0u64
+            while std.rt.atomic_load_at<u64>(done_a, std.sync.Ordering.Acquire) == 0u64 {
+                if wakes >= 200_000u64 {
+                    std.rt.atomic_store_at<u64>(quit_a, 1u64, std.sync.Ordering.Release)
+                    break
+                }
+                std.rt.wake_one_u32(sw_a)
+                wakes = wakes + 1u64
+                let _ = green_yield()
+            }
+            rt_store_u64(wakes_a, 0u64, wakes)
+        })
+        let (ok2, _) = green_sched_run_all(sched)
+        green_sched_destroy(sched)
+        assert ok2
+        assert std.rt.atomic_load_at<u64>(done_a, std.sync.Ordering.Acquire) == 1u64
+        assert std.rt.atomic_load_at<u64>(quit_a, std.sync.Ordering.Acquire) == 0u64
+        assert rt_load_u64(wakes_a, 0u64) >= WAIT_STALLED_RETRY_LIMIT.to_u64()
+    })
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
 }

@@ -1728,7 +1728,6 @@ test "on green: Clock.Live and Dns.Live work inside forks" {
 
 test "on green: sibling forks hold their own job_id values and the caller keeps its own" {
     if !green_tasks_supported() { return }
-    if !std.rt.rt_tls_has_ext512() { return }
     let parent_id = job_id()
     assert !std.rt.job_forked_inline()
     let (a, b) = provide { Tasks = GreenTasks } { job_views_of_siblings() }
@@ -2504,4 +2503,31 @@ priv fn green_timeout_cases() -> u8 needs { Tasks } {
 test "on green: with_timeout returns, fails, expires and is cancelled like on threads" {
     if !green_tasks_supported() { return }
     assert provide { GreenTasks } { green_timeout_cases() } == 0u8
+}
+
+test "on green: dedicated Thread.spawn starts off-carrier and keeps DEDICATED_THREAD_BIT across a GreenTasks scope" {
+    assert (std.rt.DEDICATED_THREAD_BIT & std.rt.TLS_FLAG_GREEN) == 0u64
+    assert (std.rt.DEDICATED_THREAD_BIT & std.rt.TLS_FLAG_BATCH) == 0u64
+    assert (std.rt.TLS_FLAG_GREEN & std.rt.TLS_FLAG_BATCH) == 0u64
+    if !green_tasks_supported() { return }
+    let res = provide { std.sys.Threads.Live } {
+        let h = std.sys.Thread.spawn(0u64, |move _arg: u64| -> (bool, bool, u64, bool, bool) {
+            let on_before: bool = std.rt.green_on_carrier()
+            let ded_before: bool = (std.rt.task_tls_read(std.rt.TLS_FLAGS) & std.rt.DEDICATED_THREAD_BIT) != 0u64
+            let sum: u64 = provide { Tasks = GreenTasks } {
+                scope {
+                    let t = fork { 20u64 }
+                    22u64 + Task.join_ok(move t)
+                }
+            }
+            let on_after: bool = std.rt.green_on_carrier()
+            let ded_after: bool = (std.rt.task_tls_read(std.rt.TLS_FLAGS) & std.rt.DEDICATED_THREAD_BIT) != 0u64
+            (on_before, ded_before, sum, on_after, ded_after)
+        })
+        match h {
+            .Ok(t) => std.sys.Thread.join(move t),
+            .Err(_) => (true, false, 0u64, true, false),
+        }
+    }
+    assert !res.0 && res.1 && res.2 == 42u64 && !res.3 && res.4
 }

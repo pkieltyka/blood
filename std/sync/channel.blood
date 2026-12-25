@@ -1019,16 +1019,16 @@ priv fn ring_wait_step(wait: RingWait, cap_ns: u64) -> Option<(ChanBudget, u64, 
     }
 }
 
-/// Bounded stalled-clock backoff nap on a private, never-woken stack word via
-/// [[std.rt.park_point]], forwarding `min_last_now` so a backward clock step or catch-up jump
-/// cannot cut the nap short. Keeps `PoolTasks` runnable-token handoff and stays behind the VM-fiber
-/// and capability boundary; uses `park_point` rather than `park_cancel` so an in-flight reservation
-/// wait in an already-cancelled scope still makes progress (capped at `WAIT_FALLBACK_INIT_NS`, 100
-/// us).
+/// Bounded stalled-clock backoff nap on a private, never-woken stack word via [[chan_backoff]],
+/// forwarding `min_last_now` so a backward clock step or catch-up jump cannot cut the nap short.
+/// Keeps `PoolTasks` runnable-token handoff, stays behind the VM-fiber and capability boundary,
+/// and avoids tripping `TLS_FLAG_BATCH` on a green carrier; uses `park_point` rather than
+/// `park_cancel` so an in-flight reservation wait in an already-cancelled scope still makes
+/// progress (capped at `WAIT_FALLBACK_INIT_NS`, 100 us).
 @cold
 priv fn chan_stalled_nap(nap_ns: u64, min_last_now: u64) {
     let nap_word = Atomic.new<u32>(0)
-    std.rt.park_point(atomic_addr_of(nap_word), 0, .Some(nap_ns), min_last_now)
+    chan_backoff(atomic_addr_of(nap_word), 0, nap_ns, min_last_now)
     let _ = Atomic.into_inner(move nap_word)
 }
 

@@ -129,6 +129,10 @@ priv fn std.linux_io_uring_allowed() -> bool { linux_syscall_allowed(.IoUring) }
 @inline
 priv fn std.linux_membarrier_allowed() -> bool { linux_syscall_allowed(.Membarrier) }
 
+/// Whether raw `membarrier` may be probed, for `namespace std.rt` callers.
+@inline
+priv fn std.rt.linux_membarrier_allowed() -> bool { linux_syscall_allowed(.Membarrier) }
+
 /// Whether raw `statx` may be invoked, for `namespace std` callers.
 @inline
 priv fn std.linux_statx_allowed() -> bool { linux_syscall_allowed(.Statx) }

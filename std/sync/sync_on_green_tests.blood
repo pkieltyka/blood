@@ -646,10 +646,8 @@ test "on green: WaitFlag wait_cancel, shared-flag cancel isolation, defer mask, 
         wf_shared_flag_round(.None);
         wf_shared_flag_round(.Some(2_000_000_000u64));
         wf_shared_flag_round(.Some(std.u64.MAX));
-        if std.rt.rt_tls_has_ext512() {
-            let (held, got) = wf_masked_round();
-            assert held && got;
-        }
+        let (held, got) = wf_masked_round();
+        assert held && got;
 
         // 3. Wake counter wrap to 0 and WAIT_FLAG_HAS_WAKE flip.
         let g = WaitFlag.new();

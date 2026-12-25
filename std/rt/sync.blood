@@ -9672,7 +9672,9 @@ priv fn park_point_system(
 /// Shared parking point for user-facing blocking waits (`Channel`, `Semaphore`, `WaitFlag`,
 /// `Barrier`, `Latch`, `CancelToken`, `wait_any`): suspends the running green task when
 /// [[TLS_FLAG_GREEN]] is set; otherwise runs [[park_point_system]] (which hands off the pool token
-/// via [[enter_blocking]] and uses [[park_u32_timeout]] slices). Under the VM's fibers it stays a
+/// via [[enter_blocking]] and uses [[park_u32_timeout]] slices). When `timeout_ns` is a positive
+/// `.Some(ns)`, `min_last_now` floors the initial raw `WaitBudget` watermark (with `std.u64.MAX`
+/// pinning sleep-only accounting, matching [[park_u32_timeout]]). Under the VM's fibers it stays a
 /// plain fiber park.
 @overflow(trap)
 pub fn park_point(
@@ -9682,7 +9684,7 @@ pub fn park_point(
     min_last_now: u64 = 0,
 ) {
     if timeout_ns is .Some(0u64) { return () }
-    if green_park_point(addr, expect, timeout_ns) { return () }
+    if green_park_point(addr, expect, timeout_ns, min_last_now) { return () }
     park_point_system(addr, expect, timeout_ns, min_last_now)
 }
 
