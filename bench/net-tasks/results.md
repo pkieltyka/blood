@@ -371,15 +371,24 @@ the idle sibling hardware threads of the server's cores stay at most `10 % * cor
 replies across all kept rounds.
 
 **Discarded rounds:**
+- Earlier unused series: a first five-round series of `echo-104` and `echo-1000` (1, 4, and 8 cores)
+  taken before the quiet-host rule was applied was discarded in full (mostly lower for both sides;
+  on 4-core `echo-1000`, medians were 458.0k for `GreenTasks` and 482.9k for Go, ratio 94.8 %).
 - 1 core: `echo-104` 3 rounds (attempts 1–3), `echo-1000` 0, `short` 6 (attempts 2–6, 9),
   `wait-open` 1 (attempt 2).
 - 4 and 8 cores: `short` 2 (attempts 1, 4), `wait-open` 0. On `echo-104` and `echo-1000`, the
-  multi-core runner initially checked `sibling_pct <= 10` instead of `<= 10 * cores`, so it logged
-  20 attempts for `echo-104` (19 pass `<= 10 * cores`, 1 — attempt 6 — failed with
-  `sibling_pct = 94 %` on 8 cores) and 9 attempts for `echo-1000` (6 pass, 3 — attempts 1, 7, 8 —
-  failed `sibling_pct <= 80 %`). The tables below take the first 5 clean attempts under the rule
-  (attempts 1–5 for `echo-104`, attempts 2–6 for `echo-1000`); using all clean attempts changes
-  4-core medians by at most 0.9 %.
+  sibling limit was **changed after the runs** from `sibling_pct <= 10` (the 1-core threshold,
+  which discarded every multi-core attempt) to `sibling_pct <= 10 * cores`. Across all logged
+  attempts under the new limit, 19 of 20 pass for `echo-104` (attempt 6 failed with
+  `sibling_pct = 94 %` on 8 cores) and 6 of 9 pass for `echo-1000` (attempts 1, 7, 8 failed
+  `sibling_pct <= 80 %`). The tables below take the first 5 clean attempts under the new limit
+  (attempts 1–5 for `echo-104`, attempts 2–6 for `echo-1000`). Comparing those 5 counted rounds
+  against **all** logged attempts on 4 cores, two metrics move by more than 1 %: Go `echo-1000`
+  replies/s rises from 516.6k to 524.0k (+1.4 %, 9 attempts; `GreenTasks` moves from 490.1k to
+  490.7k, +0.1 %, putting the ratio at **93.7 %** over all attempts vs 94.9 % in the 5 counted
+  rounds), and `GreenTasks` `echo-104` p99 rises from 0.264 to 0.272 ms (+2.9 %, 20 attempts;
+  replies/s ratio moves from 95.9 % to 95.6 %, 498.2k vs 521.2k). Across all clean attempts,
+  `GreenTasks` p99 is 2.44 ms at `echo-1000` (6 attempts) and 0.267 ms at `echo-104` (19 attempts).
 
 ### `echo-104` (104 connections for all three; thousand replies/s; CPU µs/reply; `p99` ms; `client_idle_pct`)
 
@@ -408,9 +417,9 @@ Warm-up 3 s, window 8 s. `PoolTasks` holds ~250 connections and does not run `ec
 | 8 | *(row omitted: client-limited)* | *(client-limited: `client_idle_pct` 1 % in all 5 rounds)* |
 
 Go is faster on plain echo: `GreenTasks` reaches **88.6 % of Go** on 1 core (5.6 vs 4.7 µs/reply)
-and **94.9 % of Go** on 4 cores (5.5 vs 4.6 µs/reply, p99 2.54 vs 2.73 ms). On 8 cores the client
-saturated against `go8` (`client_idle_pct` 1 % in all 5 rounds; `green8` itself ran at 8–9 %
-client idle), so the 8-core row is omitted.
+and **94.9 % of Go** on 4 cores (**93.7 %** over all 9 attempts; 5.5 vs 4.6 µs/reply, p99 2.54 vs
+2.73 ms). On 8 cores the client saturated against `go8` (`client_idle_pct` 1 % in all 5 rounds;
+`green8` itself ran at 8–9 % client idle), so the 8-core row is omitted.
 
 ### `short` (2,500 connections/s; server CPU time per connection, µs; `p99` ms; peak RSS)
 
@@ -475,9 +484,13 @@ Sources: [http/](http/) (`green`, `pool`, `http-serve`) and
 (8 cores); sibling hardware threads (`18`, `16-19`, `16-23`) left empty; client pinned to CPUs
 `8-15,24-31` (`GOMAXPROCS=16`). The client never saturated (peak `client_cpu_pct` 922 % out of
 1,600 % on 8-core `ka64`). Five clean randomized rounds per point under `foreign_pct < 400` and
-`sibling_pct <= 10 * cores`. Discarded rounds: `ka64` 1c 3, 4c 0, 8c 5; `wait1k` 1c 19 (host
-background build during first attempt), 8c 0; `wait10k` 1c 0, 8c 0. Zero request errors on served
-connections across all kept rounds.
+`sibling_pct <= 10 * cores`. Note that `httpclient` excludes both the server's CPUs and all 16
+client CPUs (`8-15,24-31`) from `foreign_pct`, so external load on the client CPUs is not seen by
+`foreign_pct`; on 8 cores only the 8 sibling CPUs (`16-23`) remain, so `foreign_pct` equals
+`sibling_pct` on every 8-core line and the 400 % limit adds nothing beyond `sibling_pct <= 80 %`.
+Discarded rounds: `ka64` 1c 3, 4c 0, 8c 5; `wait1k` 1c 19 (host background build during first
+attempt), 8c 0; `wait10k` 1c 0, 8c 0. Zero request errors on served connections across all kept
+rounds.
 
 ### Load 1: 64 kept-alive connections (`ka64`, warm-up 3 s, window 10 s)
 
@@ -537,10 +550,11 @@ Medians and `[min–max]` (thousand req/s; server CPU µs/req; p99 ms; peak RSS 
   lower CPU (9.1 vs 13.4 µs) and lower p99 (161.1 vs 249.6 µs).
 - **\* 8-core `wait10k` `SO_REUSEPORT` bucket skew:** `green_main.blood` passes `max_conns = 10_000`
   (matching `pkg/http/README.md`). `Net.serve` splits `10_000` evenly across 8 `SO_REUSEPORT`
-  listeners (`1,250` slots per carrier), so kernel hash skew sends slightly more than `1,250`
-  connections to the busiest 1–2 carriers and leaves 75–114 of 10,000 unaccepted until slots free.
-  On 1 core (`10_000 / 1`) all 10,000 are served; raising `max_conns` with headroom avoids bucket
-  skew on multi-core `SO_REUSEPORT`.
+  listeners (`1,250` slots per carrier). Because per-carrier accept counts were not logged, the
+  75–114 unaccepted connections out of 10,000 are probably kernel hash skew sending slightly more
+  than `1,250` connections to the busiest 1–2 carriers until slots free. On 1 core (`10_000 / 1`)
+  all 10,000 are served; raising `max_conns` with headroom avoids bucket skew on multi-core
+  `SO_REUSEPORT`.
 - **8-core p99:** Go has lower p99 latency than `GreenTasks` on 8-core `wait1k` (71.6 vs
   240.5 µs) and slightly lower on 8-core `wait10k` (72.9 vs 78.1 µs), while `GreenTasks` uses less
   CPU (26.0 vs 39.0 µs on `wait1k`; 12.8 vs 20.7 µs on `wait10k`) and 2.2–2.5× less memory
