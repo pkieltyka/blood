@@ -1,0 +1,9 @@
+/// HTTP/1.1 PoolTasks vs GreenTasks vs http.serve vs Go benchmark.
+Package {
+    name: "http-net-tasks"
+    src: "src"
+    entry: "http_bench.green.main"
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

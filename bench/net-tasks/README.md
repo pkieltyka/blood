@@ -11,6 +11,7 @@ Opt-in, Linux x86-64: the packages are not workspace members and no CI job runs 
 | `client.blood`, `hist.blood` | The load client |
 | `run.blood` | Starts a server, loads it, reads `/proc`, prints one line per point |
 | `pool/main.blood` | An echo server on a hand-written accept loop. It also builds with the `std` from before `GreenTasks` |
+| `http/` | HTTP/1.1 servers comparing `GreenTasks`, `PoolTasks`, `http.serve` (`io_uring`), and Go (`../scheduler-eval/go/httpserver`, `../scheduler-eval/go/httpclient`) |
 
 ## Protocol
 

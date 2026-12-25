@@ -1,0 +1,10 @@
+/// Stock single-loop `http.serve_with` server (max_conns raised for 10,000-connection load).
+namespace http_bench.serve;
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, http_bench.Hello } {
+        let port = http_bench.bench_port()
+        let opts = http.ServeOptions { max_conns: 12_000 }
+        http.serve_with(port, opts, |_ms: u64| -> http.TickAction { .Continue })?
+    }
+}
