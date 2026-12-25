@@ -229,6 +229,10 @@ priv fn uts_named(name: std.os.UtsName, at: u64, names: [str; 2]) -> bool {
 /// Queries the host CPU directly from the OS (`GetNativeSystemInfo` on Windows, `uname(2)` on
 /// POSIX) into a stack buffer without consulting `getenv("OS")`, so scoped worker threads can
 /// query CPU record layouts without touching the unsynchronized process environment.
+///
+/// Outlined `@cold` so its 1.5 KiB `utsname` buffer is not reserved on the cached fast path of
+/// [[std.os.host_cpu]] (called by `accept` and every green descriptor wait).
+@cold
 priv fn std.os.uname_arch_raw() -> Option<std.os.CpuArch> {
     if std.os.target() is .Windows {
         let info: std.rt.WinSystemInfo = std.rt.WinSystemInfo {
