@@ -97,3 +97,17 @@ priv fn pipe_wait_two_parked(
         }
     }
 }
+
+/// [[pipe_poll_read]] on a `GreenTasks` carrier, for a wait that may take time: parks the task and answers
+/// which of the two ends can be read. `None` means: poll as before, because the time is up already, the
+/// scheduler did not take the wait, or the poller for two ends could not be made.
+priv fn pipe_poll_read_parked(target_fd: i32, sibling_fd: i32, ms: i32, deadline: std.Option<u64>, program: str) -> std.Option<(bool, bool)> needs { std.os.Libc } fails { std.sys.IoError } {
+    let wait_ns: std.Option<u64> = pipe_poll_wait_ns(ms, deadline);
+    if wait_ns is std.Option.Some { value: 0u64 } { return std.Option.None }
+    if sibling_fd >= 0i32 { return pipe_wait_two_parked(target_fd, sibling_fd, wait_ns) }
+    let gr: i64 = std.rt.green_read_wait(target_fd, wait_ns);
+    if gr == std.rt.GREEN_IO_READY { return std.Option.Some { value: (true, false) } }
+    if gr == std.rt.GREEN_IO_TIMED_OUT { return std.Option.Some { value: (false, false) } }
+    if gr == std.rt.GREEN_IO_CLOSED { fail std.sys.io_of(std.os.EBADF, program) }
+    std.Option.None
+}
