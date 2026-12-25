@@ -1029,6 +1029,14 @@ test "green guards: STATE_ARGV == 0 and TLS_EXPORT_DEPTH != 0 disable green clea
     assert green_platform_ok()
 }
 
+/// How many tasks the tests of 10,000 at once run: 2,000 under TSan. Its list of open calls has 65,536
+/// places for each carrier, and 10,000 waiting tasks need more than twice as many.
+priv fn green_test_10k_cap() -> u64 {
+    if !green_test_tsan_active() { return 10000u64 }
+    provide { std.os.Libc } { std.os.write_stderr("skip std.rt.green_tests (10,000 tasks at once): capped to 2,000 under TSan, which has no room for more\n") }
+    2000u64
+}
+
 test "green scale: 10,000 tasks yielding concurrently on one carrier" {
     if !green_tests_ready("scale_10k") { return }
     let page: u64 = pool_page()
@@ -1039,7 +1047,8 @@ test "green scale: 10,000 tasks yielding concurrently on one carrier" {
     let as_slabs: u64 = green_rlimit_as_max_slabs()
     let avail_slabs: u64 = if as_slabs < vma_slabs { as_slabs } else { vma_slabs }
     let max_tasks: u64 = avail_slabs * GREEN_SLAB_STACKS
-    let n: u64 = if max_tasks < 10000u64 { max_tasks } else { 10000u64 }
+    let cap: u64 = green_test_10k_cap()
+    let n: u64 = if max_tasks < cap { max_tasks } else { cap }
     assert n >= 64u64
     let want_slabs: u64 = (n + GREEN_SLAB_STACKS - 1u64) / GREEN_SLAB_STACKS
     let sched: u64 = green_sched_new()
@@ -2515,7 +2524,8 @@ test "green scale: 10,000 tasks asleep simultaneously wake cleanly with bounded 
         let as_slabs: u64 = green_rlimit_as_max_slabs()
         let avail_slabs: u64 = if as_slabs < vma_slabs { as_slabs } else { vma_slabs }
         let max_tasks: u64 = avail_slabs * GREEN_SLAB_STACKS
-        let n: u64 = if max_tasks < 10000u64 { max_tasks } else { 10000u64 }
+        let cap: u64 = green_test_10k_cap()
+        let n: u64 = if max_tasks < cap { max_tasks } else { cap }
         assert n >= 1024u64
 
         let sched: u64 = green_sched_new()
