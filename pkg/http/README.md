@@ -39,7 +39,7 @@ test "a repository is read from the response" {
 }
 ```
 
-`http.Client.Host` is for `main`: it brings the network, DNS, certificates, a task pool and the rest of `std.sys.Host`. Other functions only declare `needs { http.Client }`. In a test, `http.Client.Stub(.empty())` needs no host services. It answers with the replies you add through `http.ClientStubCtrl`, or list in its `ClientStubConfig`. A request that matches none of them gets the stub's default reply, or fails if you didn't set one. `filter_status_ok` turns any status outside 200 to 299 into an error.
+`http.Client.Host` is for `main`: it brings the network, DNS, certificates, a task pool and the rest of `std.sys.Host`. On green threads provide the four parts yourself at the root: `provide { std.sys.Host, std.tasks.GreenTasks, http.DnsLookup, http.Client.Live }`. `http.Client.Host` brings `PoolTasks`, and a `GreenTasks` scope inside it does not change that: a batch that looks up two host names then ends the program. Other functions only declare `needs { http.Client }`. In a test, `http.Client.Stub(.empty())` needs no host services. It answers with the replies you add through `http.ClientStubCtrl`, or list in its `ClientStubConfig`. A request that matches none of them gets the stub's default reply, or fails if you didn't set one. `filter_status_ok` turns any status outside 200 to 299 into an error.
 
 Timeouts and size limits belong to the request. To send single requests without a task pool, provide `ClientFetch` instead of `http.Client.Host`:
 
@@ -164,6 +164,98 @@ layer Hello: http.App {
 ```
 
 `main` provides it the same way: `provide { std.sys.Host, Hello } { http.serve(8080)? }`.
+
+### All cores with `GreenTasks`
+
+`http.serve` runs one reactor on the calling thread. To serve across all cores with one green thread per connection, compile the router once, open one listener per carrier with `std.sys.Net.serve`, and drive `http.Conn` in each handler:
+
+```blood
+fn left_timeout(until_ms: u64, now_ms: u64) -> Option<std.os.Timespec> {
+    if now_ms >= until_ms { return .None }
+    let left_ms = until_ms - now_ms
+    .Some(std.os.Timespec { sec: (left_ms / 1_000).to_i64(), nsec: ((left_ms % 1_000) * 1_000_000).to_i64() })
+}
+
+fn serve_conn(fd: std.os.Fd, router: http.Router, config: http.Config)
+    needs { std.sys.Net, std.sys.Clock, http.App } {
+    let cache = http.DateCache.new()
+    let c = http.Conn.open(config, std.sys.Clock.now() / 1_000_000)
+    loop {
+        match c.phase() {
+            .Reading { until_ms } => {
+                let now = cache.now()
+                let .Some(limit) = left_timeout(until_ms, now.ms) else {
+                    http.tick(mut c, config, now)
+                    continue
+                }
+                if (try std.sys.Net.set_timeouts(fd, .Some(limit), .None)) is .Err(_) { break }
+                let got = try {
+                    std.sys.Net.recv_upto(fd, mut c.rx, 8192)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind is .WouldBlock || kind is .TimedOut {
+                            http.tick(mut c, config, cache.now())
+                            continue
+                        }
+                        break
+                    },
+                }
+                if got == 0 { break }
+                let now = cache.now()
+                if now.ms >= until_ms { http.tick(mut c, config, now) }
+                else { http.received_service(mut c, router, config, now) }
+            },
+            .Writing { until_ms, .. } => {
+                while c.sent < c.tx.len() {
+                    let now = cache.now()
+                    let .Some(limit) = left_timeout(until_ms, now.ms) else {
+                        http.tick(mut c, config, now)
+                        break
+                    }
+                    if (try std.sys.Net.set_timeouts(fd, .None, .Some(limit))) is .Err(_) { return }
+                    let n = try {
+                        std.sys.Net.send_from(fd, c.tx, c.sent)?
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            if kind is .WouldBlock || kind is .TimedOut {
+                                http.tick(mut c, config, cache.now())
+                                break
+                            }
+                            return
+                        },
+                    }
+                    if n == 0 { return }
+                    http.wrote(mut c, n, config, cache.now().ms)
+                }
+                if c.phase() is .Reading { .. } && c.owed() {
+                    http.received_service(mut c, router, config, cache.now())
+                }
+            },
+            .Body { .. } | .Upgraded | .Closing { .. } | .Closed => break,
+        }
+    }
+}
+
+fn handle_conn(fd: std.os.Fd, router: http.Router, config: http.Config)
+    needs { std.sys.Net, std.sys.Clock } {
+    provide { Hello } { serve_conn(fd, router, config) }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.GreenTasks } {
+        let router = provide { Hello } { http.compile_app()? }
+        let config = http.Config {}
+        std.sys.Net.serve(
+            std.sys.SocketAddr.localhost(8080),
+            std.sys.ListenOptions { backlog: 4096 },
+            10_000,
+            std.time.seconds(5),
+        ) { conn =>
+            handle_conn(conn, router, config)
+        }?
+    }
+}
+```
 
 ### Traps and recoverable failures
 

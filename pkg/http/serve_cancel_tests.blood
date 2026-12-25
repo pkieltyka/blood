@@ -164,6 +164,24 @@ test "a time limit ends a server that waits or drains" {
     }
 }
 
+test "a time limit ends a server that waits or drains under GreenTasks" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.GreenTasks, GreetLayer } {
+        for on_poll in [false, true] {
+            // On a green carrier Uring.open answers None, so serve_on falls back to Poll and
+            // with_timeout ends a waiting or draining server instead of holding the carrier.
+            assert sc_times_out(on_poll, ServeOptions { tick_ms: .Some(60_000) }, 50)? == (true, 0)
+            let ms: i64 = 50
+            loop {
+                let (late, ticks) = sc_times_out(on_poll, ServeOptions { tick_ms: .Some(5), drain_ms: 60_000 }, ms)?
+                assert late
+                if ticks >= 2 { break }
+                assert ms <= 3_200
+                ms *= 2
+            }
+        }
+    }
+}
+
 test "a server started in a cancelled scope returns at once" {
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Random.Live,
