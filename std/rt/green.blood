@@ -993,9 +993,11 @@ priv fn green_publish(page: u64) -> bool {
 }
 
 /// Maps wait-word address `addr` to its cache-line-aligned parking bucket in `table`.
+/// Mixes word bits (`>> 2`), offset bits (`>> 10`), and stack number (`>> 19`, 512 KiB stacks)
+/// so locals at equal offsets across stacks and slabs spread across all 256 buckets.
 @overflow(wrap)
 priv fn green_bucket_for(table: u64, addr: u64) -> u64 {
-    let idx: u64 = ((addr >> 2u64) ^ (addr >> 10u64) ^ (addr >> 18u64)) & (GREEN_BUCKETS - 1u64);
+    let idx: u64 = ((addr >> 2u64) ^ (addr >> 10u64) ^ (addr >> 19u64)) & (GREEN_BUCKETS - 1u64);
     table + GTBL_BUCKETS_OFF + idx * GREEN_BUCKET_STRIDE
 }
 

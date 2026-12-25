@@ -598,21 +598,25 @@ priv fn green_overflow_big_frame(seed: u64) -> u64 {
     std.u64.black_box(huge[0u64]) + std.u64.black_box(huge[69631u64])
 }
 
-/// Touches a 400 KiB stack frame (`[u64; 51200]`) across every 4 KiB page stride so optimized
-/// builds cannot elide the frame; succeeds on a 512 KiB (496 KiB usable) stack and hits the guard
+/// Touches a 400 KiB stack frame (`[u64; 51200]`) in two loops with opaque indices so optimized
+/// builds cannot elide the array; succeeds on a 512 KiB (496 KiB usable) stack and hits the guard
 /// page if the stack shrinks back toward 256 KiB.
 @cold
 priv fn green_use_400k_frame(seed: u64) -> u64 {
     let buf: [u64; 51200] = [0u64; 51200]
-    let acc: u64 = 0u64
     let i: u64 = 0u64
     while i < 51200u64 {
-        buf[i] = seed + i
-        acc = acc + std.u64.black_box(buf[i])
+        buf[std.u64.black_box(i)] = seed + i
         i = i + 512u64
     }
-    buf[51199u64] = seed + 51199u64
-    acc + std.u64.black_box(buf[51199u64])
+    buf[std.u64.black_box(51199u64)] = seed + 51199u64
+    let acc: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 51200u64 {
+        acc = acc + buf[std.u64.black_box(j)]
+        j = j + 512u64
+    }
+    acc + buf[std.u64.black_box(51199u64)]
 }
 
 /// Runtime gate for green-thread execution tests: returns `true` when [[green_platform_ok]] holds;
@@ -2438,7 +2442,9 @@ test "green scale: 10,000 tasks asleep simultaneously wake cleanly with bounded 
         let cost: u64 = if green_guard_uses_madv(page) { GREEN_SLAB_COST_GUARD_MADV } else { GREEN_SLAB_COST_MPROTECT }
         let lim: u64 = green_map_limit(page)
         let used0: u64 = green_map_used()
-        let avail_slabs: u64 = if lim > used0 { (lim - used0) / cost } else { 0u64 }
+        let vma_slabs: u64 = if lim > used0 { (lim - used0) / cost } else { 0u64 }
+        let as_slabs: u64 = green_rlimit_as_max_slabs()
+        let avail_slabs: u64 = if as_slabs < vma_slabs { as_slabs } else { vma_slabs }
         let max_tasks: u64 = avail_slabs * GREEN_SLAB_STACKS
         let n: u64 = if max_tasks < 10000u64 { max_tasks } else { 10000u64 }
         assert n >= 1024u64
@@ -6442,6 +6448,43 @@ test "green_completion_word spreads 64 stacks, 8 slabs, and unaligned 64-stack w
             unaligned_mask = unaligned_mask | (1u64 << slot)
         }
         assert std.u64.popcount(unaligned_mask) >= 32u64
+    })
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
+}
+
+test "green_bucket_for spreads 256 consecutive stacks across all 256 parking buckets" {
+    if !green_tests_ready("bucket_for_arith") { return }
+    let (st, msg) = green_test_child(|| -> () {
+        let page: u64 = pool_page()
+        assert page != 0u64 && green_publish(page)
+        let table: u64 = std.rt.atomic_load_at<u64>(page + GREEN_TABLE_OFF, std.sync.Ordering.Acquire)
+        assert table != 0u64
+        let base: u64 = table + GTBL_BUCKETS_OFF
+        let aligned: u64 = 0x4000_0000u64 + 0x1240u64
+        let m0: u64 = 0u64
+        let m1: u64 = 0u64
+        let m2: u64 = 0u64
+        let m3: u64 = 0u64
+        for i in 0u64..256u64 {
+            let bkt: u64 = green_bucket_for(table, aligned + i * GREEN_STACK_BYTES)
+            assert bkt >= base && ((bkt - base) % GREEN_BUCKET_STRIDE) == 0u64
+            let idx: u64 = (bkt - base) / GREEN_BUCKET_STRIDE
+            assert idx < GREEN_BUCKETS
+            if idx < 64u64 {
+                m0 = m0 | (1u64 << idx)
+            } else if idx < 128u64 {
+                m1 = m1 | (1u64 << (idx - 64u64))
+            } else if idx < 192u64 {
+                m2 = m2 | (1u64 << (idx - 128u64))
+            } else {
+                m3 = m3 | (1u64 << (idx - 192u64))
+            }
+        }
+        assert m0 == 0xFFFF_FFFF_FFFF_FFFFu64
+        assert m1 == 0xFFFF_FFFF_FFFF_FFFFu64
+        assert m2 == 0xFFFF_FFFF_FFFF_FFFFu64
+        assert m3 == 0xFFFF_FFFF_FFFF_FFFFu64
     })
     if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
     assert st == 0i32

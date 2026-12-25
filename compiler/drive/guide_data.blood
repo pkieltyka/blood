@@ -579,7 +579,7 @@ These waits switch tasks: `Task.join`, scope exit, `Channel`, `Mutex`, `Semaphor
 Write tasks to avoid these:
 - **Spinning on an atomic** until a sibling changes it never ends. Wait on a `WaitFlag` or a channel.
 - **`par_map` and `par_for`** run one item after another, because `width()` is 1. Items that wait for each other hang; `fork` them.
-- **Stack:** about 496 KiB (past that: `possible stack overflow`). Under a strict address-space limit, half as many fit.
+- **Stack:** about 496 KiB (past that: `possible stack overflow`). A strict address-space limit counts each stack in full.
 - **Pool work inside a green scope traps:** a `PoolTasks` or `OffPoolTasks` fork, and a join of their handles, finished ones too. A `par_map` on `PoolTasks` in there traps as well, except where the pool has one worker (`BLOOD_THREADS=1` or one CPU): it then forks nothing.
 - A cancel does not wake a `fork` that waits for a place in a full `max_concurrency` scope.
 - **Sockets on a carrier:** a cancelled scope wakes a waiting `Net.Live` call with `std.os.ECANCELED` (a socket's own time limit fails `WouldBlock`, a `Net.connect` timeout `TimedOut`). After a cancelled or timed-out `send`, part of the data may already be out, so close the connection. Set socket limits with `Net.set_timeouts`: one set by native code may go unseen, and the wait never ends. Accept on one carrier per listener: while one carrier accepts, a second thread on the same listener can get `WouldBlock` or block in `accept` with all its tasks.

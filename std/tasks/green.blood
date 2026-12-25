@@ -222,7 +222,7 @@ priv fn green_scope_exit(frame: ScopeFrame) {
 ///   each other hang there and need `fork`.
 /// - A task has about 496 KiB of stack. Past that the program stops with `possible stack overflow`.
 ///   Under a strict address-space limit (`RLIMIT_AS`) or strict overcommit (`overcommit_memory = 2`),
-///   each 512 KiB stack counts in full, halving how many tasks fit in a fixed budget.
+///   each 512 KiB stack counts in full against the budget.
 /// - A `PoolTasks` or `OffPoolTasks` fork inside the scope, or a join of such a handle, traps.
 /// - Not supported, and not checked: `@budget(max_steps: ...)` across a wait; a wait, a yield or a
 ///   `Net`, `Poll` or `Channel` call inside a C callback that has captures or can fail when the C
