@@ -1,0 +1,18 @@
+/// HTTP/1.1 server using `std.tasks.GreenTasks` (identical to `pool_main.blood` except `provide`).
+namespace http_bench.green;
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.GreenTasks } {
+        let port = http_bench.bench_port()
+        let router = provide { http_bench.Hello } { http.compile_app()? }
+        let config = http.Config {}
+        std.sys.Net.serve(
+            std.sys.SocketAddr.localhost(port),
+            std.sys.ListenOptions { backlog: 4096 },
+            10_000,
+            std.time.seconds(5),
+        ) { conn =>
+            http_bench.handle_conn(conn, router, config)
+        }?
+    }
+}

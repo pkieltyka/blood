@@ -1,0 +1,103 @@
+/// Shared HTTP/1.1 app and connection loop (matching `pkg/http/README.md`).
+namespace http_bench;
+
+pub layer Hello: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        http.Response.text(200, "hello\n")
+    }
+}
+
+priv fn ms_timeout(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0 { return .None }
+    .Some(std.os.Timespec { sec: (ms / 1_000).to_i64(), nsec: ((ms % 1_000) * 1_000_000).to_i64() })
+}
+
+priv fn serve_conn(fd: std.os.Fd, router: http.Router, config: http.Config)
+    needs { std.sys.Net, std.sys.Clock, http.App } {
+    if (try std.sys.Net.set_timeouts(fd, ms_timeout(config.idle_ms), ms_timeout(config.write_ms))) is .Err(_) {
+        return
+    }
+    let cache = http.DateCache.new()
+    let c = http.Conn.open(config, std.sys.Clock.now() / 1_000_000)
+    loop {
+        match c.phase() {
+            .Reading { until_ms } => {
+                let now = cache.now()
+                if now.ms >= until_ms { http.tick(mut c, config, now); continue }
+                let got = try {
+                    std.sys.Net.recv_upto(fd, mut c.rx, 8192)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind is .WouldBlock || kind is .TimedOut {
+                            http.tick(mut c, config, cache.now())
+                            continue
+                        }
+                        break
+                    },
+                }
+                if got == 0 { break }
+                let now = cache.now()
+                if now.ms >= until_ms { http.tick(mut c, config, now) }
+                else { http.received_service(mut c, router, config, now) }
+            },
+            .Writing { until_ms, .. } => {
+                while c.sent < c.tx.len() {
+                    let now = cache.now()
+                    if now.ms >= until_ms { http.tick(mut c, config, now); break }
+                    let n = try {
+                        std.sys.Net.send_from(fd, c.tx, c.sent)?
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            if kind is .WouldBlock || kind is .TimedOut {
+                                http.tick(mut c, config, cache.now())
+                                break
+                            }
+                            return
+                        },
+                    }
+                    if n == 0 { return }
+                    http.wrote(mut c, n, config, cache.now().ms)
+                }
+                if c.phase() is .Reading { .. } && c.owed() {
+                    http.received_service(mut c, router, config, cache.now())
+                }
+            },
+            .Closing { until_ms } => {
+                let _ = try std.sys.Net.shutdown_write(fd)
+                let drain = std.bytes.Bytes.new()
+                let drained: u64 = 0
+                loop {
+                    let now = cache.now()
+                    if now.ms >= until_ms { break }
+                    if (try std.sys.Net.set_timeouts(fd, ms_timeout(until_ms - now.ms), .None)) is .Err(_) { break }
+                    drain.clear()
+                    let want = if config.linger_max_bytes > 0 { std.num.min<u64>(4096, config.linger_max_bytes - drained) } else { 4096 }
+                    let got = try { std.sys.Net.recv_upto(fd, mut drain, want)? } catch { _ => break }
+                    if got == 0 { break }
+                    drained += got
+                    if config.linger_max_bytes > 0 && drained >= config.linger_max_bytes { break }
+                }
+                break
+            },
+            .Body { .. } | .Upgraded | .Closed => break,
+        }
+    }
+}
+
+pub fn handle_conn(fd: std.os.Fd, router: http.Router, config: http.Config)
+    needs { std.sys.Net, std.sys.Clock } {
+    provide { Hello } { serve_conn(fd, router, config) }
+}
+
+pub fn bench_port() -> u16 needs { std.sys.Env } {
+    if std.sys.Env.arg(0) is .Some(s) {
+        let p = std.num.parse_u64(s) ?? 8080
+        if p > 0 && p <= 65535 { return p.to_u16() }
+    }
+    8080u16
+}
