@@ -777,30 +777,6 @@ pub fn std.sys.Waker.signal_count(w: std.sys.Waker) -> u64 {
     std.rt.atomic_load_at<u64>(waker_ptr(w) + WAKE_OFF_SIGNALS, std.sync.Ordering.Relaxed)
 }
 
-/// OS-thread blocking poll wait without green-carrier switching or [[std.rt.green_io_tick]]
-/// (std-internal; sealed to `std`). Used by `std.sys.run_batch`'s `drain_window` while the calling
-/// thread holds a modified signal mask (`SIGINT`/`SIGTERM`/`SIGHUP` blocked in `batch_window`) so
-/// green sibling tasks never run with that mask or race `sigprocmask` restore. On a Linux green
-/// carrier, calls [[system_wait]] directly without arming a cancellation wait node (avoiding any
-/// hub mutex park that could switch green tasks); on an OS thread, runs the ordinary rescued wait.
-pub fn std.rt.poll_wait_os(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
-    out.clear();
-    if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
-    let blocks: bool = match timeout_ns {
-        std.Option.Some { value: ns } => ns != 0u64,
-        std.Option.None {} => true,
-    };
-    provide { std.os.EpollSys, std.os.KqueueSys } {
-        if !blocks || (std.os.linux() && std.rt.green_on_carrier()) {
-            system_wait(mut p, mut out, timeout_ns)?
-        } else {
-            let tok = std.rt.enter_blocking(.Syscall);
-            defer std.rt.exit_blocking(tok);
-            system_wait_rescued(mut p, mut out, timeout_ns)?
-        }
-    }
-}
-
 /// The machine's readiness queue. See [[std.sys.Poll]].
 pub layer std.sys.Poll.Live: std.sys.Poll {
     fn open() -> std.sys.Poller fails { std.sys.IoError } {
