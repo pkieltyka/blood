@@ -319,6 +319,15 @@ pub fn green_io_wait_deaf(fd: i32, dir: u32, deadline_ns: u64) -> i64 {
     r
 }
 
+/// One wait until `fd` can be read or `timeout_ns` has passed (`None` = no limit), deaf to a cancel, after
+/// which `fd` leaves the carrier's `epoll` ([[GREEN_IO_ONCE]]). Answers as [[green_io_wait_deaf]].
+@overflow(trap)
+pub fn green_read_wait(fd: i32, timeout_ns: std.Option<u64>) -> i64 {
+    let deadline: u64 = green_io_deadline(timeout_ns);
+    if deadline == 0u64 && timeout_ns is .Some { return GREEN_IO_OFF }
+    green_io_wait_deaf(fd, GREEN_IO_READ | GREEN_IO_ONCE, deadline)
+}
+
 /// First half of the `std.os.close` hook (runs on any Linux thread, with or without `TLS_FLAG_GREEN`).
 /// Costs programs without green network waits at most three plain loads (pool page, table pointer,
 /// directory slot) with no store, lock, or syscall. Returns `true` if `fd`'s closing count was
