@@ -170,25 +170,23 @@ layer Hello: http.App {
 `http.serve` runs one reactor on the calling thread. To serve across all cores with one green thread per connection, compile the router once, open one listener per carrier with `std.sys.Net.serve`, and drive `http.Conn` in each handler:
 
 ```blood
-fn left_timeout(until_ms: u64, now_ms: u64) -> Option<std.os.Timespec> {
-    if now_ms >= until_ms { return .None }
-    let left_ms = until_ms - now_ms
-    .Some(std.os.Timespec { sec: (left_ms / 1_000).to_i64(), nsec: ((left_ms % 1_000) * 1_000_000).to_i64() })
+fn ms_timeout(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0 { return .None }
+    .Some(std.os.Timespec { sec: (ms / 1_000).to_i64(), nsec: ((ms % 1_000) * 1_000_000).to_i64() })
 }
 
 fn serve_conn(fd: std.os.Fd, router: http.Router, config: http.Config)
     needs { std.sys.Net, std.sys.Clock, http.App } {
+    if (try std.sys.Net.set_timeouts(fd, ms_timeout(config.idle_ms), ms_timeout(config.write_ms))) is .Err(_) {
+        return
+    }
     let cache = http.DateCache.new()
     let c = http.Conn.open(config, std.sys.Clock.now() / 1_000_000)
     loop {
         match c.phase() {
             .Reading { until_ms } => {
                 let now = cache.now()
-                let .Some(limit) = left_timeout(until_ms, now.ms) else {
-                    http.tick(mut c, config, now)
-                    continue
-                }
-                if (try std.sys.Net.set_timeouts(fd, .Some(limit), .None)) is .Err(_) { break }
+                if now.ms >= until_ms { http.tick(mut c, config, now); continue }
                 let got = try {
                     std.sys.Net.recv_upto(fd, mut c.rx, 8192)?
                 } catch {
@@ -208,11 +206,7 @@ fn serve_conn(fd: std.os.Fd, router: http.Router, config: http.Config)
             .Writing { until_ms, .. } => {
                 while c.sent < c.tx.len() {
                     let now = cache.now()
-                    let .Some(limit) = left_timeout(until_ms, now.ms) else {
-                        http.tick(mut c, config, now)
-                        break
-                    }
-                    if (try std.sys.Net.set_timeouts(fd, .None, .Some(limit))) is .Err(_) { return }
+                    if now.ms >= until_ms { http.tick(mut c, config, now); break }
                     let n = try {
                         std.sys.Net.send_from(fd, c.tx, c.sent)?
                     } catch {
@@ -231,7 +225,23 @@ fn serve_conn(fd: std.os.Fd, router: http.Router, config: http.Config)
                     http.received_service(mut c, router, config, cache.now())
                 }
             },
-            .Body { .. } | .Upgraded | .Closing { .. } | .Closed => break,
+            .Closing { until_ms } => {
+                let _ = try std.sys.Net.shutdown_write(fd)
+                let drain = std.bytes.Bytes.new()
+                let drained: u64 = 0
+                loop {
+                    let now = cache.now()
+                    if now.ms >= until_ms { break }
+                    if (try std.sys.Net.set_timeouts(fd, ms_timeout(until_ms - now.ms), .None)) is .Err(_) { break }
+                    drain.clear()
+                    let got = try { std.sys.Net.recv_upto(fd, mut drain, 4096)? } catch { _ => break }
+                    if got == 0 { break }
+                    drained += got
+                    if config.linger_max_bytes > 0 && drained >= config.linger_max_bytes { break }
+                }
+                break
+            },
+            .Body { .. } | .Upgraded | .Closed => break,
         }
     }
 }
@@ -256,6 +266,13 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     }
 }
 ```
+
+What this example leaves out:
+- **Stop:** `main` above installs no signal handler, so Ctrl+C exits the process at once. To stop cleanly, watch signals in a sibling task and cancel the scope around `std.sys.Net.serve` (see `blood show --docs std.sys.Net.serve`). Open connections that are waiting for a request hold a graceful stop up for the full `grace` period (5 s above).
+- **Shared state:** `handle_conn` constructs a fresh `Hello` layer for each connection; pass shared state (`std.sync.Shared<std.sync.Mutex<...>>`) in from outside, like `router`.
+- **Protocol scope:** HTTP/1.1 only — no TLS, HTTP/2, SSE, WebSocket, or `HeadGate`; a streamed request body or protocol upgrade ends the connection without an answer.
+- **Sizing for 10,000 connections:** places are split across cores, and the open-file limit (`ulimit -n`) must be above the cap. `http.Config {}` allows up to 1 MiB of buffered request body per connection (`max_body`), holds an idle client for 60 s (`idle_ms`), gives a slow reader 30 s (`write_ms`), and lingers up to 2 s (`linger_ms`; set `linger_max_bytes` to cap unread bytes drained on close).
+- **CPU-heavy work:** move long compute off the carrier thread with `std.tasks.offload`.
 
 ### Traps and recoverable failures
 

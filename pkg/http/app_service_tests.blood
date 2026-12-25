@@ -607,26 +607,25 @@ priv layer GreenReadmeApp: App {
     }
 }
 
-priv fn green_readme_left_timeout(until_ms: u64, now_ms: u64) -> Option<std.os.Timespec> {
-    if now_ms >= until_ms { return .None }
-    let left_ms: u64 = until_ms - now_ms
-    .Some(std.os.Timespec { sec: (left_ms / 1_000).to_i64(), nsec: ((left_ms % 1_000) * 1_000_000).to_i64() })
+priv fn green_readme_ms_timeout(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0 { return .None }
+    .Some(std.os.Timespec { sec: (ms / 1_000).to_i64(), nsec: ((ms % 1_000) * 1_000_000).to_i64() })
 }
 
 /// Same connection loop shown in `pkg/http/README.md` under "All cores with `GreenTasks`".
+/// No automated gate compiles `pkg/http/README.md`, so keep this copy in sync with the README.
 priv fn green_readme_serve_conn(fd: std.os.Fd, router: Router, config: Config)
     needs { std.sys.Net, std.sys.Clock, App } {
+    if (try std.sys.Net.set_timeouts(fd, green_readme_ms_timeout(config.idle_ms), green_readme_ms_timeout(config.write_ms))) is .Err(_) {
+        return
+    }
     let cache = DateCache.new()
     let c = Conn.open(config, std.sys.Clock.now() / 1_000_000)
     loop {
         match c.phase() {
             .Reading { until_ms } => {
                 let now = cache.now()
-                let .Some(limit) = green_readme_left_timeout(until_ms, now.ms) else {
-                    tick(mut c, config, now)
-                    continue
-                }
-                if (try std.sys.Net.set_timeouts(fd, .Some(limit), .None)) is .Err(_) { break }
+                if now.ms >= until_ms { tick(mut c, config, now); continue }
                 let got = try {
                     std.sys.Net.recv_upto(fd, mut c.rx, 8192)?
                 } catch {
@@ -646,11 +645,7 @@ priv fn green_readme_serve_conn(fd: std.os.Fd, router: Router, config: Config)
             .Writing { until_ms, .. } => {
                 while c.sent < c.tx.len() {
                     let now = cache.now()
-                    let .Some(limit) = green_readme_left_timeout(until_ms, now.ms) else {
-                        tick(mut c, config, now)
-                        break
-                    }
-                    if (try std.sys.Net.set_timeouts(fd, .None, .Some(limit))) is .Err(_) { return }
+                    if now.ms >= until_ms { tick(mut c, config, now); break }
                     let n = try {
                         std.sys.Net.send_from(fd, c.tx, c.sent)?
                     } catch {
@@ -669,7 +664,23 @@ priv fn green_readme_serve_conn(fd: std.os.Fd, router: Router, config: Config)
                     received_service(mut c, router, config, cache.now())
                 }
             },
-            .Body { .. } | .Upgraded | .Closing { .. } | .Closed => break,
+            .Closing { until_ms } => {
+                let _ = try std.sys.Net.shutdown_write(fd)
+                let drain = std.bytes.Bytes.new()
+                let drained: u64 = 0
+                loop {
+                    let now = cache.now()
+                    if now.ms >= until_ms { break }
+                    if (try std.sys.Net.set_timeouts(fd, green_readme_ms_timeout(until_ms - now.ms), .None)) is .Err(_) { break }
+                    drain.clear()
+                    let got = try { std.sys.Net.recv_upto(fd, mut drain, 4096)? } catch { _ => break }
+                    if got == 0 { break }
+                    drained += got
+                    if config.linger_max_bytes > 0 && drained >= config.linger_max_bytes { break }
+                }
+                break
+            },
+            .Body { .. } | .Upgraded | .Closed => break,
         }
     }
 }
@@ -698,10 +709,10 @@ priv fn green_readme_read_until(fd: std.os.Fd, mut buf: std.bytes.Bytes, needle:
     }
 }
 
-test "README GreenTasks server: shared router, single, pipelined, PIPE_CAP owed, and partial second head" {
+test "README GreenTasks server: shared router, single, pipelined, PIPE_CAP owed, partial head, and 413 linger" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.GreenTasks } {
         let router: Router = provide { GreenReadmeApp } { compile_app()? }
-        let config = Config {}
+        let config = Config { max_body: 1024 }
         let listeners = std.sys.Listeners.listen(
             std.sys.SocketAddr.localhost(0u16),
             std.sys.ListenOptions { backlog: 64 },
@@ -761,6 +772,23 @@ test "README GreenTasks server: shared router, single, pipelined, PIPE_CAP owed,
                     std.sys.Net.send(fd, b"grace HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
                     let rest = green_readme_read_eof(fd)?
                     assert rest.starts_with("HTTP/1.1 200 ") && rest.ends_with("\r\n\r\nhello grace\n")
+                }
+
+                // 5. Oversized POST sent whole before the client reads: server answers 413,
+                //    shuts down writes and drains unread bytes in Phase.Closing so the client
+                //    reads 413 followed by clean EOF instead of a TCP reset.
+                {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), tmo)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.set_timeouts(fd, tmo, tmo)?
+                    let req = std.bytes.Bytes.with_capacity(66_000u64)
+                    req.push_str("POST /hello/ada HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n")
+                    for _i in 0u64..1024u64 {
+                        req.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                    }
+                    std.sys.Net.send(fd, req.view_of())?
+                    let reply = green_readme_read_eof(fd)?
+                    assert reply.starts_with("HTTP/1.1 413 ")
                 }
             }
             let served: Result<(), std.sys.IoError> = try {

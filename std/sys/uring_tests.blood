@@ -1551,5 +1551,19 @@ test "Uring: open returns None on a GreenTasks carrier and Some outside or under
                 }
             }
         }
+
+        // Once the root GreenTasks scope has ended, this thread is no longer a carrier and
+        // Uring.open returns a ring again where the host permits io_uring.
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                match std.sys.Uring.open(nat) {
+                    .Some { value: r } => {
+                        std.sys.Uring.close(move r);
+                        assert available;
+                    },
+                    .None => assert !available,
+                }
+            }
+        }
     }
 }
