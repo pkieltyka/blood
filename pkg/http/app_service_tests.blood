@@ -583,3 +583,230 @@ test "serve_on_signals, serve_on, serve_with, and serve drive a stateful App ove
         assert e1 && e2 && e3
     }
 }
+
+priv layer GreenReadmeApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/hello/{name}", 0u32)?
+        b.add(.Get, "/big", 1u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0u32 => Response.text(200, "hello ${req.param(0) ?? "you"}\n"),
+            1u32 => {
+                // Exactly PIPE_CAP bytes so a pipelined second request stays owed after the first feed.
+                let body: str = std.text.with_capacity(PIPE_CAP)
+                for _i in 0u64..(PIPE_CAP / 64u64) {
+                    body.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                }
+                Response.text(200, move body)
+            },
+            _ => Response.status(404),
+        }
+    }
+}
+
+priv fn green_readme_ms_timeout(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0 { return .None }
+    .Some(std.os.Timespec { sec: (ms / 1_000).to_i64(), nsec: ((ms % 1_000) * 1_000_000).to_i64() })
+}
+
+/// Same connection loop shown in `pkg/http/README.md` under "All cores with `GreenTasks`".
+/// No automated gate compiles `pkg/http/README.md`, so keep this copy in sync with the README.
+priv fn green_readme_serve_conn(fd: std.os.Fd, router: Router, config: Config)
+    needs { std.sys.Net, std.sys.Clock, App } {
+    if (try std.sys.Net.set_timeouts(fd, green_readme_ms_timeout(config.idle_ms), green_readme_ms_timeout(config.write_ms))) is .Err(_) {
+        return
+    }
+    let cache = DateCache.new()
+    let c = Conn.open(config, std.sys.Clock.now() / 1_000_000)
+    loop {
+        match c.phase() {
+            .Reading { until_ms } => {
+                let now = cache.now()
+                if now.ms >= until_ms { tick(mut c, config, now); continue }
+                let got = try {
+                    std.sys.Net.recv_upto(fd, mut c.rx, 8192)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind is .WouldBlock || kind is .TimedOut {
+                            tick(mut c, config, cache.now())
+                            continue
+                        }
+                        break
+                    },
+                }
+                if got == 0 { break }
+                let now = cache.now()
+                if now.ms >= until_ms { tick(mut c, config, now) }
+                else { received_service(mut c, router, config, now) }
+            },
+            .Writing { until_ms, .. } => {
+                while c.sent < c.tx.len() {
+                    let now = cache.now()
+                    if now.ms >= until_ms { tick(mut c, config, now); break }
+                    let n = try {
+                        std.sys.Net.send_from(fd, c.tx, c.sent)?
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            if kind is .WouldBlock || kind is .TimedOut {
+                                tick(mut c, config, cache.now())
+                                break
+                            }
+                            return
+                        },
+                    }
+                    if n == 0 { return }
+                    wrote(mut c, n, config, cache.now().ms)
+                }
+                if c.phase() is .Reading { .. } && c.owed() {
+                    received_service(mut c, router, config, cache.now())
+                }
+            },
+            .Closing { until_ms } => {
+                let _ = try std.sys.Net.shutdown_write(fd)
+                let drain = std.bytes.Bytes.new()
+                let drained: u64 = 0
+                loop {
+                    let now = cache.now()
+                    if now.ms >= until_ms { break }
+                    if (try std.sys.Net.set_timeouts(fd, green_readme_ms_timeout(until_ms - now.ms), .None)) is .Err(_) { break }
+                    drain.clear()
+                    let want = if config.linger_max_bytes > 0 { std.num.min<u64>(4096, config.linger_max_bytes - drained) } else { 4096 }
+                    let got = try { std.sys.Net.recv_upto(fd, mut drain, want)? } catch { _ => break }
+                    if got == 0 { break }
+                    drained += got
+                    if config.linger_max_bytes > 0 && drained >= config.linger_max_bytes { break }
+                }
+                break
+            },
+            .Body { .. } | .Upgraded | .Closed => break,
+        }
+    }
+}
+
+priv fn green_readme_handle_conn(fd: std.os.Fd, router: Router, config: Config)
+    needs { std.sys.Net, std.sys.Clock } {
+    provide { GreenReadmeApp } { green_readme_serve_conn(fd, router, config) }
+}
+
+priv fn green_readme_read_eof(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 16_384u64)?
+        if n == 0u64 { break }
+    }
+    std.bytes.to_str(buf.view_of()) ?? ""
+}
+
+priv fn green_readme_read_until(fd: std.os.Fd, mut buf: std.bytes.Bytes, needle: str) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let text: str = std.bytes.to_str(buf.view_of()) ?? ""
+        if text.contains(needle) { return true }
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if n == 0u64 { return false }
+    }
+}
+
+test "README GreenTasks server: shared router, single, pipelined, PIPE_CAP owed, partial head, and 413 linger" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.GreenTasks } {
+        let router: Router = provide { GreenReadmeApp } { compile_app()? }
+        let config = Config { max_body: 1024 }
+        let listeners = std.sys.Listeners.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 64 },
+            64u64,
+        )?
+        let port: u16 = listeners.port
+        defer std.sys.Listeners.close(move listeners)
+        let ended: Result<(), std.sys.IoError> = scope {
+            let server_tok = std.tasks.scope_token()
+            let client = fork {
+                defer server_tok.cancel()
+                let tmo = Option.Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })
+
+                // 1. Single GET request.
+                {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), tmo)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.set_timeouts(fd, tmo, tmo)?
+                    std.sys.Net.send(fd, b"GET /hello/ada HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    let reply = green_readme_read_eof(fd)?
+                    assert reply.starts_with("HTTP/1.1 200 ") && reply.ends_with("\r\n\r\nhello ada\n")
+                }
+
+                // 2. Two small GETs in one write get two answers.
+                {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), tmo)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.set_timeouts(fd, tmo, tmo)?
+                    std.sys.Net.send(fd, b"GET /hello/one HTTP/1.1\r\nHost: x\r\n\r\nGET /hello/two HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    let reply = green_readme_read_eof(fd)?
+                    assert reply.contains("\r\n\r\nhello one\nHTTP/1.1 200 ") && reply.ends_with("\r\n\r\nhello two\n")
+                }
+
+                // 3. Two GETs in one write where the first reply reaches PIPE_CAP: the second
+                //    request stays owed in c.rx after the first feed and must be answered via
+                //    c.owed() once the first reply finishes writing, without another client write.
+                {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), tmo)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.set_timeouts(fd, tmo, tmo)?
+                    std.sys.Net.send(fd, b"GET /big HTTP/1.1\r\nHost: x\r\n\r\nGET /hello/after HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    let reply = green_readme_read_eof(fd)?
+                    assert reply.len() > PIPE_CAP
+                    assert reply.starts_with("HTTP/1.1 200 ") && reply.ends_with("\r\n\r\nhello after\n")
+                }
+
+                // 4. One complete GET plus a partial second head in one write: must answer the
+                //    first, return to Reading (not spin on c.owed()), then answer the completed
+                //    second request.
+                {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), tmo)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.set_timeouts(fd, tmo, tmo)?
+                    std.sys.Net.send(fd, b"GET /hello/first HTTP/1.1\r\nHost: x\r\n\r\nGET /hello/")?
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                    assert green_readme_read_until(fd, mut buf, "hello first\n")?
+                    std.sys.Net.send(fd, b"grace HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    let rest = green_readme_read_eof(fd)?
+                    assert rest.starts_with("HTTP/1.1 200 ") && rest.ends_with("\r\n\r\nhello grace\n")
+                }
+
+                // 5. Oversized POST sent whole before the client reads: server answers 413,
+                //    shuts down writes and drains unread bytes in Phase.Closing so the client
+                //    reads 413 followed by clean EOF instead of a TCP reset.
+                {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), tmo)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.set_timeouts(fd, tmo, tmo)?
+                    let req = std.bytes.Bytes.with_capacity(66_000u64)
+                    req.push_str("POST /hello/ada HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n")
+                    for _i in 0u64..1024u64 {
+                        req.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                    }
+                    std.sys.Net.send(fd, req.view_of())?
+                    let reply = green_readme_read_eof(fd)?
+                    assert reply.starts_with("HTTP/1.1 413 ")
+                }
+            }
+            let served: Result<(), std.sys.IoError> = try {
+                listeners.serve(std.time.seconds(5)) { conn =>
+                    green_readme_handle_conn(conn, router, config)
+                }?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            server_tok.cancel()
+            let cr: Result<(), std.sys.IoError> = client.join()
+            match move served {
+                .Err(e) => Result.Err(e),
+                .Ok(()) => move cr,
+            }
+        }
+        ended?
+    }
+}
