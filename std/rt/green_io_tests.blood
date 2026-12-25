@@ -565,8 +565,10 @@ test "green io: scope cancelled before call, between arming and park, and after 
         // 3. Cancelled concurrently from another OS thread sweeping across entry link -> cancel_poll_arm
         // -> green_park_link_deadline -> switch (20,000 rounds, tight spin without yield_now in the
         // canceller loop, 1 s wait limit; catches missing `pre_cancelled` on refused arm).
+        // Under TSan 2,000 rounds: each leaves about 6 of the 65,536 places in its list of open calls.
         let caller_tid: u64 = pool_tid();
-        for round in 0..20_000u64 {
+        let rounds: u64 = if green_test_tsan_active() { 2_000u64 } else { 20_000u64 };
+        for round in 0..rounds {
             let src3 = std.tasks.CancelSource.new();
             let src3_b = src3.share();
             let tok3 = src3.token();

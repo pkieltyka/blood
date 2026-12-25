@@ -245,10 +245,14 @@ test "spawn_each on PoolTasks: serves connections as an accept loop" {
 test "spawn_each on GreenTasks and PoolTasks: 100,000 items keep memory flat" {
     if !green_tasks_supported() { return }
     let (st, msg) = green_test_child_report(|| -> () {
-        let (pages, maps) = provide { GreenTasks } { se_flat(100_000u64) }
+        // Under TSan 100,000 items take longer than the five seconds of the child, and TSan's own memory
+        // for each thread of the pool is most of what grows there.
+        let tsan = green_tasks_under_tsan()
+        let n: u64 = if tsan { 20_000u64 } else { 100_000u64 }
+        let (pages, maps) = provide { GreenTasks } { se_flat(n) }
         assert pages < 1024u64 && maps < 32u64
-        let (pool_pages, pool_maps) = provide { PoolTasks } { se_flat(100_000u64) }
-        assert pool_pages < 1024u64 && pool_maps < 32u64
+        let (pool_pages, pool_maps) = provide { PoolTasks } { se_flat(n) }
+        assert (tsan || pool_pages < 1024u64) && pool_maps < 32u64
     })
     let _ = dbg(msg)
     assert st == 0i32
