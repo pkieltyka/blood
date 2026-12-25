@@ -95,23 +95,12 @@ pub fn std.sys.ReadPipeChild.read_some(mut c: std.sys.ReadPipeChild, mut into: s
         c.eof = true;
         return 0u64
     };
-    let green_waited: bool = if std.os.linux() && std.rt.green_on_carrier() {
-        let gr: i64 = std.rt.green_io_wait_deaf(raw, std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE, 0u64);
-        if gr == std.rt.GREEN_IO_CLOSED {
-            fail std.sys.io_of(std.os.EBADF, c.program)
-        };
-        gr == std.rt.GREEN_IO_READY
-    } else {
-        false
+    // On a carrier the task waits here, so what follows does not have to.
+    if std.os.linux() && std.rt.green_on_carrier() && std.rt.green_read_wait(raw, .None) == std.rt.GREEN_IO_CLOSED {
+        fail std.sys.io_of(std.os.EBADF, c.program)
     };
     let fd: std.os.Fd = std.os.from_raw(raw);
-    let got: std.Result<u64, i32> = if green_waited {
-        try {
-            std.Result.Ok(provide { std.os.Libc } { into.read_from_fd(fd, std.sys.READ_SPARE)? })
-        } catch {
-            std.os.Errno { code } => std.Result.Err(code),
-        }
-    } else {
+    let got: std.Result<u64, i32> = {
         let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
         defer std.rt.exit_blocking(tok);
         // While the pool has no confirmed-running rescue thread (`pool_host_wait_slice_ns`

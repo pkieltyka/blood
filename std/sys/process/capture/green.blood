@@ -1,6 +1,18 @@
 /// Waiting for a child process and for its pipes on a carrier of `GreenTasks`.
 namespace std;
 
+/// On a `GreenTasks` carrier: parks the task until `fd` can be read or `deadline` has passed, and answers
+/// `true` for both. `false` when nothing waited, because the time was up before or the poller does not
+/// take `fd` (a regular file); the caller then waits as before.
+priv fn read_fd_parked(fd: i32, deadline: u64, program: str) -> bool fails { std.sys.IoError } {
+    let now: u64 = std.rt.monotonic_ns();
+    if now >= deadline { return false }
+    let gr: i64 = std.rt.green_read_wait(fd, .Some(deadline - now));
+    // The caller must not touch the number again: it may belong to a different file already.
+    if gr == std.rt.GREEN_IO_CLOSED { fail std.sys.io_of(std.os.EBADF, program) }
+    gr == std.rt.GREEN_IO_READY || gr == std.rt.GREEN_IO_TIMED_OUT
+}
+
 /// On a `GreenTasks` carrier: waits for `pid` with no time limit and without holding the
 /// carrier. Returns `None` when the host refused a look, so the caller makes its one blocking wait.
 priv fn wait_parked(pid: std.sys.SpawnPid) -> std.Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } {
@@ -84,4 +96,18 @@ priv fn pipe_wait_two_parked(
             std.sys.IoError { .. } => std.Option.None,
         }
     }
+}
+
+/// [[pipe_poll_read]] on a `GreenTasks` carrier, for a wait that may take time: parks the task and answers
+/// which of the two ends can be read. `None` means: poll as before, because the time is up already, the
+/// scheduler did not take the wait, or the poller for two ends could not be made.
+priv fn pipe_poll_read_parked(target_fd: i32, sibling_fd: i32, ms: i32, deadline: std.Option<u64>, program: str) -> std.Option<(bool, bool)> needs { std.os.Libc } fails { std.sys.IoError } {
+    let wait_ns: std.Option<u64> = pipe_poll_wait_ns(ms, deadline);
+    if wait_ns is std.Option.Some { value: 0u64 } { return std.Option.None }
+    if sibling_fd >= 0i32 { return pipe_wait_two_parked(target_fd, sibling_fd, wait_ns) }
+    let gr: i64 = std.rt.green_read_wait(target_fd, wait_ns);
+    if gr == std.rt.GREEN_IO_READY { return std.Option.Some { value: (true, false) } }
+    if gr == std.rt.GREEN_IO_TIMED_OUT { return std.Option.Some { value: (false, false) } }
+    if gr == std.rt.GREEN_IO_CLOSED { fail std.sys.io_of(std.os.EBADF, program) }
+    std.Option.None
 }

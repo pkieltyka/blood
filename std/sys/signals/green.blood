@@ -1,0 +1,15 @@
+/// Waiting for a signal on a carrier of `GreenTasks`.
+namespace std.sys;
+
+/// A signal that is pending on `fd`, or one wait for it that parks the task, deaf to a cancel. The inner
+/// `None` means that the time was up; the outer `None` means: wait as before.
+priv fn signal_wait_parked(fd: i32, timeout_ns: std.Option<u64>) -> std.Option<std.Option<std.sys.Signal>> needs { std.os.EpollSys } fails { std.sys.IoError } {
+    if timeout_ns is std.Option.Some { value: 0u64 } { return std.Option.None }
+    let first: std.Option<std.sys.Signal> = linux_try_recv(fd)?;
+    if first is std.Option.Some { .. } { return std.Option.Some { value: first } }
+    let gr: i64 = std.rt.green_read_wait(fd, timeout_ns);
+    if gr == std.rt.GREEN_IO_READY { return std.Option.Some { value: linux_try_recv(fd)? } }
+    if gr == std.rt.GREEN_IO_TIMED_OUT { return std.Option.Some { value: std.Option.None } }
+    if gr == std.rt.GREEN_IO_CLOSED { fail std.sys.io_of(std.os.EBADF, "") }
+    std.Option.None
+}

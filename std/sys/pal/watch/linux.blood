@@ -202,21 +202,15 @@ pub fn std.sys.pal_watch_linux_wait(ep: i32, timeout_ms: i32) -> bool needs { st
     if std.os.target() is .Linux && std.sys.allows_native_watch() {
         let wait_ms: i32 = timeout_ms;
         if timeout_ms != 0i32 && std.rt.green_on_carrier() {
-            let dl: u64 = if timeout_ms < 0i32 {
-                0u64
+            let wait_ns: std.Option<u64> = if timeout_ms < 0i32 {
+                std.Option.None
             } else {
-                std.rt.green_io_deadline(std.Option.Some { value: timeout_ms.to_u64() * 1_000_000u64 })
+                std.Option.Some { value: timeout_ms.to_u64() * 1_000_000u64 }
             };
-            if timeout_ms < 0i32 || dl != 0u64 {
-                let gr: i64 = std.rt.green_io_wait_deaf(
-                    ep,
-                    std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE,
-                    dl,
-                );
-                if gr == std.rt.GREEN_IO_TIMED_OUT { return false }
-                if gr == std.rt.GREEN_IO_CLOSED { fail std.sys.io_of(std.os.EBADF, "epoll_wait") }
-                if gr == std.rt.GREEN_IO_READY { wait_ms = 0i32 }
-            }
+            let gr: i64 = std.rt.green_read_wait(ep, wait_ns);
+            if gr == std.rt.GREEN_IO_TIMED_OUT { return false }
+            if gr == std.rt.GREEN_IO_CLOSED { fail std.sys.io_of(std.os.EBADF, "epoll_wait") }
+            if gr == std.rt.GREEN_IO_READY { wait_ms = 0i32 }
         }
         provide { LinuxInotifySys } {
             let evs: std.os.EpollEvents = std.os.EpollEvents { words: [0u32; 256] }
