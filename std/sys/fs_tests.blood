@@ -7761,23 +7761,6 @@ priv extern service FsGreenForkSys {
     fn fork() -> i32 = "fork";
 }
 
-priv fn fs_green_lock_watchdog(secs: u32, run: || -> ()) {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    let (st, report): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
-        try {
-            std.test.child_report(|| -> () {
-                let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(secs) };
-                run()
-            })?
-        } catch {
-            std.os.Errno { .. } => (-1i32, "harness"),
-        }
-    };
-    let ok: bool = (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 0i32;
-    if !ok { let _ = provide { std.os.Libc } { try std.os.eprint(report) } }
-    assert ok
-}
-
 priv fn fs_green_lock_pair_check(lock_path: str, waiter_mode: std.os.FlockMode) {
     provide { std.os.Libc, std.sys.SystemFs, std.tasks.GreenTasks } {
         scope {
@@ -7868,7 +7851,7 @@ test "GreenTasks: Fs.lock(.Exclusive) switches tasks on one carrier until holder
         defer std.r#test.TempDir.close_quiet(move td);
         let lock_path: str = std.path.join(std.r#test.TempDir.path(td), "ex.lock");
         std.sys.write_text(lock_path, "")?;
-        fs_green_lock_watchdog(5u32, || -> () {
+        std.r#test.green_child(5u32, || -> () {
             fs_green_lock_pair_check(lock_path.clone(), .Exclusive)
         })
     }
@@ -7881,7 +7864,7 @@ test "GreenTasks: Fs.lock(.Shared) waits for .Exclusive while switching, and two
         defer std.r#test.TempDir.close_quiet(move td);
         let lock_path: str = std.path.join(std.r#test.TempDir.path(td), "sh.lock");
         std.sys.write_text(lock_path, "")?;
-        fs_green_lock_watchdog(5u32, || -> () {
+        std.r#test.green_child(5u32, || -> () {
             fs_green_lock_pair_check(lock_path.clone(), .Shared);
 
             // Two `.Shared` holders on the same carrier must not wait for each other.
@@ -7938,7 +7921,7 @@ test "GreenTasks: std.os.lock_file_blocking switches tasks on one carrier until 
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_glock_os")?;
         defer std.r#test.TempDir.close_quiet(move td);
         let lock_path: str = std.path.join(std.r#test.TempDir.path(td), "os.lock");
-        fs_green_lock_watchdog(5u32, || -> () {
+        std.r#test.green_child(5u32, || -> () {
             provide { std.os.Libc, std.tasks.GreenTasks } {
                 scope {
                     if !std.rt.green_on_carrier() { return }
@@ -8026,7 +8009,7 @@ test "GreenTasks: Fs.lock(.Exclusive) waits for another process holding the lock
         defer std.r#test.TempDir.close_quiet(move td);
         let lock_path: str = std.path.join(std.r#test.TempDir.path(td), "proc.lock");
         std.sys.write_text(lock_path, "")?;
-        fs_green_lock_watchdog(6u32, || -> () {
+        std.r#test.green_child(6u32, || -> () {
             let ok_proc: bool = try {
                 provide { std.os.Libc, FsPipeSys, FsGreenForkSys, std.sys.ProcSys, std.sys.SystemFs } {
                     let ready_fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 };
@@ -8152,7 +8135,7 @@ test "GreenTasks: Fs.lock(.Exclusive) waits for another process holding the lock
 
 test "GreenTasks: Fs.lock on an invalid descriptor fails immediately without sleeping" {
     if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    fs_green_lock_watchdog(5u32, || -> () {
+    std.r#test.green_child(5u32, || -> () {
         let want_ebadf: std.sys.IoKind = std.sys.io_of(std.os.EBADF, "").kind;
         provide { std.os.Libc, std.sys.SystemFs, std.tasks.GreenTasks } {
             scope {
@@ -8195,7 +8178,7 @@ test "GreenTasks: cancelled scope does not end Fs.lock wait; task still acquires
         defer std.r#test.TempDir.close_quiet(move td);
         let lock_path: str = std.path.join(std.r#test.TempDir.path(td), "can.lock");
         std.sys.write_text(lock_path, "")?;
-        fs_green_lock_watchdog(5u32, || -> () {
+        std.r#test.green_child(5u32, || -> () {
             provide { std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.GreenTasks } {
                 scope {
                     if !std.rt.green_on_carrier() { return }
@@ -8267,23 +8250,6 @@ test "GreenTasks: cancelled scope does not end Fs.lock wait; task still acquires
 }
 
 namespace std;
-
-priv fn fs_green_offload_watchdog(secs: u32, run: || -> ()) {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    let (st, report): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
-        try {
-            std.test.child_report(|| -> () {
-                let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(secs) };
-                run()
-            })?
-        } catch {
-            std.os.Errno { .. } => (-1i32, "harness"),
-        }
-    };
-    let ok: bool = (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 0i32;
-    if !ok { let _ = provide { std.os.Libc } { try std.os.eprint(report) } }
-    assert ok
-}
 
 priv fn fs_green_child_fresh_rt() {
     std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst);
@@ -8366,7 +8332,7 @@ test "GreenTasks: Fs.sync hands off to a blocking worker so a sibling runs on th
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_gsync")?;
         defer std.r#test.TempDir.close_quiet(move td);
         let file_path: str = std.path.join(std.r#test.TempDir.path(td), "sync.bin");
-        fs_green_offload_watchdog(10u32, || -> () {
+        std.r#test.green_child(10u32, || -> () {
             fs_green_child_fresh_rt();
             provide { std.os.Libc, std.sys.SystemFs, std.tasks.GreenTasks } {
                 let ok: bool = try {
@@ -8423,7 +8389,7 @@ test "GreenTasks: Fs.remove_tree of 200 files hands off to a blocking worker so 
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_grmtree")?;
         defer std.r#test.TempDir.close_quiet(move td);
         let tree_path: str = std.path.join(std.r#test.TempDir.path(td), "tree");
-        fs_green_offload_watchdog(10u32, || -> () {
+        std.r#test.green_child(10u32, || -> () {
             fs_green_child_fresh_rt();
             provide { std.os.Libc, std.sys.SystemFs, std.tasks.GreenTasks } {
                 let ok: bool = try {
@@ -8478,7 +8444,7 @@ test "GreenTasks: Fs.sync on a closed fd and Fs.remove_tree on an unremovable pa
         let base_dir: str = std.r#test.TempDir.path(td).clone();
         let plain: str = std.path.join(base_dir, "plain.txt");
         std.sys.write_text(plain, "x")?;
-        fs_green_offload_watchdog(10u32, || -> () {
+        std.r#test.green_child(10u32, || -> () {
             fs_green_child_fresh_rt();
             let want_ebadf: std.sys.IoKind = std.sys.io_of(std.os.EBADF, "").kind;
             // Direct `PoolTasks` baseline (no `scope`, so no pool rescue thread opens `/proc` fds).
@@ -8527,7 +8493,7 @@ test "GreenTasks: Fs.sync and Fs.remove_tree still succeed when the sole blockin
         let file_path: str = std.path.join(std.r#test.TempDir.path(td), "busy.bin");
         let tree_path: str = std.path.join(std.r#test.TempDir.path(td), "busy_tree");
         fs_green_populate_files(tree_path.clone(), 20u64)?;
-        fs_green_offload_watchdog(10u32, || -> () {
+        std.r#test.green_child(10u32, || -> () {
             fs_green_child_fresh_rt();
             assert std.rt.blocking_set_cap(1u64)
             provide { std.os.Libc, std.sys.SystemFs, std.tasks.GreenTasks } {

@@ -3776,6 +3776,16 @@ priv fn ch_some_thread_asleep_on(word: u64) -> bool {
     }
 }
 
+/// Whether the kernel shows a process what its own threads sleep in (`/proc/thread-self/syscall` needs a
+/// kernel option). Asked before a test starts to wait, so that a sleeper that never comes still fails it.
+priv fn ch_syscalls_shown() -> bool {
+    let shown: bool = provide { std.sys.FsSys, std.sys.SystemFs } {
+        try { std.sys.Fs.read("/proc/thread-self/syscall")?.len() > 0u64 } catch { std.sys.IoError { .. } => false }
+    };
+    if !shown { let _ = provide { std.os.Libc } { try std.os.eprint("skip: /proc/thread-self/syscall cannot be read\n") } }
+    shown
+}
+
 /// Waits until `n` receivers are counted as parked on `ch`.
 priv fn ch_wait_parked(ch: Channel<u64>, n: u32) {
     let wp: u64 = chan_addrs<u64>(ch.ptr).wp;
@@ -3798,6 +3808,7 @@ test "Channel: an item from a system thread reaches the one green receiver that 
 }
 
 test "Channel: with the green receiver's carrier busy, a parked system thread gets the item" {
+    if !std.os.linux() || !ch_syscalls_shown() { return }
     ch_green_child(|| -> () {
         let ch = Channel.new<u64>(2u64);
         let taken = Atomic.new<u64>(0u64);

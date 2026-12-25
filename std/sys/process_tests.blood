@@ -4618,23 +4618,6 @@ priv fn sh_null(script: str) -> std.sys.Command {
     cmd
 }
 
-priv fn proc_green_watchdog(secs: u32, run: || -> ()) {
-    if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    let (st, report): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
-        try {
-            std.test.child_report(|| -> () {
-                let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(secs) };
-                run()
-            })?
-        } catch {
-            std.os.Errno { .. } => (-1i32, "harness"),
-        }
-    };
-    let ok: bool = (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 0i32;
-    if !ok { let _ = provide { std.os.Libc } { try std.os.eprint(report) } }
-    assert ok
-}
-
 priv fn proc_green_gate_sh(gate: str, tail: str) -> str {
     "i=0; while [ ! -f '${gate}' ]; do i=$$((i+1)); [ \"$$i\" -ge 4000 ] && exit 124; sleep 0.005; done; ${tail}"
 }
@@ -4654,7 +4637,7 @@ test "GreenTasks: Process.run without timeout parks carrier until sibling releas
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_gproc_nt")?;
         defer std.r#test.TempDir.close_quiet(move td);
         let gate: str = std.path.join(std.r#test.TempDir.path(td), "gate");
-        proc_green_watchdog(8u32, || -> () {
+        std.r#test.green_child(8u32, || -> () {
             let active = std.sync.Atomic.new<u64>(0u64);
             let done = std.sync.Atomic.new<u64>(0u64);
             let released = std.sync.Atomic.new<u64>(0u64);
@@ -4707,7 +4690,7 @@ test "GreenTasks: Process.run with timeout succeeds and kills timed-out child wh
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_gproc_to")?;
         defer std.r#test.TempDir.close_quiet(move td);
         let gate: str = std.path.join(std.r#test.TempDir.path(td), "gate");
-        proc_green_watchdog(8u32, || -> () {
+        std.r#test.green_child(8u32, || -> () {
             let active1 = std.sync.Atomic.new<u64>(0u64);
             let done1 = std.sync.Atomic.new<u64>(0u64);
             let released1 = std.sync.Atomic.new<u64>(0u64);
@@ -4793,7 +4776,7 @@ test "GreenTasks: Process.run ignores scope cancellation during and before the w
         defer std.r#test.TempDir.close_quiet(move td);
         let gate1: str = std.path.join(std.r#test.TempDir.path(td), "gate1");
         let gate2: str = std.path.join(std.r#test.TempDir.path(td), "gate2");
-        proc_green_watchdog(8u32, || -> () {
+        std.r#test.green_child(8u32, || -> () {
             let active1 = std.sync.Atomic.new<u64>(0u64);
             let done1 = std.sync.Atomic.new<u64>(0u64);
             let still_waiting1 = std.sync.Atomic.new<u64>(0u64);
@@ -4880,7 +4863,7 @@ test "GreenTasks: child exit waiter in Fallback mode sleeps green until sibling 
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_gproc_fb")?;
         defer std.r#test.TempDir.close_quiet(move td);
         let gate: str = std.path.join(std.r#test.TempDir.path(td), "gate");
-        proc_green_watchdog(8u32, || -> () {
+        std.r#test.green_child(8u32, || -> () {
             // Latch pidfd off inside this isolated child process so wait_parked uses .Fallback.
             linux_pidfd_disable();
             let active = std.sync.Atomic.new<u64>(0u64);
@@ -4929,7 +4912,7 @@ test "GreenTasks: 100 tasks run 100 children concurrently on one carrier behind 
         defer std.r#test.TempDir.close_quiet(move td);
         let dir: str = std.r#test.TempDir.path(td).clone();
         let go_path: str = std.path.join(dir, "go");
-        proc_green_watchdog(15u32, || -> () {
+        std.r#test.green_child(15u32, || -> () {
             let passed = std.sync.Atomic.new<u64>(0u64);
             let all_ready = std.sync.Atomic.new<u64>(0u64);
             provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.GreenTasks } {
@@ -5000,7 +4983,7 @@ test "GreenTasks: ReadPipeChild.read_some and single-stream PipeChild.read_some 
         defer std.r#test.TempDir.close_quiet(move td);
         let gate1: str = std.path.join(std.r#test.TempDir.path(td), "gate1");
         let gate2: str = std.path.join(std.r#test.TempDir.path(td), "gate2");
-        proc_green_watchdog(8u32, || -> () {
+        std.r#test.green_child(8u32, || -> () {
             let active1 = std.sync.Atomic.new<u64>(0u64);
             let done1 = std.sync.Atomic.new<u64>(0u64);
             let released1 = std.sync.Atomic.new<u64>(0u64);
@@ -5112,7 +5095,7 @@ test "GreenTasks: two-stream PipeChild.read_some parks carrier while draining 1 
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_gproc_p2")?;
         defer std.r#test.TempDir.close_quiet(move td);
         let gate: str = std.path.join(std.r#test.TempDir.path(td), "gate");
-        proc_green_watchdog(10u32, || -> () {
+        std.r#test.green_child(10u32, || -> () {
             let active = std.sync.Atomic.new<u64>(0u64);
             let done = std.sync.Atomic.new<u64>(0u64);
             let released = std.sync.Atomic.new<u64>(0u64);
@@ -5174,7 +5157,7 @@ test "GreenTasks: two-stream PipeChild.read_some parks carrier while draining 1 
 }
 
 test "GreenTasks: failing run_batch reaps children without switching tasks while signal mask is held" {
-    proc_green_watchdog(8u32, || -> () {
+    std.r#test.green_child(8u32, || -> () {
         let batch_active = std.sync.Atomic.new<u64>(0u64);
         let sib_ran_during = std.sync.Atomic.new<u64>(0u64);
         let os_active = std.sync.Atomic.new<u64>(0u64);

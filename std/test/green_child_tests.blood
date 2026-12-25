@@ -1,0 +1,23 @@
+/// One helper for the tests of blocking calls under `GreenTasks`. In a test file, so that it is not part
+/// of the testing API that ships.
+namespace std.r#test;
+
+/// Runs `run` in a forked child, on Linux in a native run only, and requires that the child ends by itself
+/// with code 0. A call that holds the carrier for ever is ended by an alarm after `secs` seconds and fails the
+/// test with what the child wrote to stderr, and does not hang it.
+pub fn std.r#test.green_child(secs: u32, run: || -> ()) {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    let (st, report): (i32, str) = provide { std.os.Libc, std.r#test.TrapChild } {
+        try {
+            std.r#test.child_report(|| -> () {
+                let _ = provide { std.r#test.TrapChild } { std.r#test.TrapChild.alarm(secs) };
+                run()
+            })?
+        } catch {
+            std.os.Errno { .. } => (-1i32, "harness"),
+        }
+    };
+    let ok: bool = (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 0i32;
+    if !ok { let _ = provide { std.os.Libc } { try std.os.eprint(report) } }
+    assert ok
+}
