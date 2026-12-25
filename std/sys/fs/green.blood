@@ -1,0 +1,63 @@
+/// Files on a Linux `GreenTasks` carrier: the hand-over of slow [[std.sys.SystemFs]] calls (`sync`,
+/// `remove_tree`) to a blocking worker, and the wait for a file lock. Kept separate so
+/// `std/sys/fs.blood` stays small and non-`GreenTasks` programs still link neither
+/// `std/rt/green.blood` nor the blocking worker pool ([[std.rt.green_offload]] dispatches through
+/// `POOL_HOOK_GREEN`).
+namespace std;
+
+priv fn fs_offload_or_direct(job: || -> ()) {
+    if !std.rt.green_offload(job) {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        job()
+    }
+}
+
+/// Runs `call`, which returns an errno or `0`. On a Linux `GreenTasks` carrier with a blocking
+/// worker free, runs `call` on that worker while this task is parked; everywhere else runs `call`
+/// on the calling thread inside [[fs_enter_blocking]]. Scope cancellation does not interrupt `call`.
+priv fn fs_errno_parked(call: || -> i32) -> i32 {
+    if std.rt.green_on_carrier() {
+        let out = std.sync.Atomic.new<i32>(0i32);
+        let out_a: u64 = std.rt.atomic_addr<i32>(out);
+        fs_offload_or_direct(|| -> () {
+            std.rt.atomic_store_at<i32>(out_a, call(), std.sync.Ordering.Release)
+        });
+        let code: i32 = std.rt.atomic_load_at<i32>(out_a, std.sync.Ordering.Acquire);
+        let _ = std.u64.black_box(out_a);
+        let _ = std.sync.Atomic.into_inner<i32>(move out);
+        return code
+    }
+    let tok = fs_enter_blocking();
+    defer std.rt.exit_blocking(tok);
+    call()
+}
+
+/// The pause between two tries of a file lock on a `GreenTasks` carrier.
+priv const FS_LOCK_RETRY_NS: u64 = 1_000_000u64;
+
+/// `std.os.flock(fd, how)`. On a Linux `GreenTasks` carrier a blocking mode does not wait in the
+/// kernel: it tries the non-blocking mode and sleeps green between two tries. Everywhere else it
+/// runs the blocking call inside `fs_enter_blocking`.
+priv fn fs_flock_wait(fd: std.os.Fd, how: std.os.FlockMode) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.linux() && fs_flock_blocks(how) && std.rt.green_on_carrier() {
+        let probe: std.os.FlockMode = match how {
+            .Shared => std.os.FlockMode.SharedNonBlocking,
+            _ => std.os.FlockMode.ExclusiveNonBlocking,
+        };
+        loop {
+            let err: i32 = try {
+                std.os.flock(fd, probe)?;
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            };
+            if err == 0i32 { return }
+            if err != std.os.EAGAIN { fail std.os.Errno { code: err } }
+            if !std.rt.green_sleep_ns(FS_LOCK_RETRY_NS) { break }
+        }
+    }
+    let tok: std.rt.BlockToken = if fs_flock_blocks(how) { fs_enter_blocking() } else { std.rt.block_token_none() };
+    defer std.rt.exit_blocking(tok);
+    std.os.flock(fd, how)?
+}
