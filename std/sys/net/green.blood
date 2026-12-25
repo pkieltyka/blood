@@ -1,0 +1,112 @@
+/// Sockets on a carrier of `GreenTasks`: when a call may wait there, the accept loop, the remembered
+/// "no time limit" and the cap for one write. The wait itself is `net_green_wait` in
+/// `std/os/net.blood`, where a connect needs it too. Names nothing in `std/rt/green.blood`.
+namespace std;
+
+/// Per-syscall write cap on a Linux `GreenTasks` carrier (256 KiB): keeps a single large `send`,
+/// `send_from`, or `send_vectored2` on a blocking socket from holding the carrier thread inside one
+/// kernel write while other tasks wait. Off a carrier, or for sockets left non-blocking by the
+/// caller in `send_from`/`send_vectored2`, writes keep the full platform limit (`std.os.IO_MAX`) so
+/// edge-triggered pollers never see an artificial short write.
+priv const NET_GREEN_WRITE_CAP: u64 = 262_144u64
+
+@inline
+priv fn net_write_end(at: u64, total: u64, on_green: bool) -> u64 {
+    let end: u64 = std.os.io_end(at, total);
+    if on_green && end - at > NET_GREEN_WRITE_CAP {
+        at + NET_GREEN_WRITE_CAP
+    } else {
+        end
+    }
+}
+
+/// True when `send_from` or `send_vectored2` should cap a write larger than `NET_GREEN_WRITE_CAP`
+/// on a Linux green carrier. Reads the socket's blocking mode only when `over_cap` holds, and
+/// returns `false` on non-blocking sockets so edge-triggered pollers never stall on an artificial
+/// short write.
+@inline
+priv fn net_should_cap_green_write(raw: i32, over_cap: bool) -> bool needs { std.os.Libc } {
+    if !over_cap || !net_green_on_linux() { return false }
+    let (bstate, _) = net_fd_block_state(raw);
+    !(bstate is .NonBlocking)
+}
+
+/// True when this thread is a Linux `GreenTasks` carrier running its root or a green task.
+@inline
+priv fn net_green_on_linux() -> bool {
+    std.os.linux() && std.rt.green_on_carrier()
+}
+
+/// True when a POSIX socket data call should try `MSG_DONTWAIT` first (either someone
+/// minds the wait, or a Linux green carrier may park on its poller).
+@inline
+priv fn net_may_nonblock_try() -> bool {
+    net_wait_is_watched() || net_green_on_linux()
+}
+
+/// When a green task's wait on `raw` ends for the socket's limit `opt` (`NET_SO_SNDTIMEO` or
+/// `NET_SO_RCVTIMEO`), or `.None`. A Linux green carrier does not ask again for a descriptor that had no
+/// limit ([[std.rt.green_fd_note]]); one that has a limit is asked at every wait.
+priv fn net_green_end_ns(raw: i32, opt: i32) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    let note: Option<u64> = if net_green_on_linux() { std.rt.green_fd_note(raw) } else { .None }
+    if note is .Some(seen) && (seen & net_no_timeout_flag(opt)) != 0 { return .None }
+    net_ask_end_ns(raw, opt, note)?
+}
+
+@inline
+priv fn net_no_timeout_flag(opt: i32) -> u64 {
+    if opt == NET_SO_SNDTIMEO { std.rt.GREEN_FD_NO_SEND_TIMEOUT } else { std.rt.GREEN_FD_NO_RECV_TIMEOUT }
+}
+
+/// Asks the kernel for the socket's limit and remembers a proven "none", nothing else.
+/// `note` is the descriptor's note from before the question, or `.None` to remember nothing.
+priv fn net_ask_end_ns(raw: i32, opt: i32, note: Option<u64>) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    let (end_ns, no_limit) = net_sock_timeout_ask(raw, opt)?
+    if no_limit && note is .Some(seen) { std.rt.green_fd_note_put(raw, seen, net_no_timeout_flag(opt)) }
+    end_ns
+}
+
+/// Waits for `dir` on `raw` until `end_ns` on the active Linux green carrier and answers `true` when it is
+/// ready. Fails `EAGAIN` once `end_ns` has passed, and answers `false` when there is no carrier to wait on, so
+/// the caller goes on to its OS wait path.
+priv fn net_green_ready(raw: i32, dir: u32, end_ns: Option<u64>) -> bool fails { std.os.Errno } {
+    let rc = net_green_wait(raw, dir, end_ns ?? 0, end_ns is .Some(_))?
+    if rc == 0 { fail std.os.Errno { code: std.os.EAGAIN } }
+    rc > 0
+}
+
+/// Runs `take`, which accepts from the blocking listener `raw`, on a Linux green carrier without an
+/// `enter_blocking` bracket: temporarily sets `O_NONBLOCK` around each try, restores blocking mode
+/// unconditionally before returning, failing, or waiting, and waits on the carrier with `SO_RCVTIMEO` on
+/// `EAGAIN`. `blocking_flags` are the flags of `raw` that the caller has just read, without `O_NONBLOCK`. The
+/// restore reads them again, so that a flag another thread sets during the try survives. Returns `.None`
+/// when there is no carrier to wait on.
+priv fn net_green_accept_loop(raw: i32, blocking_flags: i32, take: () -> Result<std.os.Fd, std.os.Errno>) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
+    let end_ns: Option<u64> = .None
+    let asked = false
+    let flags: Option<i32> = .Some(blocking_flags)
+    loop {
+        let got: Result<std.os.Fd, std.os.Errno> = {
+            match flags {
+                .Some(fl) => fcntl_put_flags(raw, fl | std.os.O_NONBLOCK)?,
+                .None => std.os.fcntl_nonblocking(raw, true)?,
+            }
+            defer { let _ = try std.os.fcntl_nonblocking(raw, false) }
+            take()
+        }
+        match move got {
+            .Ok(client) => break .Some(move client),
+            .Err(e) => if !net_posix_is_eagain(e.code) { fail e },
+        }
+        if !asked {
+            end_ns = net_green_end_ns(raw, NET_SO_RCVTIMEO)?
+            asked = true
+        }
+        if !net_green_ready(raw, std.rt.GREEN_IO_READ, end_ns)? { break .None }
+        // Read the mode again after the wait, so that a sibling's `set_nonblocking(true)` survives.
+        let (bstate, fl) = net_fd_block_state(raw)
+        if bstate is .NonBlocking { break .Some(take()?) }
+        // The flags of a read that failed are no flags.
+        flags = if bstate is .Blocking { .Some(fl) } else { .None }
+    }
+}

@@ -1,0 +1,97 @@
+/// Reading stdin on a carrier of `GreenTasks`: when the task may park, and the wait itself.
+namespace std;
+
+/// Linux `PIPEFS_MAGIC` (`<linux/magic.h>`, `0x50495045`): `fstatfs` `f_type` for anonymous pipes.
+priv const LINUX_PIPEFS_MAGIC: u64 = 0x5049_5045u64;
+/// Linux `O_PATH` (`<asm-generic/fcntl.h>`, shared by `x86_64` and `aarch64`).
+priv const LINUX_STDIO_O_PATH: i32 = 0x0020_0000i32;
+/// Linux `TIOCGPGRP` (`<asm-generic/ioctls.h>`, shared by `x86_64` and `aarch64`).
+priv const LINUX_TIOCGPGRP: u64 = 0x540Fu64;
+
+@target(os = "linux")
+priv shareable extern service LinuxStdioPgrpSys {
+    fn getpgrp() -> i32 = "getpgrp";
+}
+
+/// Whether Linux terminal `raw_fd` can safely park without bypassing background job-control
+/// `SIGTTIN` / `EIO`: `true` when `TIOCGPGRP` matches `getpgrp()` (foreground controlling
+/// terminal) or fails `ENOTTY` (not this process's controlling terminal); `false` for a
+/// background process group or any other `TIOCGPGRP` failure.
+priv fn stdin_tty_can_park(raw_fd: i32) -> bool {
+    if !std.os.linux() { return false }
+    let fg: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
+    let res: Result<i32, std.sys.IoError> = try {
+        linux_tty_ioctl(raw_fd, LINUX_TIOCGPGRP, mut fg)?;
+        Result.Ok(std.os.SockValue.load_u32_le(fg, 0u64).to_i32())
+    } catch {
+        e => Result.Err(e),
+    };
+    match res {
+        .Ok(fg_pgrp) => fg_pgrp == provide { LinuxStdioPgrpSys } { LinuxStdioPgrpSys.getpgrp() },
+        .Err(err) => err.kind == std.sys.IoKind.Other { code: std.os.ENOTTY },
+    }
+}
+
+/// Whether a read of `raw_fd` waits exactly as long as the poller reports nothing to read: a
+/// descriptor open for reading without `O_NONBLOCK` that is an anonymous pipe, or a foreground
+/// (or non-controlling) terminal in canonical mode or with `VMIN == 1` and `VTIME == 0`. False
+/// for everything else, a named FIFO or background controlling terminal included, and when a
+/// look fails.
+priv fn stdin_read_parks(raw_fd: i32) -> bool {
+    if !std.os.linux() || raw_fd < 0i32 { return false }
+    let fl: i32 = provide { std.os.Libc } {
+        loop {
+            let got: std.os.Attempt<i32> = try {
+                std.os.Attempt.Done { value: std.os.Libc.fcntl(raw_fd, std.os.F_GETFL, 0i32)? }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            };
+            match got {
+                std.os.Attempt.Done { value } => break value,
+                std.os.Attempt.Again => continue,
+                std.os.Attempt.Err { .. } => return false,
+            }
+        }
+    };
+    let acc: i32 = fl & 3i32;
+    if (acc != std.os.O_RDONLY && acc != std.os.O_RDWR)
+        || (fl & std.os.O_NONBLOCK) != 0i32
+        || (fl & LINUX_STDIO_O_PATH) != 0i32
+    {
+        return false
+    }
+    let tios: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
+    let is_tty: bool = try {
+        linux_tty_ioctl(raw_fd, LINUX_TCGETS, mut tios)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if is_tty {
+        let lflag: u32 = std.os.SockValue.load_u32_le(tios, LINUX_TERMIOS_LFLAG_OFF);
+        let mode_ok: bool = (lflag & LINUX_ICANON) != 0u32
+            || (tios.bytes[LINUX_TERMIOS_CC_OFF + LINUX_VMIN] == 1u8
+                && tios.bytes[LINUX_TERMIOS_CC_OFF + LINUX_VTIME] == 0u8);
+        return mode_ok && stdin_tty_can_park(raw_fd)
+    }
+    let magic: u64 = provide { std.os.Libc } {
+        try { linux_fs_magic_raw(raw_fd)? } catch { std.os.Errno { .. } => 0u64 }
+    };
+    magic == LINUX_PIPEFS_MAGIC
+}
+
+/// On a Linux `GreenTasks` carrier, for a descriptor that [[stdin_read_parks]] accepts: parks the
+/// task until `raw_fd` can be read, deaf to a cancel. Returns at once in every other case.
+priv fn stdin_park(raw_fd: i32) fails { std.sys.IoError } {
+    if !std.os.linux() || !std.rt.green_on_carrier() || !stdin_read_parks(raw_fd) {
+        return
+    }
+    let gr: i64 = std.rt.green_io_wait_deaf(
+        raw_fd,
+        std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE,
+        0u64,
+    );
+    if gr == std.rt.GREEN_IO_CLOSED {
+        fail std.sys.io_of(std.os.EBADF, "<stdin>")
+    }
+}

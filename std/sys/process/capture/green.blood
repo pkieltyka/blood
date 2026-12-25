@@ -1,0 +1,87 @@
+/// Waiting for a child process and for its pipes on a carrier of `GreenTasks`.
+namespace std;
+
+/// On a `GreenTasks` carrier: waits for `pid` with no time limit and without holding the
+/// carrier. Returns `None` when the host refused a look, so the caller makes its one blocking wait.
+priv fn wait_parked(pid: std.sys.SpawnPid) -> std.Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } {
+    let waiter: ProcExitWaitState = .Unopened
+    defer proc_exit_waiter_close(mut waiter)
+    loop {
+        let looked: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+            std.Result.Ok(poll_exit(pid)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match looked {
+            .Ok(.Some(value)) => break .Some(value),
+            .Err(_) => break .None,
+            .Ok(.None) => (),
+        }
+        if waiter is .Unopened {
+            match proc_exit_waiter_open(pid.value) {
+                .ProbeFirst(opened) => {
+                    waiter = opened
+                    continue
+                },
+                .Ready(opened) => {
+                    waiter = opened
+                },
+            }
+        }
+        proc_exit_waiter_step(mut waiter, std.u64.MAX)
+        continue
+    }
+}
+
+priv fn pipe_poll_wait_ns(ms: i32, deadline: std.Option<u64>) -> std.Option<u64> {
+    match deadline {
+        std.Option.Some { value: end } => {
+            let now: u64 = std.rt.monotonic_ns();
+            std.Option.Some { value: if end > now { end - now } else { 0u64 } }
+        },
+        std.Option.None => if ms > 0i32 {
+            std.Option.Some { value: ms.to_u64() * 1_000_000u64 }
+        } else {
+            std.Option.None
+        },
+    }
+}
+
+/// On a `GreenTasks` carrier: waits until one of two read ends is readable or `wait_ns` has
+/// passed, in a poller of its own, so the task parks and a cancel does not end the wait.
+/// `None` when the poller could not be made or failed; the caller then polls as before.
+priv fn pipe_wait_two_parked(
+    target_fd: i32,
+    sibling_fd: i32,
+    wait_ns: std.Option<u64>,
+) -> std.Option<(bool, bool)> needs { std.os.Libc } {
+    provide { std.sys.Poll.Live } {
+        try {
+            let p: std.sys.Poller = std.sys.Poll.open()?;
+            defer { let _ = try std.sys.Poll.close(mut p); };
+            std.sys.Poll.register(mut p, target_fd, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?;
+            std.sys.Poll.register(mut p, sibling_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?;
+            let events: std.Vec<std.sys.PollEvent> = std.Vec.new();
+            let prev_mask: u64 = std.rt.interrupt_mask_enter();
+            let wait_res: std.Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut p, mut events, wait_ns);
+            std.rt.interrupt_mask_leave(prev_mask);
+            let n: u64 = match wait_res {
+                .Ok(v) => v,
+                .Err(err) => fail err,
+            };
+            let target_ready: bool = false;
+            let sibling_ready: bool = false;
+            for k: u64 in 0u64..n {
+                let raw_tok: u64 = events[k].token.raw;
+                if raw_tok == 0u64 {
+                    target_ready = true
+                } else if raw_tok == 1u64 {
+                    sibling_ready = true
+                }
+            };
+            std.Option.Some { value: (target_ready, sibling_ready) }
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+    }
+}

@@ -31,3 +31,32 @@ priv fn fs_errno_parked(call: || -> i32) -> i32 {
     defer std.rt.exit_blocking(tok);
     call()
 }
+
+/// The pause between two tries of a file lock on a `GreenTasks` carrier.
+priv const FS_LOCK_RETRY_NS: u64 = 1_000_000u64;
+
+/// `std.os.flock(fd, how)`. On a Linux `GreenTasks` carrier a blocking mode does not wait in the
+/// kernel: it tries the non-blocking mode and sleeps green between two tries. Everywhere else it
+/// runs the blocking call inside `fs_enter_blocking`.
+priv fn fs_flock_wait(fd: std.os.Fd, how: std.os.FlockMode) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.linux() && fs_flock_blocks(how) && std.rt.green_on_carrier() {
+        let probe: std.os.FlockMode = match how {
+            .Shared => std.os.FlockMode.SharedNonBlocking,
+            _ => std.os.FlockMode.ExclusiveNonBlocking,
+        };
+        loop {
+            let err: i32 = try {
+                std.os.flock(fd, probe)?;
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            };
+            if err == 0i32 { return }
+            if err != std.os.EAGAIN { fail std.os.Errno { code: err } }
+            if !std.rt.green_sleep_ns(FS_LOCK_RETRY_NS) { break }
+        }
+    }
+    let tok: std.rt.BlockToken = if fs_flock_blocks(how) { fs_enter_blocking() } else { std.rt.block_token_none() };
+    defer std.rt.exit_blocking(tok);
+    std.os.flock(fd, how)?
+}
