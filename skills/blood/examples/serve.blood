@@ -1,0 +1,93 @@
+/// An echo server on all cores, with one green thread for each connection.
+///
+/// `std.sys.Net.serve` listens, accepts, and runs a function for each connection in a task of its
+/// own. That function reads from top to bottom and simply waits for its client; meanwhile the other
+/// connections run. For HTTP, see "All cores with `GreenTasks`" in `pkg/http/README.md`.
+namespace example.serve
+
+/// Sends back what one client sends, until the client closes.
+priv fn echo(conn: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    // `recv` waits for bytes and answers 0 at the end.
+    while std.sys.Net.recv(conn, mut buf)? > 0 {
+        std.sys.Net.send(conn, buf.view_of())?
+        buf.clear()
+    }
+}
+
+/// Serves clients on `addr` until `stop` is set.
+pub fn serve_until(addr: std.sys.SocketAddr, stop: std.sync.WaitFlag)
+    needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let ended = scope {
+        // Cancelling this scope stops the server.
+        let server = std.tasks.scope_token()
+        let stopper = fork { if stop.wait_cancel(.None) { server.cancel() } }
+        // At most 10,000 connections at once. After a stop, each has five seconds to finish.
+        let result = try std.sys.Net.serve(addr, std.sys.ListenOptions {}, 10_000, std.time.seconds(5)) { conn =>
+            // An error ends this connection only. `serve` closes `conn`.
+            echo(conn) ?? ()
+        }
+        // When `serve` fails by itself, `stopper` still waits: wake it.
+        server.cancel()
+        stopper.join_ok()
+        result
+    }
+    ended?
+}
+
+/// Try it with `nc 127.0.0.1 7007`. Ctrl-C ends the program at once; a program that lets its clients
+/// finish sets `stop` instead.
+pub fn main() needs { std.sys.Net } fails { std.sys.IoError } {
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    provide { std.tasks.GreenTasks } {
+        serve_until(std.sys.SocketAddr.localhost(7007), stop)?
+    }
+}
+
+/// A port that is free now: the system picks one for port 0.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move probe)
+    std.sys.Net.local_port(probe)?
+}
+
+/// Connects as soon as the server listens, for at most five seconds.
+priv fn connect_soon(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let tries: u64 = 0
+    loop {
+        match (try std.sys.Net.connect(addr, .None)) {
+            .Ok(conn) => break conn
+            .Err(error) => if tries == 500 { fail error }
+        }
+        tries += 1
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+    }
+}
+
+/// A client: sends `text` and gives back as many bytes of the answer.
+priv fn ask(addr: std.sys.SocketAddr, text: str) -> str needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let conn = connect_soon(addr)?
+    defer std.sys.Net.close_quiet(move conn)
+    std.sys.Net.send(conn, text)?
+    let got = std.bytes.Bytes.new()
+    while got.len() < text.len() && std.sys.Net.recv(conn, mut got)? > 0 {}
+    got.to_str()?
+}
+
+test "the server echoes and stops when told to" {
+    // `Net.serve` is tested on Linux only.
+    if !std.os.linux() { return }
+    provide { std.sys.Net.Live, std.tasks.GreenTasks } {
+        let addr = std.sys.SocketAddr.localhost(free_port()?)
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        scope {
+            let server = fork { serve_until(addr, stop)? }
+            let answer = ask(addr, "hello") ?? ""
+            stop.notify_all()
+            assert std.tasks.Task.join(move server) is .Ok(_)
+            assert answer == "hello"
+        }
+    }
+}

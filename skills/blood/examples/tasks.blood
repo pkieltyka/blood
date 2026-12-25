@@ -1,0 +1,51 @@
+/// Ten requests that mostly wait, once on system threads and once on green threads.
+///
+/// A function that forks only says that it `needs { std.tasks.Tasks }`. Its caller decides what runs
+/// the tasks, with one `provide` line: `std.tasks.PoolTasks` uses system threads, for work that keeps
+/// the processor busy. `std.tasks.GreenTasks` runs all tasks on one thread, each on a small stack of
+/// its own, for many tasks that mostly wait. The code that forks, waits and sends stays the same.
+namespace example.tasks
+
+/// Stands for one request: waits as for a slow server, then sends its answer.
+priv fn fetch(id: u64, answers: std.sync.Channel<u64>) needs { std.tasks.Tasks } {
+    // While this task sleeps, the others run.
+    std.tasks.sleep(std.time.millis(20)) ?? ()
+    let _ = answers.send(id * id)
+}
+
+/// Sends ten requests at the same time and adds up the answers.
+pub fn fetch_all() -> u64 needs { std.tasks.Tasks } {
+    // Answers arrive here in the order in which they are ready.
+    let answers = std.sync.Channel.new<u64>(10)
+    defer answers.release()
+    let total: u64 = 0
+    // A scope ends only when its tasks have ended, so none is left running.
+    scope {
+        let tasks = Vec.new_linear()
+        for id in 1u64..11 {
+            tasks.push_linear(fork { fetch(id, answers) })
+        }
+        for _ in 0u64..10 {
+            // `recv` waits for the next answer. It fails only when the channel is closed.
+            total += answers.recv() ?? 0
+        }
+        // Every task is joined exactly once; the compiler refuses a forgotten one.
+        for task in move tasks { task.join_ok() }
+    }
+    total
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Only the `provide` differs.
+    let threads = provide { std.tasks.PoolTasks } { fetch_all() }
+    let green = provide { std.tasks.GreenTasks } { fetch_all() }
+    std.sys.Stdio.write_out("system threads: $threads, green threads: $green\n")?
+}
+
+test "system threads fetch all ten answers" {
+    provide { std.tasks.PoolTasks } { assert fetch_all() == 385 }
+}
+
+test "green threads fetch all ten answers" {
+    provide { std.tasks.GreenTasks } { assert fetch_all() == 385 }
+}
