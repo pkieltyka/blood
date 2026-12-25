@@ -1,8 +1,12 @@
-/// An echo server on all cores, with one green thread for each connection.
+/// An echo server on all cores, because `Net.serve` listens once on each core, with one green thread
+/// for each connection.
 ///
 /// `std.sys.Net.serve` listens, accepts, and runs a function for each connection in a task of its
 /// own. That function reads from top to bottom and simply waits for its client; meanwhile the other
-/// connections run. For HTTP, see "All cores with `GreenTasks`" in `pkg/http/README.md`.
+/// connections run.
+///
+/// This server sets no time limit: a client that sends nothing keeps its place until the stop. "All
+/// cores with `GreenTasks`" in `pkg/http/README.md` shows limits, and HTTP.
 namespace example.serve
 
 /// Sends back what one client sends, until the client closes.

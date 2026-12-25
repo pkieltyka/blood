@@ -2,8 +2,9 @@
 ///
 /// A function that forks only says that it `needs { std.tasks.Tasks }`. Its caller decides what runs
 /// the tasks, with one `provide` line: `std.tasks.PoolTasks` uses system threads, for work that keeps
-/// the processor busy. `std.tasks.GreenTasks` runs all tasks on one thread, each on a small stack of
-/// its own, for many tasks that mostly wait. The code that forks, waits and sends stays the same.
+/// the processor busy. `std.tasks.GreenTasks` runs the tasks of a scope on the thread that opened it,
+/// each on a small stack of its own, for many tasks that mostly wait. The code that forks, waits and
+/// sends stays the same.
 namespace example.tasks
 
 /// Stands for one request: waits as for a slow server, then sends its answer.
