@@ -325,7 +325,8 @@ per waiting connection (`6,012 kB` across stack slabs for 500 waiting connection
 
 `PoolTasks` holds about 250 connections (`README.md`), so it runs `echo-104` and `short` (1 core via
 `pool-now` on CPU 2; 8 cores via `pool` on CPUs 0–7, 16–23) and does not run `echo-1000` or
-`wait-open`.
+`wait-open`. The raw log of the `echo-1000` and `short` runs on `c18f95f9` was not kept; the
+tables are the medians and ranges written down at the time.
 
 ### `echo-1000` (thousand replies/s; CPU µs/reply; `p99` ms; `client_idle_pct`)
 
