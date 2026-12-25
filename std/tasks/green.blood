@@ -1,6 +1,7 @@
-/// Green threads for tasks: the layer [[GreenTasks]], and [[offload]] for slow work beside them. Kept
-/// apart from `std/tasks.blood` so that file stays as it is upstream. Programs without [[GreenTasks]] do
-/// not link `std/rt/green.blood` ([[std.rt.green_offload]] goes through `POOL_HOOK_GREEN`).
+/// Green threads for tasks: the layer [[GreenTasks]], and [[offload]] for slow work beside them. The
+/// implementation lives here; `std/tasks.blood` keeps the small parts that all layers share. Programs
+/// without [[GreenTasks]] do not link `std/rt/green.blood` ([[std.rt.green_offload]] goes through
+/// `POOL_HOOK_GREEN`).
 namespace std.tasks;
 
 /// Runs `job` and returns its result without holding up the other green threads of this thread. For a

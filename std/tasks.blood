@@ -2185,6 +2185,7 @@ priv fn pool_scope_exit(frame: ScopeFrame) {
             }
         }
     }
+    // `pool_wait` traps on a green carrier, so an empty scope that ends there must not call it.
     if live_v != 0u64 || (std.rt.task_tls_read(std.rt.TLS_POOL_SLOT_HINT) == 1u64 && !std.rt.green_on_carrier()) {
         std.rt.pool_wait(live_addr, 0u64, 1u64)
     }
@@ -2346,6 +2347,7 @@ priv fn blocking_scope_exit(frame: ScopeFrame) {
     }
     let live_addr = cell_addr(frame.live)
     let live_v = cell_load(frame.live, std.sync.Ordering.Acquire)
+    // `blocking_wait` traps on a green carrier, so an empty scope that ends there must not call it.
     if live_v != 0u64 || !std.rt.green_on_carrier() {
         std.rt.blocking_wait(live_addr, 0u64, 1u64)
     }
