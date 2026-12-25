@@ -570,17 +570,19 @@ provide { std.tasks.GreenTasks } {
 }
 ```
 
-**Use it** for many tasks that mostly wait for each other, a channel, a lock, a timer or a socket. **Use `PoolTasks`** for CPU work: tasks on one carrier never run concurrently (`Net.serve` uses several). Keep one outer scope open instead of one per item: each outermost scope sets up and frees its stacks.
+Examples: `tasks.blood`, `serve.blood` in `skills/blood/examples/`.
+
+**Use it** for many tasks that mostly wait for each other, a channel, a lock, a timer or a socket. **Use `PoolTasks`** for CPU work: tasks on one carrier never run concurrently (`Net.serve` uses several). Keep one outer scope open: each outermost scope sets up and frees its stacks.
 
 These waits switch tasks: `Task.join`, scope exit, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, `Latch`, `Barrier`, `CancelToken`, `tasks.sleep`, `Clock.Live` sleeps, `wait_any` (channels, timers, fds), `Poll.Live.wait`, blocking `Net.Live` (`accept`/`connect`/`send`/`recv`/`send_to`/`recv_from`), blocking `Fs.lock`/`lock_file_blocking` (1 ms, unqueued), and (cancel waits): child waits/pipes, `Signals.wait`, file watches, stdin (anonymous pipes, canonical/`VMIN=1,VTIME=0` ttys), and `Dns.Live.resolve`/`Fs.sync`/`remove_tree`/`tasks.offload` with a free worker. 16 ready socket/poll calls in a row yield; blocking sends slice to 256 KiB (non-blocking `send_from`/`send_vectored2` may hold the thread). Holds the thread: CPU work, other stdin (files, named FIFOs, sockets, other ttys), other `Fs` (`sendfile` fallback), `run_batch`, offloads without a free worker, and other C calls.
 
 **Where it works:** Linux x86-64 programs. On other targets, in library and `--export-rt` builds, with `BLOOD_RT_LOCKDEP=1`, or with a CPU shadow stack or a system call it needs missing, the same program runs on `PoolTasks`.
 
-Write tasks to avoid these:
-- **Spinning on an atomic** until a sibling changes it never ends. Wait on a `WaitFlag` or a channel.
+Avoid:
+- **Spinning on an atomic** until a sibling changes it never ends. Use a `WaitFlag` or channel.
 - **`par_map` and `par_for`** run one item after another, because `width()` is 1. Items that wait for each other hang; `fork` them.
 - **Stack:** about 496 KiB (past that: `possible stack overflow`). A strict address-space limit counts each stack in full.
-- **Pool work inside a green scope traps:** a `PoolTasks` or `OffPoolTasks` fork, and a join of their handles, finished ones too. A `par_map` on `PoolTasks` in there traps as well, except where the pool has one worker (`BLOOD_THREADS=1` or one CPU): it then forks nothing.
+- **Pool work inside a green scope traps:** a `PoolTasks` or `OffPoolTasks` fork, and a join of their handles, finished ones too. A `par_map` on `PoolTasks` there traps too, except where the pool has one worker (`BLOOD_THREADS=1` or one CPU): it then forks nothing.
 - A cancel does not wake a `fork` that waits for a place in a full `max_concurrency` scope.
 - **Sockets on a carrier:** a cancelled scope wakes a waiting `Net.Live` call with `std.os.ECANCELED` (a socket's own time limit fails `WouldBlock`, a `Net.connect` timeout `TimedOut`). After a cancelled or timed-out `send`, part of the data may already be out, so close the connection. Set socket limits with `Net.set_timeouts`: one set by native code may go unseen, and the wait never ends. Accept on one carrier per listener: while one carrier accepts, a second thread on the same listener can get `WouldBlock` or block in `accept` with all its tasks.
 
@@ -588,9 +590,9 @@ Write tasks to avoid these:
 - Closing a watched descriptor with C `close`/`dup2`, not `Net.close` or `std.os.close`: a waiting task may never wake. Nor may a thread close a descriptor another thread still uses (`Net.close(move fd)` prevents this for owned handles).
 - `@budget(max_steps: ...)` in a function that waits: another task can change its count, so the limit can be passed without a trap, or trap too early.
 - Waiting inside a C callback that has captures or can fail, when the C function takes no context argument. The callback can run with another task's captures and **corrupt memory**.
-- A process `fork()` in three cases. From inside a green task: the child loses the waiting siblings. From the outer scope's own code while tasks wait: the child loses them, and hangs if it waits for one. Do not fork while green tasks wait, from another thread too, or with a lookup in progress. From process 1 of a namespace into a new process namespace while green tasks start for the first time: the child waits forever. In any other child forked during that first start, green tasks are off and `PoolTasks` runs.
+- A process `fork()` in three cases. From inside a green task: the child loses the waiting siblings. From the outer scope's own code while tasks wait: the child loses them, and hangs if it waits for one. Don't fork while green tasks wait, from another thread too, or with a lookup in progress. From process 1 of a namespace into a new process namespace while green tasks start for the first time: the child waits forever. In any other child forked during that first start, green tasks are off and `PoolTasks` runs.
 
-Three rare limits:
+Rare limits:
 - If C code gave the thread its own signal stack, it is kept. One below about 12 KiB, or freed or turned off by its owner, can lose the `possible stack overflow` text; the program still ends with `SIGSEGV`.
 - An open descriptor that a task has waited on can count against `fs.epoll.max_user_watches`. Past it waits fail with `ENOSPC`.
 - If the system clock stops, fails or jumps, a sleep can end early or late. When the thread goes idle, it still ends.

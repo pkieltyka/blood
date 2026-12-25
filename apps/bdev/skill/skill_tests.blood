@@ -346,7 +346,7 @@ test "check-examples copies a tree and lists only regular .blood files, sorted" 
         examples_copy_tree("/r/skills/blood/examples", "/s")?
         (examples_list("/s")?, std.sys.Fs.read_text("/s/cli/main.blood")?)
     }
-    assert got.len() == 16
+    assert got.len() == 18
     assert got[0] == "byte_keys.blood"
     assert got[2] == "cli/main.blood"
     assert got[3] == "concurrency.blood"
