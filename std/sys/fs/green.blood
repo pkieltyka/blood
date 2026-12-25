@@ -1,7 +1,8 @@
-/// Blocking-worker hand-over for slow [[std.sys.SystemFs]] calls (`sync`, `remove_tree`) on a
-/// Linux `GreenTasks` carrier. Kept separate so `std/sys/fs.blood` stays small and non-`GreenTasks`
-/// programs still link neither `std/rt/green.blood` nor the blocking worker pool
-/// ([[std.rt.green_offload]] dispatches through `POOL_HOOK_GREEN`).
+/// Files on a Linux `GreenTasks` carrier: the hand-over of slow [[std.sys.SystemFs]] calls (`sync`,
+/// `remove_tree`) to a blocking worker, and the wait for a file lock. Kept separate so
+/// `std/sys/fs.blood` stays small and non-`GreenTasks` programs still link neither
+/// `std/rt/green.blood` nor the blocking worker pool ([[std.rt.green_offload]] dispatches through
+/// `POOL_HOOK_GREEN`).
 namespace std;
 
 priv fn fs_offload_or_direct(job: || -> ()) {

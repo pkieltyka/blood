@@ -8,12 +8,15 @@
 | --- | --- |
 | `fs/` | Host filesystem helpers (`os.blood`, `stat.blood`, `tree.blood`), exposed through the `fs.blood` facade |
 | `host/` | Host directory helpers, exposed through the `host.blood` facade |
+| `net/` | Socket waits on a `GreenTasks` carrier, called from `net.blood` |
 | `pal/watch/` | Recursive filesystem-watch backends: `darwin.blood`, `linux.blood`, `linux_guard.blood`, `windows.blood`, fronted by the `pal/watch.blood` facade |
 | `pal/win/` | Windows PAL modules: `fs/`, `host/`, `net/`, `kernel`, `paths`, `poll`, `signals`, `tls_roots`, with sibling facades `fs.blood`, `host.blood`, and `net.blood` beside `fs/`, `host/`, and `net/` |
 | `poll/` | Readiness-queue backend and in-memory test layer (`poll.blood` facade) |
 | `process/` | Cross-platform child-process spawn and stream-capture entry points (with `.Windows`/`.Wasm` guards and dispatch) alongside the POSIX spawn path (`capture/`, `process.blood` facade) |
 | `signals/` | POSIX signal, SIGPIPE, and Linux TID handling with a test layer (`signals.blood` facade) |
 | `win_process/` | Windows process launch, overlapped pipes, batching, and offline helpers (`argv_env.blood`, `batch.blood`, `pipes.blood`, `read_pipe.blood`, `run.blood`, `spawn.blood`) backing root `win_process.blood` |
+
+A file `green.blood` in one of these folders holds what that service does on a carrier of `GreenTasks`.
 
 ## Top-level modules
 
@@ -29,6 +32,7 @@ Each root facade fronts the folder of the same name:
 
 - `fs.blood` fronts `fs/`
 - `host.blood` fronts `host/`
+- `net.blood` fronts `net/`
 - `poll.blood` fronts `poll/`
 - `process.blood` fronts `process/`
 - `signals.blood` fronts `signals/`
