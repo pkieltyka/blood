@@ -673,7 +673,8 @@ priv fn green_readme_serve_conn(fd: std.os.Fd, router: Router, config: Config)
                     if now.ms >= until_ms { break }
                     if (try std.sys.Net.set_timeouts(fd, green_readme_ms_timeout(until_ms - now.ms), .None)) is .Err(_) { break }
                     drain.clear()
-                    let got = try { std.sys.Net.recv_upto(fd, mut drain, 4096)? } catch { _ => break }
+                    let want = if config.linger_max_bytes > 0 { std.num.min<u64>(4096, config.linger_max_bytes - drained) } else { 4096 }
+                    let got = try { std.sys.Net.recv_upto(fd, mut drain, want)? } catch { _ => break }
                     if got == 0 { break }
                     drained += got
                     if config.linger_max_bytes > 0 && drained >= config.linger_max_bytes { break }

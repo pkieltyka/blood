@@ -234,7 +234,8 @@ fn serve_conn(fd: std.os.Fd, router: http.Router, config: http.Config)
                     if now.ms >= until_ms { break }
                     if (try std.sys.Net.set_timeouts(fd, ms_timeout(until_ms - now.ms), .None)) is .Err(_) { break }
                     drain.clear()
-                    let got = try { std.sys.Net.recv_upto(fd, mut drain, 4096)? } catch { _ => break }
+                    let want = if config.linger_max_bytes > 0 { std.num.min<u64>(4096, config.linger_max_bytes - drained) } else { 4096 }
+                    let got = try { std.sys.Net.recv_upto(fd, mut drain, want)? } catch { _ => break }
                     if got == 0 { break }
                     drained += got
                     if config.linger_max_bytes > 0 && drained >= config.linger_max_bytes { break }
@@ -271,7 +272,7 @@ What this example leaves out:
 - **Stop:** `main` above installs no signal handler, so Ctrl+C exits the process at once. To stop cleanly, watch signals in a sibling task and cancel the scope around `std.sys.Net.serve` (see `blood show --docs std.sys.Net.serve`). Open connections that are waiting for a request hold a graceful stop up for the full `grace` period (5 s above).
 - **Shared state:** `handle_conn` constructs a fresh `Hello` layer for each connection; pass shared state (`std.sync.Shared<std.sync.Mutex<...>>`) in from outside, like `router`.
 - **Protocol scope:** HTTP/1.1 only — no TLS, HTTP/2, SSE, WebSocket, or `HeadGate`; a streamed request body or protocol upgrade ends the connection without an answer.
-- **Sizing for 10,000 connections:** places are split across cores, and the open-file limit (`ulimit -n`) must be above the cap. `http.Config {}` allows up to 1 MiB of buffered request body per connection (`max_body`), holds an idle client for 60 s (`idle_ms`), gives a slow reader 30 s (`write_ms`), and lingers up to 2 s (`linger_ms`; set `linger_max_bytes` to cap unread bytes drained on close).
+- **Sizing for 10,000 connections:** places are split across cores, and the open-file limit (`ulimit -n`) must be above the cap. `http.Config {}` allows up to 1 MiB of buffered request body per connection (`max_body`), holds an idle client for 60 s (`idle_ms`), gives a slow reader 30 s (`write_ms`), and lingers up to 2 s (`linger_ms`; set `linger_max_bytes` to cap unread bytes drained on close). The limits are set once per connection, for speed, and checked between two waits. So a client that stops in the middle of a request or an answer can hold its place for up to twice `idle_ms` or `write_ms`, and `read_progress_ms` is not kept exactly. For exact limits, call `set_timeouts` with the time that is left before each wait.
 - **CPU-heavy work:** move long compute off the carrier thread with `std.tasks.offload`.
 
 ### Traps and recoverable failures
