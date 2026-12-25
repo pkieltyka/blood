@@ -2325,23 +2325,9 @@ test "SigpipeGuard.reraise returns after permanent Process.ignore_sigpipe" {
     }
 }
 
-priv fn sig_green_watchdog(secs: u32, body: || -> ()) needs { std.r#test.Asserts } {
-    provide { std.r#test.TrapChild } {
-        let status: i32 = try {
-            std.r#test.run_child() {
-                let _ = provide { std.r#test.TrapChild } { std.r#test.TrapChild.alarm(secs) };
-                body()
-            }?
-        } catch {
-            std.os.Errno { .. } => -1i32,
-        };
-        assert status >= 0i32 && (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
-    }
-}
-
 test "GreenTasks: Signals.wait with no limit parks until a sibling raises SIGUSR1" {
     if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    sig_green_watchdog(10u32, || -> () {
+    std.r#test.green_child(10u32, || -> () {
         provide { std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.GreenTasks } {
             let ok: bool = try {
                 let w: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?;
@@ -2391,7 +2377,7 @@ test "GreenTasks: Signals.wait with no limit parks until a sibling raises SIGUSR
 
 test "GreenTasks: Signals.wait with no limit parks until a sibling sends SIGUSR1 to the process" {
     if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    sig_green_watchdog(10u32, || -> () {
+    std.r#test.green_child(10u32, || -> () {
         provide { std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.GreenTasks } {
             let ok: bool = try {
                 let w: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?;
@@ -2442,7 +2428,7 @@ test "GreenTasks: Signals.wait with no limit parks until a sibling sends SIGUSR1
 
 test "GreenTasks: Signals.wait with a 50 ms limit yields to a sibling and returns None not before the limit" {
     if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    sig_green_watchdog(10u32, || -> () {
+    std.r#test.green_child(10u32, || -> () {
         provide { std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.GreenTasks } {
             let ok: bool = try {
                 let w: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?;
@@ -2498,7 +2484,7 @@ test "GreenTasks: Signals.wait with a 50 ms limit yields to a sibling and return
 
 test "GreenTasks: Signals.wait ignores scope cancellation during the wait" {
     if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    sig_green_watchdog(10u32, || -> () {
+    std.r#test.green_child(10u32, || -> () {
         provide { std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.GreenTasks } {
             let ok: bool = try {
                 let w: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?;
