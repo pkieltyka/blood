@@ -560,23 +560,9 @@ priv extern service StdioGreenFifoSys {
     fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
 }
 
-priv fn stdio_green_watchdog(secs: u32, body: || -> ()) needs { std.r#test.Asserts } {
-    provide { std.r#test.TrapChild } {
-        let status: i32 = try {
-            std.r#test.run_child() {
-                let _ = provide { std.r#test.TrapChild } { std.r#test.TrapChild.alarm(secs) };
-                body()
-            }?
-        } catch {
-            std.os.Errno { .. } => -1i32,
-        };
-        assert status >= 0i32 && (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
-    }
-}
-
 test "GreenTasks: sys_read_stdin_fd_max parks on an anonymous pipe until a sibling writes or closes" {
     if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    stdio_green_watchdog(10u32, || -> () {
+    std.r#test.green_child(10u32, || -> () {
         provide { std.os.Libc, std.sys.ProcSys, std.tasks.GreenTasks } {
             let ok: bool = try {
                 let p1 = std.sys.PipePair { read: -1i32, write: -1i32 };
@@ -667,7 +653,7 @@ test "GreenTasks: sys_read_stdin_fd_max parks on an anonymous pipe until a sibli
 
 test "GreenTasks: SystemStdio.read_in parks on a pipe stdin until a sibling writes or closes" {
     if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    stdio_green_watchdog(10u32, || -> () {
+    std.r#test.green_child(10u32, || -> () {
         provide { std.os.Libc, std.r#test.TrapChild, std.sys.SystemStdio, std.tasks.GreenTasks } {
             let ok: bool = try {
                 let p = std.sys.PipePair { read: -1i32, write: -1i32 };
@@ -756,7 +742,7 @@ test "GreenTasks: stdin controls return immediately on nonblocking pipe, writerl
         let reg_path: str = std.path.join(std.r#test.TempDir.path(td), "regular.txt");
         provide { StdioGreenFifoSys } { let _ = StdioGreenFifoSys.mkfifo(fifo_path, 384u32)? };
         std.sys.write_text(reg_path, "abc")?;
-        stdio_green_watchdog(10u32, || -> () {
+        std.r#test.green_child(10u32, || -> () {
             provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.tasks.GreenTasks } {
                 let ok: bool = try {
                     // 1. Empty pipe with O_NONBLOCK and writer open: immediate EAGAIN / WouldBlock.
@@ -851,7 +837,7 @@ test "GreenTasks: stdin controls return immediately on nonblocking pipe, writerl
 
 test "GreenTasks: sys_read_stdin_fd_max ignores scope cancellation before and during the wait" {
     if !std.os.linux() || std.perf.steps() != 0u64 { return }
-    stdio_green_watchdog(10u32, || -> () {
+    std.r#test.green_child(10u32, || -> () {
         provide { std.os.Libc, std.sys.ProcSys, std.tasks.GreenTasks } {
             let ok: bool = try {
                 let p = std.sys.PipePair { read: -1i32, write: -1i32 };

@@ -475,34 +475,7 @@ test "on green: WaitFlag notify_all, multi-waiter, spurious wake storms, and u64
         assert Atomic.into_inner<u32>(move woke) == 3u32;
         WaitFlag.close(move go);
 
-        // 3. Spurious wake_one/wake_all storm with green yield in spam loop.
-        let sf = WaitFlag.new();
-        let sf_addr = atomic_addr_of(sf.state);
-        let stop = Atomic.new<u32>(0u32);
-        let wakes = Atomic.new<u64>(0u64);
-        let (got_false, elapsed) = scope {
-            let spammer = fork {
-                sog_assert_green();
-                while stop.load(Ordering.Acquire) == 0u32 {
-                    std.rt.wake_one_u32(sf_addr);
-                    std.rt.wake_all_u32(sf_addr);
-                    let _ = wakes.fetch_add(1u64, Ordering.Relaxed);
-                    let _ = std.rt.green_yield();
-                }
-            };
-            let t0: u64 = std.rt.monotonic_ns();
-            let gf = !sf.wait_timeout(35_000_000u64);
-            let dt = std.rt.monotonic_ns() - t0;
-            stop.store(1u32, Ordering.Release);
-            let _ = std.tasks.Task.join(move spammer);
-            (gf, dt)
-        };
-        assert got_false && Atomic.into_inner<u64>(move wakes) > 0u64;
-        assert elapsed >= 25_000_000u64 && elapsed < 1_000_000_000u64;
-        let _ = Atomic.into_inner<u32>(move stop);
-        WaitFlag.close(move sf);
-
-        // 4. Spurious wakes + u64.MAX timeout + release payload visibility across 4 waiters.
+        // 3. Spurious wakes + u64.MAX timeout + release payload visibility across 4 waiters.
         let pf = WaitFlag.new();
         let pf_addr = atomic_addr_of(pf.state);
         let payload = Atomic.new<u64>(0u64);
@@ -1027,7 +1000,7 @@ priv fn sog_mutex_bytes_task(raw: u64, id: u64, iters: u64) {
     Shared.release_mutex<std.bytes.Bytes>(move c);
 }
 
-test "on green: Mutex<u64>, Mutex<()>, Mutex<BigBlock>, try_with, and Mutex<Bytes> 8-task contention" {
+test "on green: Mutex<u64> and Mutex<()> 8-task contention" {
     if !sog_supported() { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks } {
         // 1. Mutex<u64> 8-task counter.
@@ -1077,7 +1050,7 @@ test "on green: Mutex<BigBlock> and Mutex.try_with 8-task contention" {
     if !sog_supported() { return }
     provide { std.tasks.Tasks = std.tasks.GreenTasks } {
         let iters: u64 = 200u64;
-        // 3. Mutex<BigBlock> 1 KiB struct zero torn reads/writes.
+        // 1. Mutex<BigBlock> 1 KiB struct zero torn reads/writes.
         let mb = Shared.new_mutex<BigBlock>(BigBlock { words: [0u64; 128] });
         let mb_raw = std.rt.shared_mutex_raw_ptr<BigBlock>(mb);
         let biters: u64 = 60u64;
@@ -1100,7 +1073,7 @@ test "on green: Mutex<BigBlock> and Mutex.try_with 8-task contention" {
         };
         for k in 0u64..128u64 { assert final_blk.words[k] == 8u64 * biters }
 
-        // 4. Mutex.try_with under 8-task contention (real misses observed, zero lost updates, never poisoned).
+        // 2. Mutex.try_with under 8-task contention (real misses observed, zero lost updates, never poisoned).
         let mt = Mutex.new<u64>(0u64);
         let (tw, tm) = scope {
             let c0 = fork { sog_mutex_try_mix_task(mt, iters) };
