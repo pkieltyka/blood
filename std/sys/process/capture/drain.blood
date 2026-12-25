@@ -226,7 +226,8 @@ priv fn abandon(mut child: std.sys.Child) -> std.sys.Exit needs { std.os.Libc, s
 
 /// [[abandon]] without parking a `GreenTasks` carrier. Used by [[abandon_window]] while
 /// `batch_window` holds `BATCH_GUARD_BITS` blocked on the calling thread, so no sibling green task
-/// can run (or spawn children) with `SIGINT`/`SIGTERM`/`SIGHUP` masked.
+/// can run (or spawn children) with `SIGINT`/`SIGTERM`/`SIGHUP` masked. Keep in step with [[abandon]] and
+/// [[reap]]: the same closes in the same order and the same three phases; only the wait differs.
 priv fn abandon_os(mut child: std.sys.Child) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
     close_read(mut child.out);
     close_read(mut child.err);

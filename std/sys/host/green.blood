@@ -86,12 +86,7 @@ priv fn stdin_park(raw_fd: i32) fails { std.sys.IoError } {
     if !std.os.linux() || !std.rt.green_on_carrier() || !stdin_read_parks(raw_fd) {
         return
     }
-    let gr: i64 = std.rt.green_io_wait_deaf(
-        raw_fd,
-        std.rt.GREEN_IO_READ | std.rt.GREEN_IO_ONCE,
-        0u64,
-    );
-    if gr == std.rt.GREEN_IO_CLOSED {
+    if std.rt.green_read_wait(raw_fd, .None) == std.rt.GREEN_IO_CLOSED {
         fail std.sys.io_of(std.os.EBADF, "<stdin>")
     }
 }

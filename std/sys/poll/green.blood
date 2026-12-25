@@ -1,4 +1,5 @@
-/// `std.sys.Poll.Live.wait` on a carrier of `GreenTasks`.
+/// `std.sys.Poll.Live.wait` on a carrier of `GreenTasks`, and the wait of `std.sys.run_batch`, which must not
+/// switch tasks there.
 namespace std.sys;
 
 /// Blocking wait on a Linux `GreenTasks` carrier (called before any `enter_blocking` bracket):
@@ -48,4 +49,18 @@ priv fn system_wait_green(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEv
             return std.Option.None
         }
     }
+}
+
+/// [[std.sys.Poll.Live]]'s `wait` for a caller that must not switch green tasks (std-internal; sealed to
+/// `std`): `std.sys.run_batch` waits while its thread holds `SIGINT`, `SIGTERM` and `SIGHUP` blocked, and no
+/// sibling task may run with that mask or race its restore. On a carrier it goes straight to
+/// [[system_wait]], with no [[std.rt.green_io_tick]] and no cancellation wait node, whose hub lock could park
+/// the task. On every other thread it is the ordinary wait.
+pub fn std.rt.poll_wait_os(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+    if !std.os.linux() || !std.rt.green_on_carrier() {
+        return provide { std.sys.Poll.Live } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+    }
+    out.clear();
+    if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
+    provide { std.os.EpollSys, std.os.KqueueSys } { system_wait(mut p, mut out, timeout_ns)? }
 }
