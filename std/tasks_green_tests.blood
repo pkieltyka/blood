@@ -1610,8 +1610,13 @@ test "on green: a pending handle joins under every other provider" {
 test "on green: 20,220 forks nested three deep reach every leaf once" {
     if !green_tasks_supported() { return }
     let hits = ScopeCell { cell: 0u64 }
-    provide { Tasks = GreenTasks } { pool_tree(20u64, 10u64, 100u64, cell_addr(hits)) }
-    assert cell_load(hits, std.sync.Ordering.Acquire) == 20000u64
+    // TSan's list of open calls has 65,536 places for each carrier. All the forks would take about 122,000.
+    let fan: u64 = if std.rt.gt_test_tsan_active() { 10u64 } else { 100u64 }
+    if fan < 100u64 {
+        provide { std.os.Libc } { std.os.write_stderr("skip std.tasks.green_tests (20,220 forks): capped to 2,220 under TSan, which has no room for more\n") }
+    }
+    provide { Tasks = GreenTasks } { pool_tree(20u64, 10u64, fan, cell_addr(hits)) }
+    assert cell_load(hits, std.sync.Ordering.Acquire) == 200u64 * fan
 }
 
 /// Counts itself in `live`, records the most seen in `peak` and stays for 3 ms.

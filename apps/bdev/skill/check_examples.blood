@@ -9,11 +9,12 @@ namespace bdev;
 /// Where the skill lives, relative to the repository root.
 priv const EXAMPLES_PREFIX: str = "skills/blood"
 
-/// The sixteen examples that must check and pass their tests.
-pub const EXAMPLES_EXPECTED: [str; 16] = [
+/// The eighteen examples that must check and pass their tests.
+pub const EXAMPLES_EXPECTED: [str; 18] = [
     "hello.blood", "ints.blood", "idioms.blood", "top3.blood", "io.blood", "cli/main.blood",
     "byte_keys.blood", "par_bytes_tests.blood", "tour.blood", "bytes.blood", "filter.blood",
     "smoke.blood", "kqueue_server.blood", "defer.blood", "concurrency.blood", "memfs.blood",
+    "tasks.blood", "serve.blood",
 ]
 
 priv const EXAMPLES_USAGE: str = "usage: check-examples [--idioms] [--blood BIN]"

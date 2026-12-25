@@ -15,6 +15,8 @@ The small single-file starters live with the Blood skill, where
 | [`io.blood`](../skills/blood/examples/io.blood) | Reading stdin with `std.sys.Stdio`, counting words in a `Map`, and serving TCP with `std.sys.Net` |
 | [`top3.blood`](../skills/blood/examples/top3.blood) | Parsing `name,score` lines, summing in a `Map`, sorting, and typed failures |
 | [`tour.blood`](../skills/blood/examples/tour.blood) | Derives (generic ones too), structs, generics, failures, `Vec` and `Option` |
+| [`tasks.blood`](../skills/blood/examples/tasks.blood) | Ten waiting tasks on system threads and on green threads, where only the `provide` differs |
+| [`serve.blood`](../skills/blood/examples/serve.blood) | An echo server on all cores with one green thread for each connection, and a stop that lets clients finish |
 
 The [skill examples folder](../skills/blood/examples/) has the rest. For JSON, the comment at the top of
 [`std/json.blood`](../std/json.blood) says which function to use.

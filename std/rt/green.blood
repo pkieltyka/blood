@@ -1522,7 +1522,15 @@ priv fn green_poller_ensure(sched: u64) -> (i32, bool) {
     if ep_p1 != 0u64 && rec_ep == proc_ep {
         return ((ep_p1 - 1u64).to_i32(), false)
     }
-    let was_stale: bool = ep_p1 != 0u64;
+    green_poller_open_cold(sched, page, proc_ep, ep_p1 != 0u64)
+}
+
+/// Cold slow path of [[green_poller_ensure]]: opens `sched`'s `epoll` and `eventfd` descriptors,
+/// registers the wake `eventfd`, and probes `epoll_wait` into a 1 KiB [[GreenEpollBatch]] buffer.
+/// Outlined `@cold` so that buffer is not reserved on the fast path of every green descriptor wait.
+@cold
+@overflow(trap)
+priv fn green_poller_open_cold(sched: u64, page: u64, proc_ep: u64, was_stale: bool) -> (i32, bool) {
     if was_stale {
         // Stale poller inherited across `fork()`: clear epoch first (no waker writes to stale
         // eventfd) and reset descriptor-wait count (wiped directory already dropped parent
