@@ -3,10 +3,11 @@
 /// and `accept`. Single-threaded by design (uses `IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN`
 /// when supported, falling back to `COOP_TASKRUN` and plain `CQSIZE`).
 ///
-/// On non-Linux hosts, under non-native [[std.sys.Net]] layers (virtual/simulated/mocked
-/// descriptors), or whenever `io_uring_setup` is blocked (e.g. default Docker seccomp `EPERM`,
-/// older kernels `ENOSYS`, or `PBUF_RING` unsupported), [[std.sys.Uring.open]] returns
-/// `Option.None` so callers fall back cleanly to [[std.sys.Poll]].
+/// On non-Linux hosts, on a [[std.tasks.GreenTasks]] carrier (where `io_uring_enter` would block
+/// the carrier thread instead of parking the green task), under non-native [[std.sys.Net]] layers
+/// (virtual/simulated/mocked descriptors), or whenever `io_uring_setup` is blocked (e.g. default
+/// Docker seccomp `EPERM`, older kernels `ENOSYS`, or `PBUF_RING` unsupported),
+/// [[std.sys.Uring.open]] returns `Option.None` so callers fall back cleanly to [[std.sys.Poll]].
 ///
 /// [[std.sys.Uring]] is linear: callers must consume it with [[std.sys.Uring.close]], which
 /// cancels and drains in-flight `SEND`, `RECV`, and `ACCEPT` operations (closing any unclaimed
@@ -586,9 +587,11 @@ priv fn uring_unmap_if(addr: u64, sz: u64) {
 
 /// Probes and opens a single-issuer Linux `io_uring` instance with a 128 × 16 KiB provided-buffer
 /// ring for a verified host socket `listener` issued by [[std.sys.Net.native_fd]]. Returns
-/// `Option.None` on non-Linux hosts, under non-native `Net` layers, or when blocked by
-/// seccomp/kernel version.
+/// `Option.None` on non-Linux hosts, on a [[std.tasks.GreenTasks]] carrier (so callers take the
+/// [[std.sys.Poll]] path and do not hold the carrier thread in `io_uring_enter`), under non-native
+/// `Net` layers, or when blocked by seccomp/kernel version.
 pub fn std.sys.Uring.open(listener: std.sys.NativeSocketFd) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
+    if std.rt.green_on_carrier() { return std.Option.None }
     uring_open_with_entries(listener, URING_SQ_ENTRIES)
 }
 

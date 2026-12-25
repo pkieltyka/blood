@@ -1605,3 +1605,66 @@ test "Uring: live open matches kernel IORING_FEAT_NO_IOWAIT and enters cleanly" 
         }
     }
 }
+
+test "Uring: open returns None on a GreenTasks carrier and Some outside or under PoolTasks" {
+    if !std.os.linux() { return }
+    let available: bool = ut_uring_available();
+    provide { std.sys.Net.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?;
+        defer { std.sys.Net.close(move listener) ?? () };
+        let nat: std.sys.NativeSocketFd = match std.sys.Net.native_fd(listener) {
+            .Some { value: n } => n,
+            .None => { assert false; return },
+        };
+
+        // Outside any task scope, Uring.open matches host availability.
+        match std.sys.Uring.open(nat) {
+            .Some { value: r } => {
+                std.sys.Uring.close(move r);
+                assert available;
+            },
+            .None => assert !available,
+        }
+
+        // Under PoolTasks, Uring.open still gets a ring where the host permits io_uring.
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                match std.sys.Uring.open(nat) {
+                    .Some { value: r } => {
+                        std.sys.Uring.close(move r);
+                        assert available;
+                    },
+                    .None => assert !available,
+                }
+            }
+        }
+
+        // Under GreenTasks on a green carrier, Uring.open returns None so callers take Poll.
+        provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+            scope {
+                let on_carrier: bool = std.rt.green_on_carrier();
+                match std.sys.Uring.open(nat) {
+                    .Some { value: r } => {
+                        std.sys.Uring.close(move r);
+                        assert !on_carrier && available;
+                    },
+                    .None => assert on_carrier || !available,
+                }
+            }
+        }
+
+        // Once the root GreenTasks scope has ended, this thread is no longer a carrier and
+        // Uring.open returns a ring again where the host permits io_uring.
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                match std.sys.Uring.open(nat) {
+                    .Some { value: r } => {
+                        std.sys.Uring.close(move r);
+                        assert available;
+                    },
+                    .None => assert !available,
+                }
+            }
+        }
+    }
+}
