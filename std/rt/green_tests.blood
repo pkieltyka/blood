@@ -1,6 +1,87 @@
 /// Tests for `std/rt/green.blood` (step 3a: stacks, switch, per-task state, slabs, guards, probes).
 namespace std.rt;
 
+/// Runs all ready tasks on `sched` in FIFO cooperative order until the ready queue empties.
+/// Swaps the caller's root state out for `sched_state` across the scheduler loop so root,
+/// scheduler, and every task remain isolated. Traps with [[TRAP_REQUIRES_VIOLATION]] if called
+/// re-entrantly on the same `sched` while it is already running (a different scheduler nested
+/// inside a task is allowed). Returns `(ok, steps)`.
+@overflow(trap)
+priv fn green_sched_run_all(sched: u64) -> (bool, u64) {
+    if sched == 0u64 { return (false, 0u64) }
+    if rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    if rt_load_u64(sched, GSCHED_RUNNING) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+    }
+    rt_store_u64(sched, GSCHED_RUNNING, 1u64);
+    defer rt_store_u64(sched, GSCHED_RUNNING, 0u64);
+    let prev_green_flag: u64 = tls_get(TLS_FLAGS) & TLS_FLAG_GREEN;
+    let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
+    let prev_task: u64 = tls_get(TLS_GREEN_TASK);
+    let in_carrier: bool = prev_green_flag != 0u64 && prev_sched == sched;
+
+    // Mark carrier in-flight and flush the root's scalar profiler deltas before hiding root state
+    // so an exit while root is paused never drops its counts (site table stays on carrier OS thread).
+    green_prof_carrier_enter(sched);
+    green_prof_flush_counters();
+    // Enter scheduler context: save root state, load scheduler state, clear TLS_FLAG_GREEN.
+    green_clear_flag_or_trap_batch();
+    green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
+    tls_set(TLS_GREEN_SCHED, sched);
+    tls_set(TLS_GREEN_TASK, 0u64);
+
+    let (ok, steps) = green_sched_loop(sched, 0u64);
+    rt_store_u64(sched, GSCHED_IO_TICKS, 0u64);
+
+    // Full profiler flush (scalars + TLS_PROF_SITES) and release any arena the scheduler touched.
+    arena_release();
+    if in_carrier {
+        rt_prof_flush_thread(false)
+    } else {
+        green_prof_carrier_leave(sched)
+    }
+    let sched_arena: u64 = rt_state_get(STATE_ARENA_BASE);
+    if sched_arena != 0u64 {
+        rt_state_set(STATE_ARENA_BASE, 0u64);
+        rt_state_set(STATE_ARENA_WM, 0u64);
+        rt_state_set(STATE_ARENA_DROPS, 0u64);
+        arena_block_free(sched_arena)
+    }
+
+    // Restore root context.
+    green_swap_state(sched + GSCHED_SCHED_STATE, sched + GSCHED_ROOT_STATE);
+    tls_set(TLS_GREEN_SCHED, prev_sched);
+    tls_set(TLS_GREEN_TASK, prev_task);
+    tls_set(TLS_FLAGS, (tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | prev_green_flag);
+    (ok, steps)
+}
+
+/// Runs `job` to completion on its own 512 KiB guarded stack on the calling thread through the real
+/// `blood_rt_pool_hook` entry and `det_sched_dispatch` hook. Returns `(ok, steps)`.
+@overflow(trap)
+priv fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
+    let sched: u64 = green_sched_new();
+    if sched == 0u64 { return (false, 0u64) }
+    if !green_sched_spawn(sched, job) {
+        green_sched_destroy(sched);
+        return (false, 0u64)
+    }
+    let (ok, steps) = green_sched_run_all(sched);
+    green_sched_destroy(sched);
+    (ok, steps)
+}
+
+/// Returns the running task's `(stack_base, stack_top)` on a carrier, or `(0, 0)`.
+/// `pub` for `std/sync/sync_on_green_tests.blood`.
+pub fn green_current_stack_bounds() -> (u64, u64) {
+    if !rt_tls_has_ext512() { return (0u64, 0u64) }
+    let task: u64 = green_current_waiter(tls_get(TLS_GREEN_SCHED));
+    if task == 0u64 { return (0u64, 0u64) }
+    (rt_load_u64(task, GTASK_STACK_BASE), rt_load_u64(task, GTASK_STACK_TOP))
+}
+
 @repr(C) @interior_mut
 priv struct SpikeProbe {
     val: u64 = 0u64,
@@ -1154,15 +1235,18 @@ test "green failures: forced guard and VMA budget failures roll back cleanly and
     green_sched_destroy(sched2)
     assert green_map_used() == used_before
 
-    // 5. Out-of-memory trap when no stack can be allocated (child process).
+    // 5. A `fork` under `GreenTasks` traps when no stack can be allocated (child process).
     let oom_res: Result<(i32, str), std.os.Errno> = provide { std.test.TrapChild, std.os.Libc } {
         try {
             Result.Ok(std.test.child_report(|| -> () {
-                let s3: u64 = green_sched_new()
-                assert s3 != 0u64
-                let p3: u64 = pool_page()
-                std.rt.atomic_store_at<u64>(p3 + GREEN_FAULT_MAP_LIMIT_OFF, 1u64, std.sync.Ordering.Release)
-                green_sched_spawn_or_trap(s3, || -> () {})
+                provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+                    scope {
+                        assert green_on_carrier()
+                        std.rt.atomic_store_at<u64>(pool_page() + GREEN_FAULT_MAP_LIMIT_OFF, 1u64, std.sync.Ordering.Release)
+                        let t = fork { 1u64 }
+                        let _ = t.join_ok()
+                    }
+                }
             })?)
         } catch {
             e => Result.Err(e),

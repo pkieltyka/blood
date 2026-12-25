@@ -2705,8 +2705,8 @@ priv fn green_sched_idle_wait(sched: u64, page: u64, seq: u32) {
     green_prof_carrier_enter(sched)
 }
 
-/// Core scheduler loop shared by [[green_sched_run_all]] (`wait_target == 0`) and root waits
-/// (`wait_target == sched + GSCHED_ROOT_TASK`). Runs with `sched_state` loaded and `TLS_FLAG_GREEN`
+/// Core scheduler loop of root waits (`wait_target == sched + GSCHED_ROOT_TASK`); with `wait_target == 0`,
+/// as tests use it, it returns when the ready queue is empty. Runs with `sched_state` loaded and `TLS_FLAG_GREEN`
 /// clear. Drains inbox and fires due timers every 64 resumes and whenever the ready queue empties;
 /// delegates idle kernel waits to [[green_sched_idle_wait]].
 @overflow(trap)
@@ -3844,72 +3844,6 @@ pub fn green_sched_spawn(sched: u64, job: || -> ()) -> bool {
     ok
 }
 
-/// Spawns `job` onto `sched`, trapping with [[TRAP_ARENA_OUT_OF_MEMORY]] when no guarded stack or
-/// task record can be allocated (matching Plan §4's `fork` out-of-memory policy).
-@overflow(trap)
-pub fn green_sched_spawn_or_trap(sched: u64, job: || -> ()) {
-    if !green_sched_spawn(sched, job) {
-        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
-    }
-}
-
-/// Runs all ready tasks on `sched` in FIFO cooperative order until the ready queue empties.
-/// Swaps the caller's root state out for `sched_state` across the scheduler loop so root,
-/// scheduler, and every task remain isolated. Traps with [[TRAP_REQUIRES_VIOLATION]] if called
-/// re-entrantly on the same `sched` while it is already running (a different scheduler nested
-/// inside a task is allowed). Returns `(ok, steps)`.
-@overflow(trap)
-pub fn green_sched_run_all(sched: u64) -> (bool, u64) {
-    if sched == 0u64 { return (false, 0u64) }
-    if rt_load_u64(sched, GSCHED_OWNER_TID) != pool_tid() {
-        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
-    }
-    if rt_load_u64(sched, GSCHED_RUNNING) != 0u64 {
-        rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
-    }
-    rt_store_u64(sched, GSCHED_RUNNING, 1u64);
-    defer rt_store_u64(sched, GSCHED_RUNNING, 0u64);
-    let prev_green_flag: u64 = tls_get(TLS_FLAGS) & TLS_FLAG_GREEN;
-    let prev_sched: u64 = tls_get(TLS_GREEN_SCHED);
-    let prev_task: u64 = tls_get(TLS_GREEN_TASK);
-    let in_carrier: bool = prev_green_flag != 0u64 && prev_sched == sched;
-
-    // Mark carrier in-flight and flush the root's scalar profiler deltas before hiding root state
-    // so an exit while root is paused never drops its counts (site table stays on carrier OS thread).
-    green_prof_carrier_enter(sched);
-    green_prof_flush_counters();
-    // Enter scheduler context: save root state, load scheduler state, clear TLS_FLAG_GREEN.
-    green_clear_flag_or_trap_batch();
-    green_swap_state(sched + GSCHED_ROOT_STATE, sched + GSCHED_SCHED_STATE);
-    tls_set(TLS_GREEN_SCHED, sched);
-    tls_set(TLS_GREEN_TASK, 0u64);
-
-    let (ok, steps) = green_sched_loop(sched, 0u64);
-    rt_store_u64(sched, GSCHED_IO_TICKS, 0u64);
-
-    // Full profiler flush (scalars + TLS_PROF_SITES) and release any arena the scheduler touched.
-    arena_release();
-    if in_carrier {
-        rt_prof_flush_thread(false)
-    } else {
-        green_prof_carrier_leave(sched)
-    }
-    let sched_arena: u64 = rt_state_get(STATE_ARENA_BASE);
-    if sched_arena != 0u64 {
-        rt_state_set(STATE_ARENA_BASE, 0u64);
-        rt_state_set(STATE_ARENA_WM, 0u64);
-        rt_state_set(STATE_ARENA_DROPS, 0u64);
-        arena_block_free(sched_arena)
-    }
-
-    // Restore root context.
-    green_swap_state(sched + GSCHED_SCHED_STATE, sched + GSCHED_ROOT_STATE);
-    tls_set(TLS_GREEN_SCHED, prev_sched);
-    tls_set(TLS_GREEN_TASK, prev_task);
-    tls_set(TLS_FLAGS, (tls_get(TLS_FLAGS) & (TLS_FLAG_GREEN ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | prev_green_flag);
-    (ok, steps)
-}
-
 /// Destroys `sched`, unmapping all owned stack slabs, refunding their VMA mapping budget, and
 /// recycling the `GreenSched` record onto `GreenTable`'s `MADV_WIPEONFORK` free list (never freed,
 /// so a late remote wake targeting `GSCHED_SLEEP_SEQ` remains a harmless spurious wake).
@@ -3964,21 +3898,6 @@ pub fn green_sched_destroy(sched: u64) {
     } else {
         rt_free(sched)
     }
-}
-
-/// Runs `job` to completion on its own 512 KiB guarded stack on the calling thread through the real
-/// `blood_rt_pool_hook` entry and `det_sched_dispatch` hook. Returns `(ok, steps)`.
-@overflow(trap)
-pub fn green_spike_run_one(job: || -> ()) -> (bool, u64) {
-    let sched: u64 = green_sched_new();
-    if sched == 0u64 { return (false, 0u64) }
-    if !green_sched_spawn(sched, job) {
-        green_sched_destroy(sched);
-        return (false, 0u64)
-    }
-    let (ok, steps) = green_sched_run_all(sched);
-    green_sched_destroy(sched);
-    (ok, steps)
 }
 
 /// Configured green carrier width for this process (`>= 1`), cached in `GreenTable` on first
@@ -4223,14 +4142,6 @@ pub fn green_helper_spawn(k: u64, live: u64, code: u64, raw_env: u64, pay: u64) 
     }
     green_notify_carrier(target);
     true
-}
-
-/// Returns the running task's `(stack_base, stack_top)` on a carrier, or `(0, 0)`.
-pub fn green_current_stack_bounds() -> (u64, u64) {
-    if !rt_tls_has_ext512() { return (0u64, 0u64) }
-    let task: u64 = green_current_waiter(tls_get(TLS_GREEN_SCHED));
-    if task == 0u64 { return (0u64, 0u64) }
-    (rt_load_u64(task, GTASK_STACK_BASE), rt_load_u64(task, GTASK_STACK_TOP))
 }
 
 /// Returns the number of 32 MiB stack slabs currently mapped by `sched`.
