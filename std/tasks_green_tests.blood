@@ -17,6 +17,9 @@ priv fn green_tasks_supported() -> bool {
     std.rt.green_platform_ok()
 }
 
+/// Whether the test program runs under TSan, for the test files of this namespace.
+priv fn green_tasks_under_tsan() -> bool { std.rt.gt_test_tsan_active() }
+
 priv fn green_child_empty_pool_scope(nested_ok: std.sync.Atomic<u64>) {
     provide { std.tasks.PoolTasks } {
         scope {
