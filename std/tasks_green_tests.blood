@@ -2391,9 +2391,12 @@ priv fn timeout_fail(label: str) -> str fails { WordErr } { fail WordErr { text:
 
 /// The threaded cases of `compiler/drive/with_timeout_e2e_tests.blood`; answers 0 or the number of the one that failed.
 priv fn green_timeout_cases() -> u8 needs { Tasks } {
-    // 1. Fast ok (heap str) cancels timer immediately.
+    // 1. A body that waits and still ends in time gives back its value (heap str).
     let s_ok: str = try {
-        with_timeout(std.time.seconds(10)) { timeout_text("thr-ok") }
+        with_timeout(std.time.seconds(10)) {
+            let _ = try { sleep(std.time.millis(10))? }
+            timeout_text("thr-ok")
+        }
     } catch {
         Timeout {} => "timeout"
     }
