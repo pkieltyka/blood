@@ -1,3 +1,4 @@
+//go:debug default=go1.27
 package main
 
 import (

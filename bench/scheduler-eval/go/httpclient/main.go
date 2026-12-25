@@ -340,6 +340,9 @@ func runKeepAlive(addr string, conns int, warmS, winS int, srvPID int, srvCPUs, 
 	fmt.Printf("mode=keepalive conns=%d reqs=%d rps=%.1f p50_us=%.1f p99_us=%.1f p999_us=%.1f srv_cpu_us=%.2f srv_cpu_pct=%.1f client_cpu_pct=%.1f rss_kib=%d hwm_kib=%d threads=%d sibling_pct=%.1f foreign_pct=%.1f errors=%d\n",
 		conns, n, rps, pct(allLats, 0.50), pct(allLats, 0.99), pct(allLats, 0.999),
 		srvUS, srvCPUPct, clientCPUPct, mem.rssKiB, mem.hwmKiB, mem.threads, sibP, forP, errs.Load())
+	if n == 0 {
+		os.Exit(1)
+	}
 }
 
 func runWaiting(addr string, target int, winS int, handshakeS int, srvPID int, srvCPUs, sibCPUs, cliCPUs []int) {
@@ -383,7 +386,7 @@ func runWaiting(addr string, target int, winS int, handshakeS int, srvPID int, s
 		mem := readProcStatus(srvPID)
 		fmt.Printf("mode=waiting target=%d served=0 failed=%d reqs=0 rps=0.0 p50_us=0.0 p99_us=0.0 p999_us=0.0 srv_cpu_us=0.00 srv_cpu_pct=0.0 client_cpu_pct=0.0 rss_kib=%d hwm_kib=%d threads=%d sibling_pct=0.0 foreign_pct=0.0 errors=%d\n",
 			target, failed.Load(), mem.rssKiB, mem.hwmKiB, mem.threads, failed.Load())
-		return
+		os.Exit(1)
 	}
 
 	// Keep all nServed connections open; each sends 1 GET / per second on a staggered phase
@@ -475,6 +478,9 @@ func runWaiting(addr string, target int, winS int, handshakeS int, srvPID int, s
 	fmt.Printf("mode=waiting target=%d served=%d failed=%d reqs=%d rps=%.1f p50_us=%.1f p99_us=%.1f p999_us=%.1f srv_cpu_us=%.2f srv_cpu_pct=%.1f client_cpu_pct=%.1f rss_kib=%d hwm_kib=%d threads=%d sibling_pct=%.1f foreign_pct=%.1f errors=%d\n",
 		target, nServed, failed.Load(), n, rps, pct(allLats, 0.50), pct(allLats, 0.99), pct(allLats, 0.999),
 		srvUS, srvCPUPct, clientCPUPct, mem.rssKiB, mem.hwmKiB, mem.threads, sibP, forP, errs.Load())
+	if n == 0 {
+		os.Exit(1)
+	}
 }
 
 func main() {

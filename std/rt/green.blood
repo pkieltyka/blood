@@ -871,7 +871,7 @@ priv fn green_pub_state_check_fork(page: u64, cur: u64) -> u64 {
 }
 
 /// Whether this host and carrier thread satisfy every precondition for green-thread switching:
-/// Linux x86-64, native (not VM), 512-byte TLS block, program build (`STATE_ARGV != 0`),
+/// Linux x86-64, native (not VM), program build (`STATE_ARGV != 0`),
 /// zero export depth, lockdep off, deterministic scheduler off, `getcontext`/`setcontext` resolved,
 /// `membarrier(MEMBARRIER_CMD_GLOBAL)` supported, and per-thread shadow stack off.
 @overflow(trap)

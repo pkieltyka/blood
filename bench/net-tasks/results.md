@@ -383,12 +383,14 @@ replies across all kept rounds.
   `sibling_pct = 94 %` on 8 cores) and 6 of 9 pass for `echo-1000` (attempts 1, 7, 8 failed
   `sibling_pct <= 80 %`). The tables below take the first 5 clean attempts under the new limit
   (attempts 1–5 for `echo-104`, attempts 2–6 for `echo-1000`). Comparing those 5 counted rounds
-  against **all** logged attempts on 4 cores, two metrics move by more than 1 %: Go `echo-1000`
+  against **all** logged attempts on 4 cores, three metrics move by more than 1 %: Go `echo-1000`
   replies/s rises from 516.6k to 524.0k (+1.4 %, 9 attempts; `GreenTasks` moves from 490.1k to
   490.7k, +0.1 %, putting the ratio at **93.7 %** over all attempts vs 94.9 % in the 5 counted
-  rounds), and `GreenTasks` `echo-104` p99 rises from 0.264 to 0.272 ms (+2.9 %, 20 attempts;
-  replies/s ratio moves from 95.9 % to 95.6 %, 498.2k vs 521.2k). Across all clean attempts,
-  `GreenTasks` p99 is 2.44 ms at `echo-1000` (6 attempts) and 0.267 ms at `echo-104` (19 attempts).
+  rounds), `GreenTasks` `echo-1000` CPU time per reply moves from 5.5 to 5.4 µs (−1.8 %, 9 attempts
+  — one step of the log's rounding), and `GreenTasks` `echo-104` p99 rises from 0.264 to 0.272 ms
+  (+2.9 %, 20 attempts; replies/s ratio moves from 95.9 % to 95.6 %, 498.2k vs 521.2k). Across all
+  clean attempts, `GreenTasks` p99 is 2.44 ms at `echo-1000` (6 attempts) and 0.267 ms at
+  `echo-104` (19 attempts).
 
 ### `echo-104` (104 connections for all three; thousand replies/s; CPU µs/reply; `p99` ms; `client_idle_pct`)
 
@@ -469,7 +471,16 @@ Sources: [http/](http/) (`green`, `pool`, `http-serve`) and
 - `http-serve` (`http_bench.serve.main`) is the stock single-loop `http.serve_with` with
   `ServeOptions { max_conns: 12_000 }`. On Linux 7.3.9 it runs on **`io_uring`** (not `Poll`),
   on 1 core only.
-- `go` (`net/http`) is `http.NewServeMux()` with `GET /{$}` and `&http.Server{Handler: mux}`.
+- `go` (`net/http`) is `http.NewServeMux()` with `GET /{$}` and `&http.Server{Handler: mux}`. The
+  measured `http-go` (and `http-client`) binaries were built standalone (`go build -o http-go
+  main.go`, outside any `go.mod`; `go version -m` reports `go1.27.4`, `path
+  command-line-arguments`, `CGO_ENABLED=1`, `GOARCH=amd64`, `GOOS=linux`, `GOAMD64=v1`, with no
+  `DefaultGODEBUG` line, so Go 1.27 defaults applied). Because `bench/scheduler-eval/go/go.mod`
+  pins `go 1.21` (language version 1.21 and Go 1.21 `GODEBUG` defaults including
+  `httpmuxgo121=1`), `bench/scheduler-eval/go/httpserver/main.go` adds `//go:debug default=go1.27`
+  directly above `package main` so building `./httpserver` inside that module clears the 1.21
+  `GODEBUG` defaults and matches the measured binary's routing and runtime defaults without
+  changing `go.mod`.
 - All four servers return the exact same HTTP/1.1 response byte-for-byte apart from `Date` and
   header order (`HTTP/1.1 200 OK`, `Content-Type: text/plain`, `Content-Length: 6`, body `hello\n`),
   verified on every request by the client.

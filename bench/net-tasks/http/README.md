@@ -14,10 +14,10 @@ Opt-in, Linux x86-64: not a workspace member and not run by CI. Results are in
 
 ## Build
 
-With `BLOOD_STD_STORE=0`, in an empty staging directory:
+With `BLOOD_STD_STORE=0`, in an empty staging directory (`REPO` is a checkout of this branch):
 
 ```sh
-git archive HEAD std pkg/html pkg/schedule pkg/tls pkg/verify pkg/http bench/net-tasks/http | tar -x
+git -C REPO archive HEAD std pkg/html pkg/schedule pkg/tls pkg/verify pkg/http bench/net-tasks/http | tar -x
 cat > workspace.blood <<'EOF'
 Workspace {
     members: [
