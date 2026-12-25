@@ -4,6 +4,30 @@ namespace std.sys;
 @target(os: "linux")
 priv shareable extern service PollGreenSys {
     fn gettid(nr: i64) -> i64 fails { std.os.Errno } = "syscall";
+    fn getpid() -> i32 = "getpid";
+    fn tgkill(nr: i64, ...tgid: i64, tid: i64, sig: i64) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+@target(os: "linux")
+priv shareable extern service PollGreenSigSym {
+    @c_symbol("blood_pg_eintr_noop")
+    fn noop() -> std.ffi.CFn<fn(i32)>;
+}
+
+@c_fn("blood_pg_eintr_noop", signal_safe: true)
+priv fn pg_eintr_noop(_signo: i32) {}
+
+priv fn pg_tgkill(pid: i32, tid: i64, sig: i32) {
+    if !std.os.linux() { return }
+    let nr: i64 = if std.os.host_cpu() is .Aarch64 { 131i64 } else { 234i64 };
+    let _ = provide { PollGreenSys } {
+        try {
+            let _ = PollGreenSys.tgkill(nr, pid.to_i64(), tid, sig.to_i64())?;
+            0i64
+        } catch {
+            std.os.Errno { .. } => -1i64,
+        }
+    };
 }
 
 priv fn pg_green_ready(name: str) -> bool {
@@ -1354,4 +1378,196 @@ test "poll green: timed_out_ns records finite bound on timeout and clears on wak
             assert p2.timed_out_ns is .None
         }
     }
+}
+
+@derive(Copy)
+priv struct PgSigArg {
+    pid: i32,
+    tid: i64,
+    stop_a: u64,
+}
+
+priv fn pg_signal_eintr_child() fails { std.sys.IoError } {
+    if false { pg_eintr_noop(0i32) }
+    // Unblock SIGUSR1 and install an async-signal-safe handler with flags == 0 (no SA_RESTART).
+    let usr1_bit: u64 = 1u64 << (std.os.SIGUSR1 - 1i32).to_u64();
+    let unblock = std.sys.SigSet { words: [usr1_bit, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] };
+    let old_mask = std.sys.SigSet { words: [0u64; 16] };
+    let _ = provide { std.sys.ProcSys } {
+        std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut unblock, mut old_mask)
+    };
+    let handler: u64 = std.ffi.CFn.raw(provide { PollGreenSigSym } { PollGreenSigSym.noop() });
+    let act = std.os.LinuxSigaction { handler, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 };
+    let prev = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 };
+    let sig_ok: bool = provide { std.sys.ProcSys } {
+        (try std.sys.ProcSys.linux_sigaction(std.os.SIGUSR1, .Some(act), mut prev)).is_ok()
+    };
+    assert sig_ok
+
+    let pid: i32 = provide { PollGreenSys } { PollGreenSys.getpid() };
+    let main_tid: i64 = pg_os_tid();
+    assert pid > 0i32 && main_tid > 0i64
+
+    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live } {
+        // 2a. Positive control off-carrier: SIGUSR1 interrupts OS-thread Poll.Live.wait.
+        let p_ctrl: std.sys.Poller = std.sys.Poll.open()?;
+        defer { std.sys.Poll.close(mut p_ctrl) ?? () };
+        let out_ctrl: Vec<std.sys.PollEvent> = [];
+        let ctrl_stop = std.sync.Atomic.new<u64>(0u64);
+        let ctrl_stop_a: u64 = std.rt.atomic_addr<u64>(ctrl_stop);
+        let h_ctrl_res = std.sys.Thread.spawn(PgSigArg { pid, tid: main_tid, stop_a: ctrl_stop_a }, |move arg: PgSigArg| -> u64 {
+            provide { std.sys.Clock.Live } {
+                std.sys.Clock.sleep(std.time.millis(10i64));
+                while std.rt.atomic_load_at<u64>(arg.stop_a, std.sync.Ordering.Acquire) == 0u64 {
+                    pg_tgkill(arg.pid, arg.tid, std.os.SIGUSR1);
+                    std.sys.Clock.sleep(std.time.millis(2i64));
+                }
+            }
+            1u64
+        });
+        let ctrl_n: u64 = (try std.sys.Poll.wait(mut p_ctrl, mut out_ctrl, .Some(500_000_000u64))).ok() ?? 999u64;
+        ctrl_stop.store(1u64, std.sync.Ordering.Release);
+        let ctrl_joined: bool = match move h_ctrl_res {
+            .Ok(h) => std.sys.Thread.join(move h) == 1u64,
+            .Err(_) => false,
+        };
+        let _ = std.sync.Atomic.into_inner(move ctrl_stop);
+        assert ctrl_joined && ctrl_n == 0u64 && p_ctrl.was_interrupted()
+
+        // 2b. On a GreenTasks carrier: handled SIGUSR1 during the parked wait does not
+        //     end `Poll.Live.wait` early; it stays parked until the Waker fires.
+        provide { std.tasks.Tasks = std.tasks.GreenTasks } {
+            scope {
+                let p_wait: std.sys.Poller = std.sys.Poll.open()?;
+                defer { std.sys.Poll.close(mut p_wait) ?? () };
+                let waker: std.sys.Waker = p_wait.waker(std.sys.WAKE_TOKEN)?;
+                defer std.sys.Waker.release(move waker);
+                let out_wait: Vec<std.sys.PollEvent> = [];
+                let carrier_tid: i64 = pg_os_tid();
+                let h_sig_res = std.sys.Thread.spawn(PgSigArg { pid, tid: carrier_tid, stop_a: 0u64 }, |move arg: PgSigArg| -> u64 {
+                    provide { std.sys.Clock.Live } {
+                        std.sys.Clock.sleep(std.time.millis(15i64));
+                        pg_tgkill(arg.pid, arg.tid, std.os.SIGUSR1);
+                        std.sys.Clock.sleep(std.time.millis(5i64));
+                        pg_tgkill(arg.pid, arg.tid, std.os.SIGUSR1);
+                        std.sys.Clock.sleep(std.time.millis(5i64));
+                        pg_tgkill(arg.pid, arg.tid, std.os.SIGUSR1);
+                    }
+                    1u64
+                });
+                let waker_task = fork {
+                    std.sys.Clock.sleep(std.time.millis(40i64));
+                    waker.wake()
+                };
+                let t0: u64 = std.rt.monotonic_ns();
+                let n_wait: u64 = (try std.sys.Poll.wait(mut p_wait, mut out_wait, .Some(500_000_000u64))).ok() ?? 999u64;
+                let elapsed: u64 = std.rt.monotonic_ns() - t0;
+                let _ = std.tasks.Task.join_ok(move waker_task);
+                let sig_joined: bool = match move h_sig_res {
+                    .Ok(h) => std.sys.Thread.join(move h) == 1u64,
+                    .Err(_) => false,
+                };
+                assert sig_joined && n_wait == 1u64 && out_wait[0u64].token == std.sys.WAKE_TOKEN
+                assert !p_wait.was_interrupted() && p_wait.timed_out_ns is .None
+                assert elapsed >= 30_000_000u64
+
+                // 2c. Live SIGUSR1 stream across repeated first zero-timeout looks (ready
+                //     poller) and short timed waits (empty poller): zero interrupted returns.
+                let p_loop: std.sys.Poller = std.sys.Poll.open()?;
+                defer { std.sys.Poll.close(mut p_loop) ?? () };
+                let (srv, cli) = provide { std.sys.Net.Live } { pg_tcp_pair()? };
+                defer provide { std.sys.Net.Live } { std.sys.Net.close_quiet(move srv) };
+                defer provide { std.sys.Net.Live } { std.sys.Net.close_quiet(move cli) };
+                let tok_r = std.sys.Token { raw: 88u64 };
+                std.sys.Poll.register(mut p_loop, srv.borrow().raw_fd(), tok_r, std.sys.Interest.of(.Readable))?;
+                let out_loop: Vec<std.sys.PollEvent> = [];
+                let stream_stop = std.sync.Atomic.new<u64>(0u64);
+                let stream_stop_a: u64 = std.rt.atomic_addr<u64>(stream_stop);
+                let h_stream_res = std.sys.Thread.spawn(PgSigArg { pid, tid: carrier_tid, stop_a: stream_stop_a }, |move arg: PgSigArg| -> u64 {
+                    provide { std.sys.Clock.Live } {
+                        while std.rt.atomic_load_at<u64>(arg.stop_a, std.sync.Ordering.Acquire) == 0u64 {
+                            pg_tgkill(arg.pid, arg.tid, std.os.SIGUSR1);
+                            std.sys.Clock.sleep(std.time.nanos(100_000u64));
+                        }
+                    }
+                    1u64
+                });
+                // Ready poller: 200 calls hit the first zero-timeout look under live SIGUSR1.
+                let ready_ok: bool = (try {
+                    provide { std.sys.Net.Live } { std.sys.Net.send(cli, b"z")? };
+                    let ok: bool = true;
+                    for _ in 0u64..200u64 {
+                        let n_r: u64 = std.sys.Poll.wait(mut p_loop, mut out_loop, .Some(100_000_000u64))?;
+                        if n_r != 1u64 || out_loop[0u64].token != tok_r || p_loop.was_interrupted() { ok = false; break }
+                    }
+                    ok
+                }).ok() ?? false;
+                // Drain socket so poller is empty: 20 short timed waits complete cleanly.
+                let empty_ok: bool = (try {
+                    let rx = std.bytes.Bytes.with_capacity(8u64);
+                    let _ = provide { std.sys.Net.Live } { std.sys.Net.recv(srv, mut rx)? };
+                    let ok: bool = true;
+                    for _ in 0u64..20u64 {
+                        let n_e: u64 = std.sys.Poll.wait(mut p_loop, mut out_loop, .Some(2_000_000u64))?;
+                        if n_e != 0u64 || p_loop.was_interrupted() || !(p_loop.timed_out_ns == .Some(2_000_000u64)) { ok = false; break }
+                    }
+                    ok
+                }).ok() ?? false;
+                stream_stop.store(1u64, std.sync.Ordering.Release);
+                let stream_joined: bool = match move h_stream_res {
+                    .Ok(h) => std.sys.Thread.join(move h) == 1u64,
+                    .Err(_) => false,
+                };
+                let _ = std.sync.Atomic.into_inner(move stream_stop);
+                assert stream_joined && ready_ok && empty_ok
+            }
+        }
+    }
+}
+
+test "poll green: handled signal during first look or wait does not cut Poll.Live.wait short" {
+    if !pg_green_ready("signal-eintr") { return }
+
+    // 1. Deterministic retry check on `system_wait_green_retry`: two `EINTR` (`p.interrupted`)
+    //    responses on the zero-timeout first look are retried before returning empty or ready.
+    provide { std.sys.Poll.Live } {
+        let p_retry: std.sys.Poller = std.sys.Poll.open()?;
+        defer { std.sys.Poll.close(mut p_retry) ?? () };
+        let tries_empty: u64 = 0u64;
+        let n_empty: u64 = system_wait_green_retry(mut p_retry, |mut q: std.sys.Poller| -> std.Result<u64, std.sys.IoError> {
+            tries_empty = tries_empty + 1u64;
+            if tries_empty <= 2u64 {
+                q.interrupted = true;
+                std.Result.Ok(0u64)
+            } else {
+                q.interrupted = false;
+                std.Result.Ok(0u64)
+            }
+        })?;
+        assert tries_empty == 3u64 && n_empty == 0u64 && !p_retry.was_interrupted()
+
+        let tries_ready: u64 = 0u64;
+        let n_ready: u64 = system_wait_green_retry(mut p_retry, |mut q: std.sys.Poller| -> std.Result<u64, std.sys.IoError> {
+            tries_ready = tries_ready + 1u64;
+            if tries_ready <= 2u64 {
+                q.interrupted = true;
+                std.Result.Ok(0u64)
+            } else {
+                q.interrupted = false;
+                std.Result.Ok(1u64)
+            }
+        })?;
+        assert tries_ready == 3u64 && n_ready == 1u64 && !p_retry.was_interrupted()
+    }
+
+    // 2. Real handled SIGUSR1 without SA_RESTART in an isolated child process.
+    let (st, msg) = provide { std.test.TrapChild, std.os.Libc } {
+        std.test.child_report(|| -> () {
+            let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(15u32) };
+            let ok: bool = (try { pg_signal_eintr_child()?; true }).ok() ?? false;
+            assert ok
+        })?
+    };
+    if st != 0i32 { provide { std.os.Libc } { std.os.write_stderr(msg) } }
+    assert st == 0i32
 }

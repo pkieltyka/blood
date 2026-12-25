@@ -201,6 +201,7 @@ pub fn std.sys.pal_watch_linux_rm_watch(ifd: i32, wd: i32) needs { std.sys.Fs } 
 pub fn std.sys.pal_watch_linux_wait(ep: i32, timeout_ms: i32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.os.target() is .Linux && std.sys.allows_native_watch() {
         let wait_ms: i32 = timeout_ms;
+        let parked_ready: bool = false;
         if timeout_ms != 0i32 && std.rt.green_on_carrier() {
             let wait_ns: std.Option<u64> = if timeout_ms < 0i32 {
                 std.Option.None
@@ -210,21 +211,24 @@ pub fn std.sys.pal_watch_linux_wait(ep: i32, timeout_ms: i32) -> bool needs { st
             let gr: i64 = std.rt.green_read_wait(ep, wait_ns);
             if gr == std.rt.GREEN_IO_TIMED_OUT { return false }
             if gr == std.rt.GREEN_IO_CLOSED { fail std.sys.io_of(std.os.EBADF, "epoll_wait") }
-            if gr == std.rt.GREEN_IO_READY { wait_ms = 0i32 }
+            if gr == std.rt.GREEN_IO_READY { wait_ms = 0i32; parked_ready = true }
         }
         provide { LinuxInotifySys } {
             let evs: std.os.EpollEvents = std.os.EpollEvents { words: [0u32; 256] }
-            let n: i32 = try {
-                LinuxInotifySys.epoll_wait(ep, mut evs, 8i32, wait_ms)?
-            } catch {
-                std.os.Errno { code } => {
-                    if code == std.os.EINTR {
-                        return false
-                    }
-                    fail std.sys.io_of(code, "epoll_wait")
-                },
+            loop {
+                let got: std.Option<i32> = try {
+                    std.Option.Some { value: LinuxInotifySys.epoll_wait(ep, mut evs, 8i32, wait_ms)? }
+                } catch {
+                    std.os.Errno { code } => {
+                        if code == std.os.EINTR {
+                            if parked_ready { std.Option.None } else { return false }
+                        } else {
+                            fail std.sys.io_of(code, "epoll_wait")
+                        }
+                    },
+                };
+                if got is std.Option.Some { value: n } { return n > 0i32 }
             }
-            n > 0i32
         }
     } else {
         fail std.sys.io_of(std.os.ENOSYS, "epoll_wait")
