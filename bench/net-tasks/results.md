@@ -312,3 +312,83 @@ Measured on `92e37fcbc63bc8441b8a40626883ff6c9a569c11` (`blood` 0.0.19 `#80086cc
   the 1 `epoll_ctl` (`EPOLL_CTL_MOD`) are on the carrier's listener. Because `strace` slows the
   server, an untraced run may hit a wait on the client's close and add a failed `recvfrom`,
   `fcntl`, `getsockopt`, `epoll_ctl`, and `epoll_wait`.
+
+## Final comparison before lock-in, 2026-12-25
+
+`GreenTasks` and `PoolTasks` on `green-tasks` (`f52cae271d25406138573ddb7436a47562d768fa`, after
+cleanup parts A–F, the 512 KiB green stack, and `#100`'s `@cold` stack-frame outlining) against
+Go 1.27.4. AMD Ryzen 9 7950X, Linux 7.3.9, `blood` 0.0.22 (`#1ffcba86`) with `--release` and
+`BLOOD_STD_STORE=0`, `go build` without flags, `ulimit -n 65536`, active `nf_conntrack`. All
+numbers below are from `--release` builds; a `--dev` build touches about 12 KiB (3 pages) of stack
+per waiting connection (`6,012 kB` across stack slabs for 500 waiting connections). Medians with
+`[min–max]`. Every reply was checked; 0 errors and 0 lost replies.
+
+`PoolTasks` holds about 250 connections (`README.md`), so it runs `echo-104` and `short` (1 core via
+`pool-now` on CPU 2; 8 cores via `pool` on CPUs 0–7, 16–23) and does not run `echo-1000` or
+`wait-open`. The raw log of the `echo-1000` and `short` runs on `c18f95f9` was not kept; the
+tables are the medians and ranges written down at the time.
+
+### `echo-1000` (thousand replies/s; CPU µs/reply; `p99` ms; `client_idle_pct`)
+
+Measured on `c18f95f93650b101adb104fe1627cf8efcfb347f` (five randomized rounds, warm-up 3 s /
+window 8 s). On `cff08951699fce0b5b6aca51f8592f91936cbd9a` (`#100`), five alternating 1-core rounds
+ran on a busy host (`foreign_pct` up to 2,700 %) and showed no slowdown (`112.9k` [`63.6–121.1k`]
+vs `112.3k` [`56.7–120.4k`] replies/s, `6.0` vs `6.1 µs`/reply, peak RSS down from `11.39` to
+`7.66 MiB`), so this load was not rerun across 4 and 8 cores.
+
+| Cores | `GreenTasks` (`Net.serve`) | Go (`GOMAXPROCS=N`) | `PoolTasks` (`echo-104`) |
+|---|---|---|---|
+| 1 | 123.4 [123.2–123.9] (5.4 µs, p99 8.62 ms, idle 72 %) | 137.6 [136.6–138.2] (4.6 µs, p99 8.18 ms, idle 70 %) | 86.7 [86.4–86.9] (8.4 µs, p99 1.77 ms, idle 77 %) |
+| 4 | 492.7 [491.9–494.1] (5.4 µs, p99 2.22 ms, idle 50 %) | 534.0 [525.9–535.4] (4.6 µs, p99 2.59 ms, idle 47 %) | — |
+| 8 | 981.7 [977.0–982.1] (5.4 µs, p99 1.22 ms, idle 8 %) | client-limited (`client_idle_pct` 1 % in all 5 rounds) | client-limited (`client_idle_pct` 0 % in all 5 rounds) |
+
+Go is faster on plain echo: `GreenTasks` reaches **89.7 % of Go** on 1 core (5.4 vs 4.6 µs/reply)
+and **92.3 % of Go** on 4 cores (5.4 vs 4.6 µs/reply, with lower p99 latency: 2.22 vs 2.59 ms).
+`GreenTasks` scales **7.95×** from 1 to 8 cores with flat 5.4 µs/reply CPU. On 8 cores the client
+workers saturated on `go8:echo-1000` (1 % idle) and `pool:echo-104` (0 % idle), so those two server
+capacities are not reported.
+
+### `short` (2,500 connections/s; server CPU time per connection, µs; `p99` ms; peak RSS)
+
+Measured on `c18f95f93650b101adb104fe1627cf8efcfb347f` (five randomized rounds, warm-up 1 s /
+window 8 s, 20,000 connections per window, 0.5 µs per 10 ms tick). On
+`cff08951699fce0b5b6aca51f8592f91936cbd9a` (`#100`), five alternating 1-core rounds on the same busy
+host (`foreign_pct` up to 2,700 %) showed no slowdown (`26.8` [`26.4–41.2`] vs `26.8` [`26.0–40.4`]
+µs/connection), so this load was not rerun across 4 and 8 cores.
+
+| Cores | `GreenTasks` (`Net.serve`) | Go (`GOMAXPROCS=N`) | `PoolTasks` |
+|---|---|---|---|
+| 1 | 25.5 [25.5–26.0] (p99 0.044 ms, 2.81 MiB) | 29.0 [29.0–30.0] (p99 0.048 ms, 9.70 MiB) | 34.5 [30.5–35.5] (p99 0.050 ms, 4.37 MiB) |
+| 4 | 27.0 [26.5–27.5] (p99 0.046 ms, 3.01 MiB) | 33.0 [32.0–33.0] (p99 0.049 ms, 9.91 MiB) | — |
+| 8 | 27.5 [27.5–28.0] (p99 0.050 ms, 3.29 MiB) | 33.0 [32.0–33.0] (p99 0.053 ms, 9.88 MiB) | 29.5 [29.0–32.5] (p99 0.047 ms, 2.93 MiB) |
+
+`GreenTasks` uses less CPU per short connection than Go at 1, 4, and 8 cores and than `PoolTasks`
+at 1 and 8 cores, with non-overlapping ranges (25.5 vs 29.0 µs on 1 core, 27.0 vs 33.0 µs on 4,
+27.5 vs 33.0 µs on 8; `PoolTasks` 34.5 µs on 1 and 29.5 µs on 8), and uses about a third of Go's
+resident memory.
+
+### `wait-open` (10,000 open connections, 100 ms waits)
+
+Measured on `cff08951699fce0b5b6aca51f8592f91936cbd9a` (`#100`; merged `green-tasks`
+`f52cae271d25406138573ddb7436a47562d768fa` differs only by `#99`, which touches test files and a
+doc comment and adds no runtime code). Five randomized rounds per core count, warm-up 3 s /
+window 10 s. External host load disturbed several rounds (`foreign_pct` up to 1,900 %,
+`sibling_pct` up to 411 %): round 1 of `green`, `go1`, `go4` (`foreign_pct` 361 %, `sibling_pct`
+72 %, p99 48.63 ms), and `green8`, plus round 5 of `go1` (`foreign_pct` 805 %, 53.6k replies/s,
+p99 153 ms) and `green8` (`foreign_pct` 450 %, `sibling_pct` 327 %, p99 1.37 ms); all five rounds
+are kept in the medians and ranges below.
+
+| Cores | `GreenTasks` peak RSS (KiB/conn) | `GreenTasks` thousand rps / p99 ms | Go peak RSS (KiB/conn) | Go thousand rps / p99 ms |
+|---|---|---|---|---|
+| 1 | 52.65 [52.63–52.76] MiB (5.39) | 71.2 [58.6–72.2] / 62.26 [44.04–114.56] | 40.61 [40.55–40.93] MiB (4.16) | 58.4 [51.1–58.8] / 106.95 [102.76–157.29] |
+| 4 | 52.44 [52.40–52.76] MiB (5.37) | 99.9 [99.9–99.9] / 0.17 [0.17–0.23] | 41.07 [41.04–41.23] MiB (4.21) | 91.4 [88.9–97.4] / 28.18 [11.27–48.63] |
+| 8 | 52.21 [52.17–52.41] MiB (5.35) | 99.9 [99.4–99.9] / 0.17 [0.16–11.53] | 41.76 [41.68–41.85] MiB (4.28) | 99.2 [99.1–99.3] / 2.32 [1.86–2.82] |
+
+Go uses less memory for 10,000 waiting connections: `GreenTasks` takes **1.25 to 1.30 times Go's
+resident memory** (52.21–52.65 MiB, or 5.35–5.39 KiB/connection — 1 touched 4 KiB stack page per
+connection plus runtime/heap structures — against Go's 40.61–41.76 MiB, or 4.16–4.28 KiB/connection).
+Ten thousand connections that each wait 100 ms cap the load at 100,000 replies/s: `GreenTasks`
+reaches that ceiling on 4 and 8 cores and Go nearly does on 8 (99.9k vs 99.2k does not separate
+peak server capacity). By medians, `GreenTasks` is ahead of Go in throughput and p99 latency at 1,
+4, and 8 cores (0.17 vs 28.18 ms on 4 cores; 0.17 vs 2.32 ms on 8), while the p99 ranges overlap on
+1 core (44.04–114.56 vs 102.76–157.29 ms) and on 8 (0.16–11.53 vs 1.86–2.82 ms).
