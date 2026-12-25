@@ -188,17 +188,25 @@ test "spawn_each: with two loops on a carrier every ready task gets a turn betwe
     }
 }
 
-/// Whether a task that is ready runs while `spawn_each` starts `n` items that never wait and ends.
-priv fn si_sibling_ran(n: u64) -> bool needs { Tasks } {
+/// The next of `n` items that never wait.
+priv fn si_list_next(at: std.sync.Atomic<u64>, n: u64) -> Option<u64> {
+    let id = se_add(at, 1u64)
+    if id < n { .Some(id) } else { .None }
+}
+/// Whether a task that is ready runs while `spawn_each` starts `n` items that never wait and ends. With
+/// `spread` it calls the loop for several carriers alone, without the join that lets everybody run.
+priv fn si_sibling_ran(n: u64, spread: bool) -> bool needs { Tasks } {
     let at = std.sync.Atomic.new<u64>(0u64)
     let ran = std.sync.Atomic.new<u64>(0u64)
     let before = std.sync.Atomic.new<u64>(0u64)
     scope {
         let sibling = fork { let _ = se_add(ran, 1u64) }
-        spawn_each<u64>(8u64, || -> Option<u64> {
-            let id = se_add(at, 1u64)
-            if id < n { .Some(id) } else { .None }
-        }, |move _id: u64| -> () {}, |_id: u64| -> () {})
+        if spread {
+            let all = scope_token()
+            spawn_each_local<u64>(all, 8u64, || -> Option<u64> { si_list_next(at, n) }, |move _id: u64| -> () {}, |_id: u64| -> () {})
+        } else {
+            spawn_each<u64>(8u64, || -> Option<u64> { si_list_next(at, n) }, |move _id: u64| -> () {}, |_id: u64| -> () {})
+        }
         before.store(se_load(ran), std.sync.Ordering.Release)
         sibling.join_ok()
     }
@@ -208,9 +216,11 @@ test "spawn_each: a short list on a carrier gives ready tasks a turn at its end,
     if !std.rt.green_platform_ok() { return }
     provide { GreenTasks } {
         // The end of the list is the 64th answer.
-        assert si_sibling_ran(63u64)
-        assert si_sibling_ran(200u64)
-        assert !si_sibling_ran(62u64)
+        for spread in [false, true] {
+            assert si_sibling_ran(63u64, spread)
+            assert si_sibling_ran(200u64, spread)
+            assert !si_sibling_ran(62u64, spread)
+        }
     }
 }
 
