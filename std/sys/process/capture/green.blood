@@ -1,6 +1,18 @@
 /// Waiting for a child process and for its pipes on a carrier of `GreenTasks`.
 namespace std;
 
+/// On a `GreenTasks` carrier: parks the task until `fd` can be read or `deadline` has passed, and answers
+/// `true` for both. `false` when nothing waited, because the time was up before or the poller does not
+/// take `fd` (a regular file); the caller then waits as before.
+priv fn read_fd_parked(fd: i32, deadline: u64, program: str) -> bool fails { std.sys.IoError } {
+    let now: u64 = std.rt.monotonic_ns();
+    if now >= deadline { return false }
+    let gr: i64 = std.rt.green_read_wait(fd, .Some(deadline - now));
+    // The caller must not touch the number again: it may belong to a different file already.
+    if gr == std.rt.GREEN_IO_CLOSED { fail std.sys.io_of(std.os.EBADF, program) }
+    gr == std.rt.GREEN_IO_READY || gr == std.rt.GREEN_IO_TIMED_OUT
+}
+
 /// On a `GreenTasks` carrier: waits for `pid` with no time limit and without holding the
 /// carrier. Returns `None` when the host refused a look, so the caller makes its one blocking wait.
 priv fn wait_parked(pid: std.sys.SpawnPid) -> std.Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } {
